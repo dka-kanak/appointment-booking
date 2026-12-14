@@ -730,6 +730,48 @@ Do not rely on Flutter-side validation.
 
 The booking creation and related availability checks must be handled in a single server-side transaction.
 
+The authoritative backend flow is the private atomic reservation method. It
+locks eligible staff rows in ascending ID order, rechecks availability, and
+creates the booking in the same Odoo transaction. Generic ORM creation must
+not create a blocking booking, and generic writes must not move a booking or
+change it from a non-blocking to a blocking status. Administrators use the
+same atomic flow for normal blocking bookings; no silent overlap override is
+provided. Odoo HTTP/RPC transaction retry handling must enclose the complete
+operation so serialization failures rerun from a fresh transaction snapshot.
+Generic writes also cannot change a pending hold expiry because that value
+changes whether the booking blocks availability; a future hold/payment
+lifecycle service must validate and write it transactionally.
+
+Booking orchestration belongs in a dedicated private booking service. It
+resolves the authenticated customer to a server-side partner, checks business
+and service eligibility and booking ownership, then delegates reservation
+and rescheduling to the authoritative atomic booking methods. Customer
+identity is never accepted as an arbitrary client-supplied partner ID.
+Customer operations may use a narrowly scoped privileged model call only
+after the service validates the exact customer, business, service, staff and
+company relationships; customers do not receive manager ACLs. Generic ORM
+status writes, including administrator cancellation, cannot bypass lifecycle
+policy. Cancellation is transactional, requires a reason, clears a pending
+hold when applicable, and records a chatter audit note. Payment status remains
+separate; refunds and provider calls are outside this stage.
+
+**STEP 9D-C idempotency:** booking creation claims a persistent
+`appointment.idempotency.request` row scoped by authenticated customer,
+operation, and key. PostgreSQL enforces uniqueness for
+`(customer_id, operation, key)`. The request stores a SHA-256 fingerprint of
+validated material input and a booking reference, not raw credentials or a
+serialized response. Same-key/same-request submissions reconstruct the
+customer-safe booking DTO; a changed request returns `IDEMPOTENCY_CONFLICT`.
+Claims, booking creation, validated answer rows, and completion are committed
+or rolled back in the same Odoo transaction. Duplicate-key races rely on the
+unique index and Odoo's outer transaction retry boundary; model code does not
+run its own retry loop. Completed keys remain valid for 24 hours. After
+expiry, reuse of that customer/operation/key deterministically starts a new
+claim and booking attempt; no cleanup cron is installed. The legacy
+`appointment.booking.idempotency_key` field and its unique index are retained
+for compatibility, but new replay behavior is authoritative in the dedicated
+request model. Payment idempotency remains a separate future operation.
+
 ---
 
 # 5. iOS Application – UI/UX Requirements
@@ -1238,6 +1280,17 @@ Customer cancellation flow:
 11. Initiate refund if applicable.
 12. Send cancellation notification.
 
+The approved starting lifecycle policy allows customers to cancel only
+`pending_confirmation` and `confirmed` bookings. A `draft` booking is
+cancellable only by authorized internal staff or an administrator. Customer
+cancellation is prohibited for `checked_in`, `in_progress`, `completed`,
+`rejected`, `no_show`, and unknown statuses. Repeating cancellation for an
+already cancelled booking returns its existing result. A non-empty reason is
+required for the first cancellation. The booking service records the reason
+and an audit note in the same transaction; cancelling a pending booking
+clears its hold expiry without changing payment status. Refund eligibility
+and provider behavior remain separate policy/integration decisions.
+
 Cancellation reasons:
 
 - Personal reason.
@@ -1262,6 +1315,13 @@ Customer flow:
 Rescheduling should update the existing appointment rather than unnecessarily creating duplicate bookings.
 
 The old slot should be released and the new slot reserved atomically.
+
+Only `confirmed` and `pending_confirmation` bookings may be rescheduled by a
+customer. A `draft` booking may be rescheduled only by authorized internal
+staff or an administrator, never by a customer. `checked_in`, `in_progress`, `completed`, `cancelled`,
+`rejected`, `no_show`, and unknown statuses are not reschedulable. The backend
+must enforce this policy inside its authoritative reschedule method, preserve
+the same booking record, and leave it unchanged when validation fails.
 
 ---
 

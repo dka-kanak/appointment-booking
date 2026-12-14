@@ -6,3 +6,4 @@ from . import appointment_question
 from . import appointment_booking
 from . import appointment_answer
 from . import appointment_availability
+from . import appointment_idempotency_request

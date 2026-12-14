@@ -113,8 +113,24 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 
 ### 1.10 Idempotency
 
-- Header `Idempotency-Key: <client-generated unique string>` is **required** on `POST /bookings` and `POST /payments/initiate`, optional elsewhere. **PROPOSAL — approval required** (key retention: 24 hours, scoped per customer).
+- Header `Idempotency-Key: <client-generated unique string>` is **required** on `POST /bookings` and `POST /payments/initiate`, optional elsewhere (booking-create retention: 24 hours, scoped per customer).
 - Replay with same key + same payload → original response, no duplicate record (PRD §18 double-tap case). Same key + different payload → `409 IDEMPOTENCY_CONFLICT`.
+
+**Implementation boundary:** the private booking service requires a
+server-resolved customer partner and a booking-create idempotency key. It
+persists a dedicated `appointment.idempotency.request` claim scoped to
+`(customer, operation, key)`, fingerprints validated request fields, and
+reconstructs a customer-safe result from the stored booking reference. The
+same key with a changed request maps to `IDEMPOTENCY_CONFLICT`. Booking,
+answers, claim, and completion share the caller transaction; Odoo's request
+retry boundary repeats the complete operation after serialization failure.
+The initial retention is 24 hours; after expiry the key can be reused by
+restarting its claim. The legacy booking-level key field/index remain for
+compatibility and are not authoritative. Payment idempotency is independent
+and is not implemented here. The service continues to delegate slot selection
+and concurrency control to `_reserve_atomic()` and `_reschedule_atomic()`.
+Controllers must resolve the authenticated principal and return only
+customer-safe service data.
 
 ### 1.11 Identifiers (PRD §10.5/§10.6 examples use integers)
 
@@ -388,6 +404,7 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 - **Example response (201):** §1.4 shape with `{ "booking_id", "booking_number", "status", "payment_status", "service_name", "staff_name", "date", "start_time", "end_time", "timezone", "total_amount", "currency" }`. Status is `confirmed` or `pending_confirmation` per business confirmation mode (PRD §4.2), or a pending-payment state when advance payment is required (PRD §6).
 - **Validation:** service active + online-booking enabled; staff assigned to service (or any-available assignment exists); date/time not past, within horizon, ≥ minimum notice.
 - **Errors:** `401`, `409 SLOT_UNAVAILABLE`/`BOOKING_CONFLICT` (slot taken at re-validation — client must return to slot selection, PRD §6), `422 VALIDATION_ERROR`, `422 PAYMENT_REQUIRED` (only when server requires payment first — see §7 flow note).
+- **Backend boundary:** the controller derives the customer from the authenticated principal and delegates to the booking service, which claims/replays the dedicated idempotency request and calls the private atomic reservation method inside the request transaction. Do not trust a client-supplied customer ID. Odoo's HTTP retry boundary must cover the complete operation after serialization failures.
 - **Business rules (all mandatory):** single server transaction (PRD §4.9): recalculate availability → lock/check interval → create only if still free → price/duration snapshot from Odoo; cancelled slots released, pending bookings block per configured hold policy with expiry (PRD §4.9 rule 12, §6).
 
 ### 5.5 `GET /bookings` — My booking history
@@ -411,13 +428,15 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 - **Example response:** booking with `status: "cancelled"`, slot released, and — if a paid advance exists and the cancellation policy allows a refund — `refund_status: "pending"` (refund lifecycle §7.6; completion is asynchronous and visible via payment history §7.3). No refund fields are present when nothing was paid.
 - **Errors:** `404 BOOKING_NOT_FOUND`, `422 CANCELLATION_DEADLINE_PASSED`, `422 VALIDATION_ERROR` (already terminal/completed).
 - **Business rules:** Server validates cancellation deadline/policy (PRD §7.1 steps 8–12); sends cancellation notification; idempotent-safe (cancelling an already-cancelled own booking returns current state, **PROPOSAL**).
+- **STEP 9D-B lifecycle boundary:** customer cancellation is allowed for `pending_confirmation` and `confirmed`; `draft` is internal/admin-only; `checked_in`, `in_progress`, `completed`, `rejected`, `no_show`, and unknown statuses are rejected. A non-empty reason is required. The service updates status/reason, clears a pending hold expiry where present, and records a chatter note in one transaction. Payment status is not changed, and no refund/provider call is performed.
 
 ### 5.9 `POST /bookings/{id}/reschedule` — Reschedule booking (PRD §7.2)
 
 - **Auth:** Customer (own). **Body:** `{ "appointment_date": "2026-12-16", "start_time": "10:00", "staff_id": 5 }` (`staff_id` optional; omitted = keep current staff if available else any-available rules).
 - **Example response:** updated booking (same record, `rescheduled_from` lineage kept — PRD §11.4), old slot released + new slot reserved atomically.
 - **Errors:** `404 BOOKING_NOT_FOUND`, `409 SLOT_UNAVAILABLE`, `422 RESCHEDULE_NOT_ALLOWED`, `422 VALIDATION_ERROR`.
-- **Business rules:** Server re-validates new slot incl. staff assignment; never creates a duplicate booking (PRD §7.2).
+- **Business rules:** Server re-validates new slot incl. staff assignment; never creates a duplicate booking (PRD §7.2). Customers may reschedule only `confirmed` or `pending_confirmation` bookings. `draft` is internal/admin-only; `checked_in`, `in_progress`, `completed`, `cancelled`, `rejected`, `no_show`, and unknown statuses are rejected. The booking service must verify that the booking belongs to the authenticated customer before calling the private atomic reschedule method. Cross-customer access returns `404` under §1.6.
+- **Backend boundary:** generic ORM create/write operations cannot create or move blocking bookings or change pending hold expiry. The controller/service uses the atomic reservation or reschedule method within one Odoo transaction; HTTP retry handling must cover the full operation. Future payment/hold lifecycle writes must also use a validated transactional service.
 
 ---
 
@@ -563,4 +582,4 @@ Refunds are initiated **server-side only** — there is intentionally **no** cus
 
 ## 9. Open items in this specification
 
-All **PROPOSAL — approval required** items are collected for decision in `DEVELOPMENT_PLAN.md` §12 (token lifetimes, OTP limits, pagination defaults, money representation, idempotency retention, payment hold duration, password-login enablement, public listing auth, identifier opacity). No proposal here overrides the PRD; where the PRD is silent, the proposal is labelled rather than presented as a requirement.
+All **PROPOSAL — approval required** items are collected for decision in `DEVELOPMENT_PLAN.md` §15 (token lifetimes, OTP limits, pagination defaults, money representation, payment hold duration, password-login enablement, public listing auth, identifier opacity). The 24-hour booking idempotency retention was approved in STEP 9D-C. No proposal here overrides the PRD; where the PRD is silent, the proposal is labelled rather than presented as a requirement.

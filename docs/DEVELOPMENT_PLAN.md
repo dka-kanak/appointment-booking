@@ -129,6 +129,58 @@ Groups (Administrator, Business Owner/Manager, Staff, Customer — PRD §13) →
 - **Testing requirements:** TransactionCase heavy — availability matrix, concurrency/duplicate-submit, cancel/reschedule, timezone cases (PRD §18 table verbatim as test list).
 - **Completion conditions:** engine tests green; **checkpoint review** before API stage.
 
+**Atomic ORM enforcement (STEP 9C-E):** `appointment.booking._reserve_atomic()`
+and `_reschedule_atomic()` are the authoritative flows for creating or moving
+blocking bookings. Generic ORM create may not create a blocking status; generic
+write may not change scheduling fields or promote a non-blocking booking into
+a blocking status, including for administrators. Generic writes also cannot
+change pending hold expiry because it controls whether a booking blocks.
+Draft rescheduling is restricted to authorized internal users and
+administrators; only confirmed and pending-confirmation bookings are customer
+reschedulable. Checked-in, in-progress, completed, cancelled, rejected,
+no-show, and unknown statuses fail closed. The atomic methods lock eligible
+staff in ascending ID order, revalidate availability, and write in the
+caller transaction without committing. HTTP and RPC callers must keep the
+whole operation inside Odoo's transaction retry boundary; direct internal or
+scheduled callers must provide an appropriate caller-level retry strategy.
+
+**Stage 5 integration requirements:** derive customer identity from the
+authenticated principal, never trust a client-supplied customer ID, and verify
+booking ownership before rescheduling. Cross-customer booking access must be
+denied using the API existence-hiding rules. Booking-create idempotency and
+replay are implemented in STEP 9D-C; the legacy booking-level uniqueness
+constraint alone was not replay handling.
+
+**STEP 9D-B implementation boundary:** `services/booking_service.py` has
+private methods forming the orchestration boundary for server-resolved customer identity,
+business/service eligibility, ownership, atomic reservation/rescheduling,
+cancellation, lifecycle policy, and stable domain errors. It does not repeat
+availability or lock logic. Customer calls use manager-free ACLs and a
+narrowly scoped privileged call only after relationship checks. Cancellation
+is a same-transaction status/reason/hold update plus chatter audit; no refund
+or provider call occurs in the retryable transaction. Generic ORM writes may
+not change lifecycle status. Booking-create idempotency persistence/replay is
+implemented in STEP 9D-C as described below.
+
+Lifecycle baseline: customers may cancel only `pending_confirmation` or
+`confirmed` bookings; internal staff/admin may also cancel `draft`; terminal,
+in-progress, and unknown states fail closed. Cancellation requires a reason,
+replays an already-cancelled result, clears a pending hold expiry, and writes
+an audit note without changing payment status or calling a provider.
+
+**STEP 9D-C idempotency implementation:** `appointment.idempotency.request`
+stores customer-scoped booking-create claims with a unique
+`(customer_id, operation, key)` index, SHA-256 request fingerprints, booking
+references, and a 24-hour expiration. Claims and completed bookings share one
+transaction, so failed reservations roll back both. Same-payload retries
+rebuild the customer-safe booking DTO; changed payloads return
+`IDEMPOTENCY_CONFLICT`. Unique-key races use a savepoint and delegate stale
+snapshot retries to Odoo's outer transaction retry boundary. Expired keys are
+reused by restarting their existing request row; no cleanup cron runs. The
+legacy `appointment.booking.idempotency_key` field/index remain for existing
+data but are not used for replay. Payment request idempotency remains future
+work.
+
 ## 7. Stage 5 — REST API and authentication
 
 - **Objective:** Full `/api/v1/` surface per API_SPEC §§2–6 (reads, availability, booking lifecycle, profile). *(PRD Internal Phase 4)*
@@ -230,7 +282,7 @@ Checked against PRD before finalizing this plan:
 | 7 | Public (unauthenticated) business/service browsing | Public read-only | Stage 5 |
 | 8 | Pagination defaults/max | 20 / 100 | Stage 5 |
 | 9 | Money representation in JSON | Decimal strings | Stage 5 contracts |
-| 10 | Idempotency-Key retention | 24 h per customer | Stage 5/6 |
+| 10 | Idempotency-Key retention | 24 h per customer — approved in STEP 9D-C | Implemented |
 | 11 | Pending-payment hold duration before slot release | Undecided — must pick before Stage 6 | Stage 6 |
 | 12 | Custom-question answer payload typing | Typed value fields per question type | Stage 4/5 |
 | 13 | Multi-business deployment: shared DB + record rules vs separate DBs (PRD §12 open point) | Shared DB + record rules (assumed) | Stage 3 |

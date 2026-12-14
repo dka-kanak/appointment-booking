@@ -3,5 +3,8 @@ from . import test_appointment_service
 from . import test_appointment_staff
 from . import test_appointment_question
 from . import test_appointment_booking
+from . import test_appointment_concurrency
+from . import test_booking_service
+from . import test_booking_idempotency
 from . import test_appointment_answer
 from . import test_appointment_availability

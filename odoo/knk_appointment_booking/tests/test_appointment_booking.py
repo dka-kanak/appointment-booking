@@ -5,6 +5,7 @@ from datetime import date
 from psycopg2 import IntegrityError
 
 from odoo.exceptions import AccessError, ValidationError
+from odoo.models import get_public_method
 from odoo.tests.common import TransactionCase, new_test_user
 
 
@@ -202,27 +203,32 @@ class TestAppointmentBooking(TransactionCase):
             'service_price': 600.0,
             'discount': 10.0,
             'tax_amount': 5.0,
-            'booking_timezone': 'UTC',
-            'appointment_date': date(2026, 12, 15),
-            'booking_status': 'confirmed',
             'payment_status': 'paid',
         })
         self.assertEqual(booking.service_name, 'Admin Snapshot')
         self.assertEqual(booking.duration, 90)
         self.assertEqual(booking.service_price, 600.0)
         self.assertEqual(booking.total_amount, 595.0)
-        self.assertEqual(booking.booking_timezone, 'UTC')
-        self.assertEqual(booking.booking_status, 'confirmed')
+        self.assertEqual(booking.booking_timezone, 'Asia/Kolkata')
+        self.assertEqual(booking.booking_status, 'draft')
         self.assertEqual(booking.payment_status, 'paid')
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin).write({'booking_status': 'confirmed'})
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin).write({'booking_timezone': 'UTC'})
 
-    def test_private_internal_write_hook_for_transitions(self):
+    def test_internal_write_hook_cannot_bypass_reservation_invariants(self):
         booking = self.Booking.create(self._booking_vals(
             start='2026-12-15 21:00:00', end='2026-12-15 21:45:00'))
+        with self.assertRaises(AccessError):
+            booking.with_user(self.manager_1)._write_internal({
+                'booking_status': 'confirmed',
+                'payment_status': 'paid',
+            })
+        self.assertEqual(booking.booking_status, 'draft')
         booking.with_user(self.manager_1)._write_internal({
-            'booking_status': 'confirmed',
             'payment_status': 'paid',
         })
-        self.assertEqual(booking.booking_status, 'confirmed')
         self.assertEqual(booking.payment_status, 'paid')
 
     def test_manager_cannot_forge_snapshots_on_create(self):
@@ -264,13 +270,32 @@ class TestAppointmentBooking(TransactionCase):
         self.assertEqual(booking.booking_status, 'draft')
         self.assertEqual(booking.payment_status, 'unpaid')
 
-    def test_admin_can_set_initial_status_on_create(self):
+    def test_admin_cannot_create_blocking_booking_through_generic_orm(self):
+        with self.assertRaises(ValidationError):
+            with self.cr.savepoint():
+                self.Booking.with_user(self.admin).create(self._booking_vals(
+                    booking_status='confirmed',
+                    payment_status='pending',
+                ))
+
+    def test_generic_write_cannot_move_or_promote_booking(self):
         booking = self.Booking.create(self._booking_vals(
-            booking_status='confirmed',
-            payment_status='pending',
-        ))
-        self.assertEqual(booking.booking_status, 'confirmed')
-        self.assertEqual(booking.payment_status, 'pending')
+            start='2026-12-15 22:00:00', end='2026-12-15 22:45:00'))
+        original_start = booking.start_datetime
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin).write({
+                'start_datetime': '2026-12-15 23:00:00',
+                'end_datetime': '2026-12-15 23:45:00',
+            })
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin).write({'booking_status': 'confirmed'})
+        self.assertEqual(booking.start_datetime, original_start)
+        self.assertEqual(booking.booking_status, 'draft')
+
+    def test_atomic_entry_points_are_not_public_rpc_methods(self):
+        for method_name in ('_reserve_atomic', '_reschedule_atomic'):
+            with self.assertRaises(AccessError):
+                get_public_method(self.Booking, method_name)
 
     def test_admin_can_supply_explicit_snapshots_on_create(self):
         booking = self.Booking.create(self._booking_vals(

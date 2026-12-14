@@ -9,12 +9,12 @@ from odoo.exceptions import AccessError, ValidationError
 class AppointmentBooking(models.Model):
     """Appointment booking record (PRD §4.7, §11.4).
 
-    This stage implements the booking **data foundation** only: required
-    relationships, historical snapshots, financial fields, question
-    answers and backend views. The availability engine, atomic slot
-    reservation, pending-payment holds, cancellation/rescheduling
-    workflows, notifications and the REST API belong to later stages
-    and are intentionally not implemented here.
+    The model stores booking relationships and historical snapshots and
+    provides private atomic reservation/rescheduling entry points backed by
+    the availability engine. Generic ORM operations cannot create or move
+    blocking bookings or change lifecycle status. A private booking service
+    orchestrates reservation, rescheduling and cancellation. Payment-provider
+    integration, notifications and the REST API belong to later stages.
 
     Historical snapshots (approved decisions D5/D6/D7): the fields
     ``service_name``, ``staff_name``, ``customer_name``,
@@ -51,6 +51,8 @@ class AppointmentBooking(models.Model):
     # Step 9B: opt in to automatic company-consistency checks for the
     # business/service/staff references (all share the business company).
     _check_company_auto = True
+    _ATOMIC_WRITE_TOKEN = object()
+    _LIFECYCLE_WRITE_TOKEN = object()
 
     _unique_booking_reference = models.UniqueIndex(
         '(name)',
@@ -70,16 +72,29 @@ class AppointmentBooking(models.Model):
     _booking_slot_idx.message = (
         "Booking staff/period lookup index used by the availability engine.")
 
-    # Fields that ordinary (non-administrator) users must not change after
-    # creation. They are historical snapshots, financial snapshots or
-    # lifecycle states. Class-level so tests and future server-side
-    # transitions share the exact same definition.
+    # Fields ordinary users must not change after creation. Scheduling
+    # invariants below additionally apply to administrators. Class-level so
+    # tests and future server-side transitions share one definition.
     _PROTECTED_WRITE_FIELDS = frozenset({
         'service_name', 'staff_name', 'customer_name', 'customer_phone',
         'customer_email', 'duration', 'service_price', 'discount',
         'tax_amount', 'total_amount', 'currency_id', 'booking_timezone',
         'appointment_date', 'booking_status', 'payment_status',
         'buffer_before_snapshot', 'buffer_after_snapshot',
+    })
+    _SCHEDULING_WRITE_FIELDS = frozenset({
+        'business_id', 'service_id', 'staff_id', 'appointment_date',
+        'start_datetime', 'end_datetime', 'booking_timezone',
+        'buffer_before_snapshot', 'buffer_after_snapshot',
+    })
+    _AVAILABILITY_WRITE_FIELDS = _SCHEDULING_WRITE_FIELDS | frozenset({
+        'hold_expires_at',
+    })
+    _NON_BLOCKING_STATUSES = frozenset({
+        'draft', 'cancelled', 'rejected', 'no_show',
+    })
+    _RESCHEDULABLE_STATUSES = frozenset({
+        'confirmed', 'pending_confirmation', 'draft',
     })
 
     # --- Booking identity ---------------------------------------------
@@ -213,8 +228,9 @@ class AppointmentBooking(models.Model):
              "stage (approved decision D2).")
     idempotency_key = fields.Char(
         readonly=True, index=True, copy=False,
-        help="Client-provided idempotency key for booking creation. "
-             "Replay handling is implemented in the later API stage.")
+        help="Legacy compatibility field retained for existing records. "
+             "Booking-create idempotency is enforced by "
+             "appointment.idempotency.request.")
 
     # --- Computed totals ----------------------------------------------
     @api.depends('service_price', 'discount', 'tax_amount')
@@ -252,6 +268,17 @@ class AppointmentBooking(models.Model):
         Staff = self.env['appointment.staff']
         Partner = self.env['res.partner']
         is_admin = self._is_system_admin()
+
+        # Generic ORM creation may create non-blocking drafts or historical
+        # terminal records, but it must never create a booking that occupies
+        # staff time. Blocking bookings go through _reserve_atomic().
+        if is_admin:
+            for vals in vals_list:
+                status = vals.get('booking_status', 'draft')
+                if status not in self._NON_BLOCKING_STATUSES:
+                    raise ValidationError(_(
+                        "Blocking bookings must be created through the "
+                        "atomic reservation flow."))
 
         # Cross-business hardening: a non-administrator may only create
         # bookings for a business they can write (i.e. manage). The
@@ -372,10 +399,10 @@ class AppointmentBooking(models.Model):
         return (current or False) == (new or False)
 
     @api.model
-    def _protected_write_changes(self, vals):
+    def _protected_write_changes(self, vals, field_names=None):
         """Labels of protected fields whose value would actually change."""
         changed = []
-        for fname in self._PROTECTED_WRITE_FIELDS:
+        for fname in (field_names or self._PROTECTED_WRITE_FIELDS):
             if fname not in vals:
                 continue
             field = self._fields[fname]
@@ -387,6 +414,21 @@ class AppointmentBooking(models.Model):
 
     def write(self, vals):
         is_admin = self._is_system_admin()
+        if 'booking_status' in vals:
+            changed_status = self._protected_write_changes(
+                vals, {'booking_status'})
+            if changed_status:
+                raise AccessError(_(
+                    "Booking lifecycle changes must use a validated "
+                    "internal lifecycle operation."))
+        self._check_booking_write_invariants(vals)
+        availability_changes = self._protected_write_changes(
+            vals, self._AVAILABILITY_WRITE_FIELDS)
+        if availability_changes:
+            raise AccessError(_(
+                "Availability-affecting fields can only be changed through "
+                "validated atomic booking flows: %(fields)s.",
+                fields=", ".join(availability_changes)))
         if not is_admin:
             changed = self._protected_write_changes(vals)
             if changed:
@@ -403,14 +445,213 @@ class AppointmentBooking(models.Model):
         return super().write(vals)
 
     def _write_internal(self, vals):
-        """Private server-side write hook for controlled transitions.
+        """Apply internal non-scheduling changes without bypassing invariants.
 
-        Leading-underscore methods are not exposed over RPC. Future
-        lifecycle/payment services must validate their transition and
-        then call this to bypass the non-admin protected-field guard;
-        normal ACL and field-access checks still apply.
+        Status changes that would newly block a slot and all scheduling-field
+        changes still require the atomic reservation/reschedule methods.
         """
+        self._check_booking_write_invariants(vals)
+        if 'booking_status' in vals and self._protected_write_changes(
+                vals, {'booking_status'}):
+            raise AccessError(_(
+                "Booking lifecycle changes must use a validated "
+                "internal lifecycle operation."))
+        availability_changes = self._protected_write_changes(
+            vals, self._AVAILABILITY_WRITE_FIELDS)
+        if availability_changes:
+            raise AccessError(_(
+                "Availability-affecting fields can only be changed through "
+                "validated atomic booking flows: %(fields)s.",
+                fields=", ".join(availability_changes)))
         return super().write(vals)
+
+    def _check_booking_write_invariants(self, vals):
+        """Reject status changes that would occupy an unreserved slot."""
+        if 'booking_status' not in vals \
+                and 'hold_expires_at' not in vals:
+            return
+        Availability = self.env['appointment.availability']
+        now_naive = fields.Datetime.to_datetime(fields.Datetime.now())
+        for record in self:
+            new_status = vals.get('booking_status', record.booking_status)
+            new_hold = vals.get('hold_expires_at', record.hold_expires_at)
+            new_hold = fields.Datetime.to_datetime(new_hold) if new_hold else False
+            was_blocking = Availability._status_blocks(
+                record.booking_status, record.hold_expires_at, now_naive)
+            will_block = Availability._status_blocks(
+                new_status, new_hold, now_naive)
+            if will_block and not was_blocking:
+                raise AccessError(_(
+                    "A booking can only enter a blocking state through an "
+                    "atomic reservation or validated lifecycle service."))
+
+    def _write_atomic(self, vals, *, token=None):
+        """Write fields after an atomic reservation/reschedule validated them.
+
+        This private hook is used only after the staff locks and authoritative
+        availability check. It intentionally delegates to the next ORM layer
+        so mail.thread tracking and standard ORM constraints remain active.
+        """
+        if token is not self._ATOMIC_WRITE_TOKEN:
+            raise AccessError(_(
+                "Atomic booking writes are only available to the validated "
+                "reservation and rescheduling flows."))
+        if 'booking_status' in vals:
+            if self.booking_status != 'draft' or vals['booking_status'] not in {
+                    'confirmed', 'pending_confirmation'}:
+                raise AccessError(_(
+                    "The atomic reservation path can only confirm a new "
+                    "draft booking."))
+        return super().write(vals)
+
+    def _write_lifecycle(self, vals, *, token=None):
+        """Write a status transition after lifecycle policy validation."""
+        if token is not self._LIFECYCLE_WRITE_TOKEN:
+            raise AccessError(_(
+                "Lifecycle writes are only available to validated internal "
+                "booking operations."))
+        allowed = {'booking_status', 'cancellation_reason', 'hold_expires_at'}
+        if set(vals) - allowed:
+            raise AccessError(_(
+                "A lifecycle operation cannot change unrelated booking fields."))
+        if vals.get('booking_status') != 'cancelled' \
+                or self.booking_status not in {
+                    'draft', 'pending_confirmation', 'confirmed'}:
+            raise AccessError(_(
+                "The lifecycle operation does not allow this status transition."))
+        if not isinstance(vals.get('cancellation_reason'), str) \
+                or not vals['cancellation_reason'].strip():
+            raise ValidationError(_("A cancellation reason is required."))
+        return super().write(vals)
+
+    @api.model
+    def _reserve_atomic(self, business, service, customer, local_date,
+                        start_time, staff=None, booking_source='website',
+                        customer_notes=False, now=None):
+        """Atomically reserve an available slot and create its booking.
+
+        This private server-side entry point is intended for trusted booking
+        services. Generic create/write cannot create or move blocking
+        bookings. For Any Staff, all eligible staff rows are locked before availability and
+        least-loaded selection are recalculated. The lock and booking write
+        belong to the caller's Odoo transaction; this method never commits.
+        """
+        Availability = self.env['appointment.availability']
+        business = Availability._coerce_business(business)
+        service = Availability._coerce_service(service)
+        staff = Availability._coerce_staff(staff)
+        if isinstance(customer, int):
+            customer = self.env['res.partner'].browse(customer)
+        if not business or not business.exists() \
+                or not service or not service.exists() \
+                or not customer or not customer.exists():
+            raise ValidationError(_(
+                "Business, service and customer are required."))
+
+        business.check_access('read')
+        service.check_access('read')
+        if not self._is_system_admin():
+            business.check_access('write')
+        reason = Availability._check_configuration(business, service)
+        if reason:
+            raise ValidationError(_(
+                "The business or service is not available for booking."))
+
+        candidates = Availability._resolve_candidates(business, service, staff)
+        if not candidates:
+            raise ValidationError(_("No eligible staff member is available."))
+        Availability._lock_staff_rows(candidates.ids)
+
+        result = Availability.validate_slot(
+            business, service, local_date, start_time, staff=staff, now=now)
+        if not result.get('available'):
+            raise ValidationError(_(
+                "The requested appointment slot is no longer available."))
+
+        selected_staff = result['staff']
+        slot = result['slot']
+        buffer_before, buffer_after = service._effective_buffers(business)
+        status = 'confirmed' if business.confirmation_mode == 'auto' \
+            else 'pending_confirmation'
+        booking = self.create({
+            'business_id': business.id,
+            'service_id': service.id,
+            'staff_id': selected_staff.id,
+            'customer_id': customer.id,
+            'booking_source': booking_source,
+            'customer_notes': customer_notes or False,
+            # Generic create is intentionally limited to non-blocking states.
+            'booking_status': 'draft',
+            'payment_status': 'unpaid',
+            'booking_timezone': result['timezone'],
+            'appointment_date': fields.Date.to_date(local_date),
+            'start_datetime': fields.Datetime.to_string(
+                slot['start'].replace(tzinfo=None)),
+            'end_datetime': fields.Datetime.to_string(
+                slot['end'].replace(tzinfo=None)),
+            'buffer_before_snapshot': buffer_before,
+            'buffer_after_snapshot': buffer_after,
+        })
+        # The staff lock and slot validation above authorize this transition.
+        booking._write_atomic(
+            {'booking_status': status}, token=self._ATOMIC_WRITE_TOKEN)
+        return booking
+
+    def _reschedule_atomic(self, local_date, start_time, staff=None, now=None):
+        """Atomically move one booking to a freshly validated slot.
+
+        The current staff and every eligible target staff member are locked
+        together in ascending ID order. The current booking is excluded from
+        the post-lock availability check and changed in this transaction.
+        """
+        self.ensure_one()
+        self.check_access('write')
+        if self.booking_status not in self._RESCHEDULABLE_STATUSES:
+            raise ValidationError(_(
+                "This booking status does not allow rescheduling."))
+        Availability = self.env['appointment.availability']
+        business = self.business_id
+        service = self.service_id
+        staff = Availability._coerce_staff(staff)
+        candidates = Availability._resolve_candidates(business, service, staff)
+        if not candidates:
+            raise ValidationError(_("No eligible staff member is available."))
+        Availability._lock_staff_rows(candidates.ids + [self.staff_id.id])
+
+        result = Availability.validate_slot(
+            business, service, local_date, start_time, staff=staff,
+            exclude_booking=self, now=now)
+        if not result.get('available'):
+            raise ValidationError(_(
+                "The requested appointment slot is no longer available."))
+        selected_staff = result['staff']
+        slot = result['slot']
+        buffer_before, buffer_after = service._effective_buffers(business)
+        old_start = self.start_datetime
+        old_end = self.end_datetime
+        self._write_atomic({
+            'staff_id': selected_staff.id,
+            'staff_name': selected_staff.name,
+            'appointment_date': fields.Date.to_date(local_date),
+            'start_datetime': fields.Datetime.to_string(
+                slot['start'].replace(tzinfo=None)),
+            'end_datetime': fields.Datetime.to_string(
+                slot['end'].replace(tzinfo=None)),
+            'buffer_before_snapshot': buffer_before,
+            'buffer_after_snapshot': buffer_after,
+        }, token=self._ATOMIC_WRITE_TOKEN)
+        self.message_post(
+            body=_(
+                "Appointment rescheduled from %(old_start)s–%(old_end)s "
+                "to %(new_start)s–%(new_end)s.",
+                old_start=fields.Datetime.to_string(old_start),
+                old_end=fields.Datetime.to_string(old_end),
+                new_start=fields.Datetime.to_string(self.start_datetime),
+                new_end=fields.Datetime.to_string(self.end_datetime),
+            ),
+            subtype_xmlid='mail.mt_note',
+        )
+        return self
 
     # --- Validity -----------------------------------------------------
     @api.constrains('business_id', 'service_id')

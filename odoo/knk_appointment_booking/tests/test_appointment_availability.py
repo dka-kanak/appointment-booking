@@ -4,7 +4,7 @@ from datetime import UTC, date, datetime, time, timedelta
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
-from odoo.exceptions import ValidationError
+from odoo.exceptions import AccessError, ValidationError
 from odoo.tests.common import TransactionCase, new_test_user
 
 
@@ -32,6 +32,9 @@ class TestAppointmentAvailability(TransactionCase):
         cls.manager_1 = new_test_user(
             cls.env, login='avail_manager_1',
             groups='knk_appointment_booking.group_appointment_manager')
+        cls.reader = new_test_user(
+            cls.env, login='avail_reader_1',
+            groups='knk_appointment_booking.group_appointment_user')
         cls.admin = cls.env.ref('base.user_admin')
 
         cls.now_utc = datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)
@@ -120,23 +123,37 @@ class TestAppointmentAvailability(TransactionCase):
         return self._make_schedule(
             name, [(d, 9, 18) for d in range(0, 5)])
 
+    def _enable_staff_schedule(self):
+        calendar = self._work_week_schedule('Atomic Lifecycle Schedule')
+        self.staff_1.write({'working_schedule_id': calendar.id})
+        return calendar
+
     def _make_booking(self, staff, start, end, status='confirmed',
                       business=None, service=None, buffer_before=0,
                       buffer_after=0, hold_expires_at=None):
-        return self.Booking.create({
+        booking = self.Booking.create({
             'business_id': (business or self.business_utc).id,
             'service_id': (service or self.service_30).id,
             'staff_id': staff.id,
             'customer_id': self.customer.id,
             'start_datetime': self._naive_utc(start),
             'end_datetime': self._naive_utc(end),
-            'booking_status': status,
+            'booking_status': 'draft',
             'buffer_before_snapshot': buffer_before,
             'buffer_after_snapshot': buffer_after,
             'hold_expires_at': self._naive_utc(hold_expires_at)
             if hold_expires_at else None,
             'booking_timezone': 'UTC',
         })
+        # Availability fixtures represent rows created by earlier lifecycle
+        # operations. Seed their persisted status directly inside this test
+        # transaction; production status changes use the service boundary.
+        if status != 'draft':
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET booking_status = %s WHERE id = %s",
+                [status, booking.id])
+            booking.invalidate_recordset(['booking_status'])
+        return booking
 
     def _slots(self, business, service, local_date, staff=None,
                exclude_booking=None, now=None):
@@ -264,6 +281,71 @@ class TestAppointmentAvailability(TransactionCase):
         self.assertIn(datetime.combine(
             self.leave_date, time(11)).replace(tzinfo=UTC), starts)
 
+    def test_kolkata_leave_crossing_utc_midnight_uses_local_date(self):
+        calendar = self._work_week_schedule('Kolkata Local Date Schedule')
+        staff = self.Staff.create({
+            'name': 'Kolkata Local Date Staff',
+            'business_id': self.business_kolkata.id,
+            'working_schedule_id': calendar.id,
+        })
+        service = self.Service.create({
+            'name': 'Kolkata Local Date Service',
+            'business_id': self.business_kolkata.id,
+            'duration': 30,
+            'slot_interval': 30,
+            'staff_ids': [(6, 0, [staff.id])],
+        })
+        # This leave is Dec 21 00:00-10:00 in Kolkata, but begins on Dec 20 UTC.
+        self.Calendar.env['resource.calendar.leaves'].create({
+            'name': 'Kolkata Midnight Leave',
+            'calendar_id': calendar.id,
+            'date_from': self._naive_utc(
+                datetime(2026, 12, 20, 18, 30, tzinfo=UTC)),
+            'date_to': self._naive_utc(
+                datetime(2026, 12, 21, 4, 30, tzinfo=UTC)),
+            'count_as': 'absence',
+        })
+
+        starts = self._slot_starts(
+            self.business_kolkata, service, self.leave_date,
+            staff=staff, now=self.now_utc)
+        self.assertNotIn(datetime(2026, 12, 21, 3, 30, tzinfo=UTC), starts)
+        self.assertIn(datetime(2026, 12, 21, 4, 30, tzinfo=UTC), starts)
+
+    def test_buffered_booking_touching_candidate_after_buffer_is_not_overlap(self):
+        calendar = self._work_week_schedule()
+        self.staff_1.write({'working_schedule_id': calendar.id})
+        self.service_30.write({'buffer_before': 5, 'buffer_after': 0})
+        # Existing padded end 09:25 exactly touches candidate padded start.
+        self._make_booking(
+            self.staff_1,
+            datetime.combine(self.leave_date, time(8, 35)).replace(tzinfo=UTC),
+            datetime.combine(self.leave_date, time(9, 5)).replace(tzinfo=UTC),
+            buffer_after=20)
+
+        starts = self._slot_starts(
+            self.business_utc, self.service_30, self.leave_date,
+            staff=self.staff_1, now=self.now_utc)
+        self.assertIn(datetime.combine(
+            self.leave_date, time(9, 30)).replace(tzinfo=UTC), starts)
+
+    def test_buffered_booking_touching_candidate_before_buffer_is_not_overlap(self):
+        calendar = self._work_week_schedule()
+        self.staff_1.write({'working_schedule_id': calendar.id})
+        self.service_30.write({'buffer_before': 0, 'buffer_after': 5})
+        # Existing padded start 09:35 exactly touches candidate padded end.
+        self._make_booking(
+            self.staff_1,
+            datetime.combine(self.leave_date, time(9, 55)).replace(tzinfo=UTC),
+            datetime.combine(self.leave_date, time(10, 25)).replace(tzinfo=UTC),
+            buffer_before=20)
+
+        starts = self._slot_starts(
+            self.business_utc, self.service_30, self.leave_date,
+            staff=self.staff_1, now=self.now_utc)
+        self.assertIn(datetime.combine(
+            self.leave_date, time(9)).replace(tzinfo=UTC), starts)
+
     def test_resource_leave_on_unrelated_calendar_does_not_block(self):
         staff_calendar = self._work_week_schedule('Staff Schedule')
         resource_calendar = self._work_week_schedule('Resource Schedule')
@@ -372,7 +454,7 @@ class TestAppointmentAvailability(TransactionCase):
         resource = self.Resource.create({
             'name': 'Priya Resource', 'calendar_id': calendar.id,})
         self.staff_1.write({'resource_id': resource.id})
-        # Leave 09:00-17:00 on Monday; only the 17:00-17:30 slot survives.
+        # Leave 09:00-17:00 on Monday; 17:00-18:00 remains available.
         self.Calendar.env['resource.calendar.leaves'].create({
             'name': 'Priya Leave',
             'resource_id': resource.id,
@@ -391,7 +473,9 @@ class TestAppointmentAvailability(TransactionCase):
             self.business_utc, self.service_30, self.leave_date,
             staff=self.staff_2, now=self.now_utc)
         self.assertEqual(staff1_starts, {
-            datetime.combine(self.leave_date, time(17)).replace(tzinfo=UTC)})
+            datetime.combine(self.leave_date, time(17)).replace(tzinfo=UTC),
+            datetime.combine(self.leave_date, time(17, 30)).replace(tzinfo=UTC),
+        })
         self.assertTrue(staff2_starts)
 
     def test_working_time_leave_does_not_block(self):
@@ -585,20 +669,48 @@ class TestAppointmentAvailability(TransactionCase):
                 self.business_utc, self.service_30, self.leave_date,
                 staff=self.staff_1, now=self.now_utc)
 
-        admin_booking = booking.with_user(self.admin)
         self.assertFalse(is_available())  # confirmed blocks
-        for status in ('cancelled', 'draft'):
-            admin_booking.write({'booking_status': status})
-            self.assertTrue(is_available(), msg=f"{status} must not block")
+        self.env['appointment.booking.service']._cancel_booking(
+            self.customer, booking, 'Fixture cancellation')
+        self.assertTrue(is_available(), msg="cancelled booking must not block")
 
-        admin_booking.write({
-            'booking_status': 'pending_confirmation',
-            'hold_expires_at': self._naive_utc(
-                datetime(2026, 12, 15, 9, tzinfo=UTC)),
-        })
+        draft = self._make_booking(
+            self.staff_1,
+            datetime.combine(previous_day, time(23, 30)).replace(tzinfo=UTC),
+            datetime.combine(previous_day, time(23, 45)).replace(tzinfo=UTC),
+            status='draft', buffer_after=600)
+        self.assertTrue(is_available(), msg="draft booking must not block")
+
+        expired_pending = self._make_booking(
+            self.staff_1,
+            datetime.combine(previous_day, time(23, 30)).replace(tzinfo=UTC),
+            datetime.combine(previous_day, time(23, 45)).replace(tzinfo=UTC),
+            status='pending_confirmation', buffer_after=600,
+            hold_expires_at=datetime(2020, 1, 1, tzinfo=UTC))
         self.assertTrue(is_available(), msg="expired pending hold must not block")
-        admin_booking.write({'hold_expires_at': False})
+        pending = self._make_booking(
+            self.staff_1,
+            datetime.combine(previous_day, time(23, 30)).replace(tzinfo=UTC),
+            datetime.combine(previous_day, time(23, 45)).replace(tzinfo=UTC),
+            status='pending_confirmation', buffer_after=600)
         self.assertFalse(is_available(), msg="pending booking without hold blocks")
+
+    def test_expired_pending_booking_cannot_be_promoted_without_atomic_validation(self):
+        booking = self._make_booking(
+            self.staff_1,
+            datetime(2026, 12, 16, 10, tzinfo=UTC),
+            datetime(2026, 12, 16, 10, 30, tzinfo=UTC),
+            status='pending_confirmation',
+            hold_expires_at=datetime(2020, 1, 1, tzinfo=UTC))
+        before = (booking.booking_status, booking.hold_expires_at)
+
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin).write({'booking_status': 'confirmed'})
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin).write({
+                'hold_expires_at': datetime(2030, 1, 1),
+            })
+        self.assertEqual((booking.booking_status, booking.hold_expires_at), before)
 
     def test_boundary_buffered_bookings_are_isolated_by_staff_and_business(self):
         calendar = self._work_week_schedule()
@@ -766,25 +878,24 @@ class TestAppointmentAvailability(TransactionCase):
             tzinfo=None)
         expired = datetime(2026, 12, 15, 9, 0, tzinfo=UTC).replace(
             tzinfo=None)
-        matrix = {
-            'draft': False,
-            'cancelled': False,
-            'rejected': False,
-            'no_show': False,
-            'pending_confirmation': True,          # no hold -> blocks
-            'pending_confirmation_expired': False,  # expired hold -> free
-            'confirmed': True,
-            'checked_in': True,
-            'in_progress': True,
-            'completed': True,
-            'future_status': True,                  # fail closed
-        }
-        for status, expected in matrix.items():
-            hold = None if status != 'pending_confirmation_expired' else expired
+        cases = [
+            ('draft', None, False),
+            ('cancelled', None, False),
+            ('rejected', None, False),
+            ('no_show', None, False),
+            ('pending_confirmation', None, True),
+            ('pending_confirmation', expired, False),
+            ('confirmed', None, True),
+            ('checked_in', None, True),
+            ('in_progress', None, True),
+            ('completed', None, True),
+            ('future_status', None, True),
+        ]
+        for status, hold, expected in cases:
             self.assertEqual(
                 self.Availability._status_blocks(status, hold, now_naive),
                 expected,
-                msg=status)
+                msg=f'{status} hold={hold}')
 
     # ------------------------------------------------------------------
     # slot generation
@@ -1023,7 +1134,7 @@ class TestAppointmentAvailability(TransactionCase):
             'duration': 30, 'slot_interval': 30,})
         service.write({'staff_ids': [(6, 0, [ny_staff.id])]})
         # 2026-11-01 (Sunday): 01:00-02:00 occurs twice. fold=0 -> first.
-        now_ny = datetime(2026, 11, 1, 12, 0, 0, tzinfo=UTC)
+        now_ny = datetime(2026, 11, 1, 4, 0, 0, tzinfo=UTC)
         result = self.Availability.validate_slot(
             ny, service, date(2026, 11, 1), '01:30',
             staff=ny_staff, now=now_ny)
@@ -1031,6 +1142,69 @@ class TestAppointmentAvailability(TransactionCase):
         # fold=0 (EDT, UTC-4) -> 05:30 UTC, not fold=1 (EST, UTC-5 -> 06:30).
         self.assertEqual(result['slot']['start'].hour, 5)
         self.assertEqual(result['slot']['start'].minute, 30)
+        slots = self._slots(
+            ny, service, date(2026, 11, 1), staff=ny_staff, now=now_ny)
+        labels = [slot['local_start'] for slot in slots]
+        self.assertEqual(len(labels), len(set(labels)))
+        first_fold_slot = next(slot for slot in slots
+                               if slot['local_start'] == '01:30')
+        self.assertEqual(first_fold_slot['start'].hour, 5)
+        self.assertEqual(first_fold_slot['start'].minute, 30)
+
+    def test_fall_back_leave_does_not_publish_second_fold_slot(self):
+        business = self.Business.create({
+            'name': 'Fall Back Leave Business',
+            'timezone': 'America/New_York',
+            'manager_user_ids': [(6, 0, [self.manager_1.id])],
+        })
+        calendar = self.Calendar.create({
+            'name': 'Fall Back Leave Schedule',
+            'calendar_type': 'fixed',
+            'company_id': self.env.company.id,
+            'attendance_ids': [(0, 0, {
+                'dayofweek': '6', 'hour_from': 0, 'hour_to': 4,
+            })],
+        })
+        staff = self.Staff.create({
+            'name': 'Fall Back Leave Staff',
+            'business_id': business.id,
+            'working_schedule_id': calendar.id,
+        })
+        service = self.Service.create({
+            'name': 'Fall Back Leave Service',
+            'business_id': business.id,
+            'duration': 30,
+            'slot_interval': 30,
+            'staff_ids': [(6, 0, [staff.id])],
+        })
+        # Spans the UTC fall-back transition. The first-fold 01:30 slot is
+        # blocked; the unlabelled second-fold occurrence must not be returned.
+        self.Calendar.env['resource.calendar.leaves'].create({
+            'name': 'Fall Back Transition Leave',
+            'calendar_id': calendar.id,
+            'date_from': self._naive_utc(
+                datetime(2026, 11, 1, 5, 45, tzinfo=UTC)),
+            'date_to': self._naive_utc(
+                datetime(2026, 11, 1, 6, 15, tzinfo=UTC)),
+            'count_as': 'absence',
+        })
+
+        now = datetime(2026, 11, 1, 4, 0, tzinfo=UTC)
+        slots = self._slots(
+            business, service, date(2026, 11, 1), staff=staff, now=now)
+        labels = [slot['local_start'] for slot in slots]
+        self.assertEqual(len(labels), len(set(labels)))
+        self.assertNotIn('01:30', labels)
+        # The leave splits the work interval at 06:15 UTC, so its new grid
+        # starts at local 01:15 (fold=1); the next published slot is 02:15.
+        self.assertIn('02:15', labels)
+
+        any_staff_slots = self._slots(
+            business, service, date(2026, 11, 1), now=now)
+        any_staff_labels = [slot['local_start'] for slot in any_staff_slots]
+        self.assertEqual(len(any_staff_labels), len(set(any_staff_labels)))
+        self.assertNotIn('01:30', any_staff_labels)
+        self.assertIn('02:15', any_staff_labels)
 
     def test_server_timezone_does_not_affect_output(self):
         calendar = self._work_week_schedule()
@@ -1160,3 +1334,94 @@ class TestAppointmentAvailability(TransactionCase):
             now=self.now_utc)
         self.assertTrue(dates)
         self.assertFalse(any(d['available'] for d in dates))
+
+    def test_atomic_reservation_and_confirmed_reschedule_keep_one_record_and_chatter(self):
+        self._enable_staff_schedule()
+        self.business_utc.write({'confirmation_mode': 'auto'})
+        booking = self.Booking._reserve_atomic(
+            self.business_utc, self.service_30, self.customer,
+            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
+        self.assertEqual(booking.booking_status, 'confirmed')
+        booking_id = booking.id
+
+        result = booking._reschedule_atomic(
+            self.test_date, '11:00', staff=self.staff_1, now=self.now_utc)
+
+        self.assertEqual(result.id, booking_id)
+        self.assertEqual(result.start_datetime,
+                         datetime(2026, 12, 16, 11, 0))
+        with self.assertRaises(AccessError):
+            result.with_user(self.admin).write({
+                'start_datetime': '2026-12-16 12:00:00',
+                'end_datetime': '2026-12-16 12:30:00',
+            })
+        result.write({'customer_notes': 'Call before arrival'})
+        self.assertEqual(result.customer_notes, 'Call before arrival')
+        audit_messages = result.message_ids.filtered(
+            lambda message: 'Appointment rescheduled' in message.body)
+        self.assertTrue(audit_messages)
+        self.assertTrue(any(
+            '10:00:00' in message.body and '11:00:00' in message.body
+            for message in audit_messages))
+
+    def test_pending_confirmation_can_be_rescheduled(self):
+        self._enable_staff_schedule()
+        self.business_utc.write({'confirmation_mode': 'manual'})
+        booking = self.Booking._reserve_atomic(
+            self.business_utc, self.service_30, self.customer,
+            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
+        self.assertEqual(booking.booking_status, 'pending_confirmation')
+
+        booking._reschedule_atomic(
+            self.test_date, '11:00', staff=self.staff_1, now=self.now_utc)
+
+        self.assertEqual(booking.booking_status, 'pending_confirmation')
+        self.assertEqual(booking.start_datetime,
+                         datetime(2026, 12, 16, 11, 0))
+
+    def test_draft_reschedule_is_internal_only_and_failure_keeps_original(self):
+        self._enable_staff_schedule()
+        booking = self._make_booking(
+            self.staff_1, datetime(2026, 12, 16, 9, tzinfo=UTC),
+            datetime(2026, 12, 16, 9, 30, tzinfo=UTC), status='draft')
+        original = (booking.staff_id.id, booking.appointment_date,
+                    booking.start_datetime, booking.end_datetime)
+
+        with self.assertRaises(AccessError):
+            booking.with_user(self.reader)._reschedule_atomic(
+                self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
+        self.assertEqual(
+            (booking.staff_id.id, booking.appointment_date,
+             booking.start_datetime, booking.end_datetime), original)
+
+        booking.with_user(self.manager_1)._reschedule_atomic(
+            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
+        self.assertEqual(booking.start_datetime,
+                         datetime(2026, 12, 16, 10, 0))
+
+    def test_terminal_booking_statuses_cannot_be_rescheduled(self):
+        self._enable_staff_schedule()
+        forbidden = (
+            'checked_in', 'in_progress', 'completed', 'cancelled',
+            'rejected', 'no_show',
+        )
+        for index, status in enumerate(forbidden):
+            start_hour = 9 + index % 2
+            booking = self._make_booking(
+                self.staff_1,
+                datetime(2026, 12, 16, start_hour, tzinfo=UTC),
+                datetime(2026, 12, 16, start_hour, 30, tzinfo=UTC),
+                status=status)
+            original = (booking.staff_id.id, booking.appointment_date,
+                        booking.start_datetime, booking.end_datetime,
+                        booking.buffer_before_snapshot,
+                        booking.buffer_after_snapshot)
+            with self.assertRaises(ValidationError, msg=status):
+                booking._reschedule_atomic(
+                    self.test_date, '12:00', staff=self.staff_1,
+                    now=self.now_utc)
+            self.assertEqual(
+                (booking.staff_id.id, booking.appointment_date,
+                 booking.start_datetime, booking.end_datetime,
+                 booking.buffer_before_snapshot,
+                 booking.buffer_after_snapshot), original, msg=status)

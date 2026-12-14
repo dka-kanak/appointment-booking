@@ -2,11 +2,11 @@
 
 """Availability engine and slot generation (PRD §4.9).
 
-This module is deliberately **read-only** with respect to bookings: it
-computes which appointment slots a business/service/staff combination can
-offer for a given business-local date. It creates no records, holds no
-slots and takes no locks. Final booking-time validation and concurrency
-control belong to a later step (STEP 9C-C).
+Slot-query methods are deliberately **read-only** with respect to bookings:
+they compute which appointment slots a business/service/staff combination
+can offer for a given business-local date. The model also provides the
+private staff-row lock used by the booking model's atomic reservation and
+rescheduling methods; those methods revalidate availability after locking.
 
 Working hours are taken from the existing Odoo ``resource.calendar``
 model (attendance lines, leaves) — no duplicate schedule model is
@@ -19,7 +19,8 @@ from collections import defaultdict
 from datetime import UTC, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
-from odoo import api, fields, models
+from odoo import api, fields, models, _
+from odoo.exceptions import ValidationError
 from odoo.tools.intervals import Intervals
 
 # Booking statuses that never occupy a staff member's time. Everything
@@ -238,6 +239,47 @@ class AppointmentAvailability(models.AbstractModel):
         if result.get('available'):
             return result['staff']
         return self.env['appointment.staff']
+
+    @api.model
+    def _lock_staff_rows(self, staff_ids):
+        """Serialize booking attempts for staff in a stable global order.
+
+        Odoo 20 runs PostgreSQL transactions at REPEATABLE READ. A plain
+        ``SELECT FOR UPDATE`` does not make a transaction that waited on an
+        unchanged row see bookings committed after its snapshot. Therefore
+        each acquired staff row is also updated to its existing write_date.
+        This is a semantic no-op, but creates a PostgreSQL row version: a
+        waiter with a stale snapshot receives the normal serialization
+        failure, which Odoo's request retry layer safely retries from a new
+        transaction snapshot.
+
+        All statements are parameterized. Lock acquisition itself is ordered
+        by ascending staff ID, including for Any Staff and reschedule calls.
+        """
+        ordered_ids = sorted({
+            int(staff_id) for staff_id in staff_ids if staff_id
+        })
+        if not ordered_ids:
+            return
+        Staff = self.env['appointment.staff']
+        Staff.flush_model(['write_date'])
+        self.env.cr.execute(
+            "SELECT id FROM appointment_staff "
+            "WHERE id = ANY(%s) ORDER BY id FOR UPDATE",
+            [ordered_ids],
+        )
+        locked_ids = [row[0] for row in self.env.cr.fetchall()]
+        if locked_ids != ordered_ids:
+            raise ValidationError(_(
+                "An eligible staff member is no longer available."))
+        # See the REPEATABLE READ explanation above. No user-visible staff
+        # field changes; the update only advances PostgreSQL's row version.
+        self.env.cr.execute(
+            "UPDATE appointment_staff SET write_date = write_date "
+            "WHERE id = ANY(%s)",
+            [ordered_ids],
+        )
+        Staff.invalidate_model(['write_date'])
 
     # ------------------------------------------------------------------
     # Status matrix
@@ -604,7 +646,8 @@ class AppointmentAvailability(models.AbstractModel):
         if specific_staff:
             staff, starts = per_staff[0] if per_staff else (
                 self.env['appointment.staff'], [])
-            return self._build_slots(starts, service, staff, tz)
+            return self._deduplicate_local_slots(
+                self._build_slots(starts, service, staff, tz), tz)
 
         # Any Staff: union by UTC start, then deterministic least-loaded staff.
         by_start = {}
@@ -617,17 +660,30 @@ class AppointmentAvailability(models.AbstractModel):
 
         ordered = sorted(by_start)
         slots = []
-        seen_labels = set()
         for slot_start in ordered:
             _key, staff = by_start[slot_start]
-            slot = self._make_slot(slot_start, service, staff, tz)
+            slots.append(self._make_slot(slot_start, service, staff, tz))
+        return self._deduplicate_local_slots(slots, tz)
+
+    @staticmethod
+    def _deduplicate_local_slots(slots, tz):
+        """Keep selectable wall-clock labels and their first UTC occurrence.
+
+        The response carries local labels without a UTC offset. During the
+        fall-back fold, a second-fold instant cannot be selected distinctly
+        by the caller, so omit it even if its first-fold slot was unavailable.
+        """
+        result = []
+        seen_labels = set()
+        for slot in slots:
+            local_start = slot['start'].astimezone(tz)
+            if local_start.fold:
+                continue
             if slot['local_start'] in seen_labels:
-                # Fall-back DST: the response contract cannot distinguish
-                # two identical wall-clock labels; keep the first (fold=0).
                 continue
             seen_labels.add(slot['local_start'])
-            slots.append(slot)
-        return slots
+            result.append(slot)
+        return result
 
     @api.model
     def _work_intervals(self, prefetch, candidate, calendar,
