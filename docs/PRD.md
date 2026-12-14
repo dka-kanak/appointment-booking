@@ -4,8 +4,8 @@
 **Product Name:** Appointment & Booking Management System  
 **Odoo Version:** Odoo 20.0  
 **Backend:** Odoo 20 Custom Module  
-**Mobile Application:** Flutter – Android  
-**Architecture:** Odoo Backend + REST API + Android App  
+**Mobile Application:** Flutter – iOS (Apple iPhone) — Phase 1, first release
+**Architecture:** Odoo Backend + REST API + iOS App (Phase 1); Android App (Phase 2, future)
 **Target Market:** India initially, expandable globally  
 **Document Version:** 1.0  
 **Product Type:** Multi-industry appointment scheduling SaaS
@@ -16,11 +16,11 @@
 
 ## 1.1 Vision
 
-Build a complete appointment and booking management solution using Odoo 20 as the central backend and a Flutter-based Android application for customers.
+Build a complete appointment and booking management solution using Odoo 20 as the central backend and a Flutter-based iOS application for Apple iPhone for customers. The first mobile release targets iOS only; Android is deferred to Phase 2 (future).
 
 The system should allow businesses to manage their services, employees, schedules, availability, appointments, customers, payments and reminders from Odoo.
 
-Customers should be able to discover services, select staff members, check available time slots, book appointments, make payments and manage their appointments through the Android application.
+Customers should be able to discover services, select staff members, check available time slots, book appointments, make payments and manage their appointments through the iOS application.
 
 Both applications must stay synchronized in real time through secure APIs.
 
@@ -48,7 +48,7 @@ The application should be generic enough to support multiple business types.
 5. Support booking confirmation, cancellation and rescheduling.
 6. Send automated appointment reminders.
 7. Provide centralized appointment management in Odoo.
-8. Synchronize Android and Odoo data.
+8. Synchronize iOS application and Odoo data.
 9. Support multiple businesses and multiple staff members.
 10. Keep the system modular and easy to extend.
 
@@ -67,7 +67,7 @@ The first version must include:
 - Appointment cancellation and rescheduling.
 - Customer management.
 - Appointment reminders.
-- Flutter Android application.
+- Flutter iOS application for Apple iPhone (Phase 1, first release). Android application development is Phase 2 (future) and is not part of the current development scope.
 - Secure API integration.
 - Odoo dashboard and reports.
 
@@ -83,7 +83,7 @@ Advanced features such as subscriptions, loyalty points, advanced marketing and 
                  CUSTOMER
                     |
                     v
-          FLUTTER ANDROID APP
+        FLUTTER iOS APP (IPHONE)
                     |
                     v
               REST API
@@ -135,9 +135,9 @@ Responsibilities:
 - Reports.
 - User permissions.
 
-### B. Android Application
+### B. iOS Application (Phase 1 – First Release)
 
-Flutter application responsibilities:
+Flutter application for Apple iPhone responsibilities. The same platform-agnostic Flutter codebase, Odoo backend, and REST API architecture will support Android in Phase 2 (future); no backend or API component may depend on iOS-specific functionality:
 
 - Customer registration/login.
 - Browse businesses and services.
@@ -167,13 +167,13 @@ Odoo must remain the single source of truth.
 
 Examples:
 
-- Appointment created in Android → saved in Odoo.
-- Appointment created in Odoo → visible in Android.
-- Staff availability changed in Odoo → reflected in Android.
-- Appointment cancelled in Odoo → reflected in Android.
-- Payment status updated in Odoo → reflected in Android.
+- Appointment created in iOS application → saved in Odoo.
+- Appointment created in Odoo → visible in iOS application.
+- Staff availability changed in Odoo → reflected in iOS application.
+- Appointment cancelled in Odoo → reflected in iOS application.
+- Payment status updated in Odoo → reflected in iOS application.
 
-The Android application must never independently decide whether a slot is available or whether a booking is confirmed.
+The iOS application (Phase 1) — and the future Android application (Phase 2) — must never independently decide whether a slot is available or whether a booking is confirmed.
 
 ---
 
@@ -484,7 +484,7 @@ Fields:
 - Each service can have a different price.
 - Services can be temporarily disabled.
 - Service duration must be used by the availability engine.
-- Service price must be retrieved from Odoo, not calculated or trusted from Android.
+- Service price must be retrieved from Odoo, not calculated or trusted from the mobile application.
 
 ## 4.4 Service Categories
 
@@ -605,7 +605,7 @@ Each appointment should contain:
 | Discount | Optional discount |
 | Total Amount | Final amount |
 | Payment Status | Payment state |
-| Booking Source | Android, Odoo, Website, Admin |
+| Booking Source | iOS (Phase 1), Android (Phase 2, future), Odoo, Website, Admin |
 | Booking Status | Appointment lifecycle |
 | Customer Notes | Customer instructions |
 | Internal Notes | Staff/admin notes |
@@ -716,7 +716,7 @@ Possible slots:
 
 ### Double Booking Prevention
 
-Availability shown in Android is only an initial indication.
+Availability shown in the iOS application is only an initial indication.
 
 When a customer submits a booking:
 
@@ -732,7 +732,7 @@ The booking creation and related availability checks must be handled in a single
 
 ---
 
-# 5. Android Application – UI/UX Requirements
+# 5. iOS Application – UI/UX Requirements
 
 ## 5.1 Design Direction
 
@@ -771,6 +771,18 @@ Reference design characteristics:
 | Design Style | Modern, minimal, rounded |
 
 The theme should eventually be configurable by the business.
+
+### iOS-Native User Experience
+
+The iOS application must provide an iOS-native user experience on Apple iPhone while retaining Flutter and the existing Material 3 design-system decision above (see also §16.1). A complete Cupertino-only rewrite is not required.
+
+Requirements:
+
+- Follow iOS navigation conventions, including swipe-back handling where supported.
+- Use native-feeling dialogs and interactions.
+- Use iOS-style date and time picker experiences where appropriate.
+- Apply proper safe-area and notch handling on supported iPhone models.
+- Maintain consistent visual design across all screens, using the shared design system.
 
 ## 5.2 App Navigation
 
@@ -1127,7 +1139,7 @@ Sections:
 
 ---
 
-# 6. Complete Android Customer Booking Flow
+# 6. Complete iOS Customer Booking Flow
 
 The primary booking journey should be:
 
@@ -1273,7 +1285,9 @@ Initial implementation:
 
 - In-app notifications.
 - Email notifications.
-- Android Push Notifications through Firebase Cloud Messaging.
+- iOS Push Notifications through the Apple Push Notification service (APNs) for Mobile Rollout Phase 1. Firebase Cloud Messaging (FCM) for Android push notifications will be added in Mobile Rollout Phase 2 (future).
+
+The notification architecture must remain platform-independent. Notification types, content/templates, scheduling and reminder rules, delivery-status tracking, and retry handling are platform-independent business logic above the delivery layer. APNs (Mobile Rollout Phase 1) and FCM (Mobile Rollout Phase 2, future) are delivery transports only; notification business logic must not be designed specifically for APNs.
 
 Optional integrations:
 
@@ -1395,7 +1409,7 @@ All APIs should have:
 | POST | `/auth/refresh` | Refresh session |
 | POST | `/auth/forgot-password` | Password recovery |
 
-Use a secure customer session/token mechanism. Do not expose administrator credentials or a shared Odoo API key inside the Android application.
+Use a secure customer session/token mechanism. Do not expose administrator credentials or a shared Odoo API key inside the iOS application.
 
 ## 10.3 Business APIs
 
@@ -1774,7 +1788,7 @@ Staff should not access other staff members' private data or unrelated business 
 
 ## 13.4 Customer
 
-Permissions through Android:
+Permissions through the iOS application (Phase 1):
 
 - View public services.
 - View eligible staff.
@@ -1880,8 +1894,9 @@ Reports must use actual payment and accounting data where integrated. Do not equ
 - Dart.
 - Material 3 with a custom theme.
 - REST API integration.
-- Firebase Cloud Messaging.
-- Secure token storage.
+- Apple Push Notification service (APNs) for iOS push notifications in Mobile Rollout Phase 1, within a platform-independent notification architecture (see §8.2). Firebase Cloud Messaging (FCM) for Android will be added in Mobile Rollout Phase 2 (future). Notification business logic must not be designed specifically for APNs.
+- Secure token storage (iOS Keychain in Phase 1).
+- Xcode for iOS build, run, and testing on Apple iPhone (simulator and device).
 - Local caching for non-sensitive display data.
 
 ## 16.2 Suggested Project Structure
@@ -1945,7 +1960,7 @@ Recommended state management: Riverpod or Bloc. Choose one and use it consistent
 - Offline-friendly cached content.
 - Accessible text sizes.
 - Smooth transitions.
-- Android back-button handling.
+- iOS-native user experience within the retained Material 3 design system (see §5.1): iOS navigation conventions including swipe-back handling where supported, native-feeling dialogs and interactions, iOS-style date and time picker experiences where appropriate, and proper safe-area and notch handling. A complete Cupertino-only rewrite is not required.
 
 The app must never show cached availability as guaranteed bookability.
 
@@ -2029,7 +2044,7 @@ Use idempotency keys for booking submission and payment callbacks where appropri
 - Booking operations must be transactional.
 - Payment callbacks must be idempotent.
 - Notifications must have retry/error tracking.
-- Booking data must remain consistent between Odoo and Android.
+- Booking data must remain consistent between Odoo and the iOS application.
 
 ## Localization
 
@@ -2062,7 +2077,9 @@ Use idempotency keys for booking submission and payment callbacks where appropri
 - API authentication.
 - API validation.
 
-## Android Tests
+## iOS Tests
+
+Run in Xcode on the iOS Simulator and on a physical Apple iPhone:
 
 - Splash screen.
 - Registration.
@@ -2084,18 +2101,27 @@ Use idempotency keys for booking submission and payment callbacks where appropri
 
 Test complete journeys:
 
-1. Create service in Odoo → Display in Android.
-2. Create staff in Odoo → Display in Android.
-3. Change schedule in Odoo → Update available slots in Android.
-4. Book from Android → Appointment appears in Odoo.
-5. Book from Odoo → Appointment appears in Android.
-6. Cancel in Android → Status changes in Odoo.
-7. Cancel in Odoo → Android reflects cancellation.
-8. Reminder sent from Odoo → Android receives notification.
+1. Create service in Odoo → Display in iOS application.
+2. Create staff in Odoo → Display in iOS application.
+3. Change schedule in Odoo → Update available slots in iOS application.
+4. Book from iOS application → Appointment appears in Odoo.
+5. Book from Odoo → Appointment appears in iOS application.
+6. Cancel in iOS application → Status changes in Odoo.
+7. Cancel in Odoo → iOS application reflects cancellation.
+8. Reminder sent from Odoo → iOS application receives notification.
 
 ---
 
 # 21. Development Phases
+
+### Mobile Rollout Phases
+
+- **Mobile Rollout Phase 1 – iOS (first release):** Flutter iOS application development for Apple iPhone and its initial release. The iOS application is built, run, and tested with Xcode. This is the only mobile platform in the current development scope.
+- **Mobile Rollout Phase 2 – Android (future):** Flutter Android application development, postponed until after the iOS first release. Android-specific implementation tasks are future scope, not current implementation requirements.
+
+The Odoo 20 backend and the REST API architecture must remain platform-agnostic and must not depend on iOS-specific functionality, so the Android application can be added in Mobile Rollout Phase 2 without changing the backend architecture or API functionality.
+
+These Mobile Rollout Phases are a separate numbering scheme from the internal development phases below. The internal development phases (Phases 1–7) are unchanged and are not renumbered by the Mobile Rollout Phases: internal Phase 5 delivers the iOS application for Mobile Rollout Phase 1, and the Android application for Mobile Rollout Phase 2 follows as future work after internal Phase 7.
 
 ## Phase 1 – Odoo Foundation
 
@@ -2158,7 +2184,7 @@ Develop:
 
 **Deliverable:** Tested API layer connected to Odoo business logic.
 
-## Phase 5 – Android UI
+## Phase 5 – iOS UI (Mobile Rollout Phase 1 – First Release)
 
 Develop:
 
@@ -2175,7 +2201,7 @@ Develop:
 - My Bookings.
 - Profile.
 
-**Deliverable:** Functional Flutter Android application.
+**Deliverable:** Functional Flutter iOS application for Apple iPhone, built, run, and tested with Xcode.
 
 ## Phase 6 – Integration
 
@@ -2189,7 +2215,7 @@ Develop:
 - Push notifications.
 - Payment integration if enabled.
 
-**Deliverable:** Fully connected Odoo and Android application.
+**Deliverable:** Fully connected Odoo and iOS application.
 
 ## Phase 7 – Final QA
 
@@ -2200,10 +2226,22 @@ Perform:
 - Security testing.
 - Performance testing.
 - Concurrent booking testing.
-- Android device testing.
+- iPhone device and iOS Simulator testing in Xcode.
 - Odoo installation and upgrade testing.
 
-**Deliverable:** Production-ready MVP.
+**Deliverable:** Production-ready MVP (iOS first release).
+
+## Future – Android Application (Mobile Rollout Phase 2)
+
+**Future scope only — not part of the current development scope or the iOS first release.**
+
+Develop later, after the iOS initial release:
+
+- Flutter Android application using the same platform-agnostic Odoo 20 backend and REST API.
+- Android push notifications (e.g., Firebase Cloud Messaging).
+- Android device testing.
+
+**Deliverable:** Functional Flutter Android application. This future work must be achievable without changing Odoo business logic, data models, or API functionality. It is Mobile Rollout Phase 2 only and does not renumber internal development Phases 1–7.
 
 ---
 
@@ -2219,13 +2257,13 @@ The first release is considered complete only when all the following work:
 - [ ] Staff schedules can be configured.
 - [ ] Staff leaves and breaks affect availability.
 - [ ] Available time slots are generated correctly.
-- [ ] Customers can register/login in Android.
+- [ ] Customers can register/login in the iOS application.
 - [ ] Customers can browse services.
 - [ ] Customers can select staff.
 - [ ] Customers can select dates and slots.
 - [ ] Customers can create appointments.
 - [ ] Appointments appear in Odoo.
-- [ ] Appointment changes synchronize with Android.
+- [ ] Appointment changes synchronize with the iOS application.
 - [ ] Double booking is prevented.
 - [ ] Cancellation works correctly.
 - [ ] Rescheduling works correctly.
@@ -2268,7 +2306,7 @@ The architecture should allow the following future features without rebuilding t
 
 ### Platform Features
 
-- iOS application.
+- Android application (Phase 2, future — after the iOS first release).
 - Customer-facing web booking portal.
 - Business owner mobile application.
 - SaaS subscription billing.
@@ -2328,15 +2366,17 @@ The following instructions must be followed when implementing this product.
 ## Flutter Development Rules
 
 1. Use Flutter and Dart.
-2. Build reusable UI components.
-3. Follow the approved design system.
-4. Separate UI and API/business integration.
-5. Use secure token storage.
-6. Handle loading, error and empty states.
-7. Do not hardcode business data.
-8. Fetch all dynamic content from Odoo.
-9. Never calculate final availability or booking confirmation locally.
-10. Follow the API contract.
+2. Target iOS (Apple iPhone) for the Phase 1 first release; use Xcode to build, run, and test the iOS application. Android (Phase 2) is future scope and must not be implemented in the current scope.
+3. Keep all UI, API integration, and business-rule enforcement platform-agnostic: the Odoo 20 backend and REST API must not depend on iOS-specific functionality, so Android can be added in Phase 2 without backend or API changes.
+4. Build reusable UI components.
+5. Follow the approved design system.
+6. Separate UI and API/business integration.
+7. Use secure token storage.
+8. Handle loading, error and empty states.
+9. Do not hardcode business data.
+10. Fetch all dynamic content from Odoo.
+11. Never calculate final availability or booking confirmation locally.
+12. Follow the API contract.
 
 ## API Development Rules
 
@@ -2389,9 +2429,9 @@ It controls:
 - Notifications.
 - Reports.
 
-**Flutter Android – Customer Booking Application**
+**Flutter iOS – Customer Booking Application (Apple iPhone, Phase 1 – First Release)**
 
-Customers use Android to:
+Customers use the iOS application to:
 
 - Discover services.
 - Select staff.
@@ -2401,10 +2441,10 @@ Customers use Android to:
 - Manage bookings.
 - Receive reminders.
 
-Both applications communicate with one Odoo backend through a secure, versioned API.
+Both applications communicate with one Odoo backend through a secure, versioned API. The Android application is Phase 2 (future) and will reuse the same platform-agnostic backend and API without changes to Odoo business logic or API functionality.
 
 **Core architectural principle:**
 
 Odoo owns all business data and business rules. Flutter provides the customer experience. Neither application should maintain a separate competing booking system.
 
-**End Result:** A reusable, multi-industry Appointment & Booking Management product built on Odoo 20, with a modern Android application and a scalable foundation for future SaaS commercialization.
+**End Result:** A reusable, multi-industry Appointment & Booking Management product built on Odoo 20, with a modern iOS application for the Phase 1 first release, an Android application planned for Phase 2 (future), and a scalable foundation for future SaaS commercialization.

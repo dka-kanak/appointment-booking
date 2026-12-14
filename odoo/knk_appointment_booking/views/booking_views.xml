@@ -1,0 +1,181 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Appointment booking views (Step 9B — data foundation only).
+         No lifecycle buttons, availability calendar, API or payment
+         actions are exposed in this stage. -->
+
+    <record id="appointment_booking_list" model="ir.ui.view">
+        <field name="name">appointment.booking.list</field>
+        <field name="model">appointment.booking</field>
+        <field name="arch" type="xml">
+            <list string="Appointments"
+                  decoration-muted="booking_status in ('cancelled', 'rejected', 'no_show')"
+                  decoration-info="booking_status == 'pending_confirmation'"
+                  decoration-success="booking_status == 'confirmed'">
+                <field name="name"/>
+                <field name="appointment_date"/>
+                <field name="start_datetime"/>
+                <field name="end_datetime" optional="hide"/>
+                <field name="business_id"/>
+                <field name="service_id"/>
+                <field name="staff_id"/>
+                <field name="customer_id"/>
+                <field name="booking_status"/>
+                <field name="payment_status" optional="show"/>
+                <field name="booking_source" optional="hide"/>
+                <field name="total_amount" sum="Total"/>
+                <field name="currency_id" optional="hide"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="appointment_booking_form" model="ir.ui.view">
+        <field name="name">appointment.booking.form</field>
+        <field name="model">appointment.booking</field>
+        <field name="arch" type="xml">
+            <form string="Appointment">
+                <sheet>
+                    <div class="oe_title">
+                        <h1>
+                            <field name="name" readonly="1"/>
+                        </h1>
+                    </div>
+                    <group>
+                        <group string="Appointment">
+                            <field name="business_id"/>
+                            <field name="service_id"
+                                   domain="[('business_id', '=', business_id)]"/>
+                            <field name="staff_id"
+                                   domain="[('business_id', '=', business_id)]"/>
+                            <field name="customer_id"/>
+                        </group>
+                        <group string="Status">
+                            <field name="booking_status"/>
+                            <field name="payment_status"/>
+                            <field name="booking_source"/>
+                            <field name="company_id" groups="base.group_system"/>
+                        </group>
+                    </group>
+                    <group>
+                        <group string="Schedule">
+                            <field name="appointment_date"/>
+                            <field name="start_datetime"/>
+                            <field name="end_datetime"/>
+                            <field name="booking_timezone"/>
+                            <field name="duration"/>
+                        </group>
+                        <group string="Pricing (snapshots)">
+                            <field name="service_price"/>
+                            <field name="discount"/>
+                            <field name="tax_amount"/>
+                            <field name="total_amount"/>
+                            <field name="currency_id"
+                                   options="{'no_open': True, 'no_create': True}"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="Notes">
+                            <group>
+                                <field name="customer_notes"/>
+                                <field name="internal_notes"/>
+                                <field name="cancellation_reason"/>
+                            </group>
+                        </page>
+                        <page string="Question Answers">
+                            <field name="answer_ids" readonly="1">
+                                <list>
+                                    <field name="question_name"/>
+                                    <field name="question_type"/>
+                                    <field name="answer_text"/>
+                                </list>
+                            </field>
+                        </page>
+                        <page string="History (snapshots)">
+                            <group>
+                                <group string="Service">
+                                    <field name="service_name" readonly="1"/>
+                                </group>
+                                <group string="Staff and Customer">
+                                    <field name="staff_name" readonly="1"/>
+                                    <field name="customer_name" readonly="1"/>
+                                    <field name="customer_phone" readonly="1"/>
+                                    <field name="customer_email" readonly="1"/>
+                                </group>
+                            </group>
+                        </page>
+                    </notebook>
+                </sheet>
+                <chatter/>
+            </form>
+        </field>
+    </record>
+
+    <record id="appointment_booking_search" model="ir.ui.view">
+        <field name="name">appointment.booking.search</field>
+        <field name="model">appointment.booking</field>
+        <field name="arch" type="xml">
+            <search string="Appointments">
+                <field name="name"/>
+                <field name="customer_id"/>
+                <field name="business_id"/>
+                <field name="service_id"/>
+                <field name="staff_id"/>
+                <filter name="today" string="Today"
+                        domain="[('appointment_date', '=', 'today')]"/>
+                <filter name="upcoming" string="Upcoming"
+                        domain="[('appointment_date', '&gt;=', 'today'),
+                                ('booking_status', 'not in',
+                                 ['completed', 'cancelled', 'no_show', 'rejected'])]"/>
+                <separator/>
+                <filter name="draft" string="Draft"
+                        domain="[('booking_status', '=', 'draft')]"/>
+                <filter name="pending_confirmation" string="Pending Confirmation"
+                        domain="[('booking_status', '=', 'pending_confirmation')]"/>
+                <filter name="confirmed" string="Confirmed"
+                        domain="[('booking_status', '=', 'confirmed')]"/>
+                <filter name="checked_in" string="Checked In"
+                        domain="[('booking_status', '=', 'checked_in')]"/>
+                <filter name="in_progress" string="In Progress"
+                        domain="[('booking_status', '=', 'in_progress')]"/>
+                <filter name="completed" string="Completed"
+                        domain="[('booking_status', '=', 'completed')]"/>
+                <filter name="cancelled" string="Cancelled"
+                        domain="[('booking_status', '=', 'cancelled')]"/>
+                <filter name="no_show" string="No Show"
+                        domain="[('booking_status', '=', 'no_show')]"/>
+                <filter name="rejected" string="Rejected"
+                        domain="[('booking_status', '=', 'rejected')]"/>
+                <separator/>
+                <filter name="source_ios" string="iOS"
+                        domain="[('booking_source', '=', 'ios')]"/>
+                <filter name="source_odoo" string="Odoo"
+                        domain="[('booking_source', '=', 'odoo')]"/>
+                <group>
+                    <filter name="group_business" string="Business"
+                            context="{'group_by': 'business_id'}"/>
+                    <filter name="group_service" string="Service"
+                            context="{'group_by': 'service_id'}"/>
+                    <filter name="group_staff" string="Staff"
+                            context="{'group_by': 'staff_id'}"/>
+                    <filter name="group_status" string="Status"
+                            context="{'group_by': 'booking_status'}"/>
+                    <filter name="group_date" string="Appointment Date"
+                            context="{'group_by': 'appointment_date'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="appointment_booking_action" model="ir.actions.act_window">
+        <field name="name">Appointments</field>
+        <field name="res_model">appointment.booking</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Create an appointment for a business, service and staff member.
+            </p>
+        </field>
+    </record>
+
+</odoo>

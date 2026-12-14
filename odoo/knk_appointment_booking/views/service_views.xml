@@ -1,0 +1,177 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Service category and service views (Step 6) -->
+
+    <record id="appointment_service_category_list" model="ir.ui.view">
+        <field name="name">appointment.service.category.list</field>
+        <field name="model">appointment.service.category</field>
+        <field name="arch" type="xml">
+            <list string="Service Categories">
+                <field name="sequence"/>
+                <field name="name"/>
+                <field name="business_id"/>
+                <field name="description"/>
+                <field name="active"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="appointment_service_category_form" model="ir.ui.view">
+        <field name="name">appointment.service.category.form</field>
+        <field name="model">appointment.service.category</field>
+        <field name="arch" type="xml">
+            <form string="Service Category">
+                <sheet>
+                    <div class="oe_title">
+                        <field name="name" placeholder="Category Name"/>
+                    </div>
+                    <group>
+                        <group string="General">
+                            <field name="business_id"/>
+                            <field name="sequence"/>
+                            <field name="active" widget="boolean_toggle"/>
+                        </group>
+                        <group string="Image">
+                            <field name="image"/>
+                        </group>
+                    </group>
+                    <field name="description" placeholder="Description"/>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="appointment_service_category_search" model="ir.ui.view">
+        <field name="name">appointment.service.category.search</field>
+        <field name="model">appointment.service.category</field>
+        <field name="arch" type="xml">
+            <search string="Service Categories">
+                <field name="name"/>
+                <field name="business_id"/>
+                <filter name="active" string="Active" domain="[('active', '=', True)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
+                <group>
+                    <filter name="group_business" string="Business" context="{'group_by': 'business_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="appointment_service_category_action" model="ir.actions.act_window">
+        <field name="name">Service Categories</field>
+        <field name="res_model">appointment.service.category</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Create a service category for a business.
+            </p>
+        </field>
+    </record>
+
+    <record id="appointment_service_list" model="ir.ui.view">
+        <field name="name">appointment.service.list</field>
+        <field name="model">appointment.service</field>
+        <field name="arch" type="xml">
+            <list string="Services">
+                <field name="image"/>
+                <field name="name"/>
+                <field name="code"/>
+                <field name="business_id"/>
+                <field name="category_id"/>
+                <field name="duration"/>
+                <field name="price"/>
+                <field name="currency_id"/>
+                <field name="booking_enabled"/>
+                <field name="active"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="appointment_service_form" model="ir.ui.view">
+        <field name="name">appointment.service.form</field>
+        <field name="model">appointment.service</field>
+        <field name="arch" type="xml">
+            <form string="Service">
+                <header>
+                    <field name="active" widget="boolean_toggle"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <field name="name" placeholder="Service Name"/>
+                    </div>
+                    <group>
+                        <group string="General">
+                            <field name="business_id"/>
+                            <field name="category_id" domain="[('business_id', '=', business_id)]"/>
+                            <field name="code"/>
+                            <field name="location"/>
+                            <field name="image"/>
+                        </group>
+                        <group string="Duration and Pricing">
+                            <field name="duration"/>
+                            <field name="slot_interval"/>
+                            <field name="buffer_before"/>
+                            <field name="buffer_after"/>
+                            <field name="price"/>
+                            <field name="currency_id" options="{'no_open': True, 'no_create': True}"/>
+                        </group>
+                    </group>
+                    <group string="Booking">
+                        <field name="staff_ids" widget="many2many_tags"
+                               domain="[('business_id', '=', business_id)]"/>
+                        <field name="booking_enabled"/>
+                        <field name="advance_payment_type"/>
+                        <field name="advance_payment_percentage"/>
+                        <field name="advance_payment_amount"/>
+                    </group>
+                    <field name="description" placeholder="Description"/>
+                    <group string="Booking Questions">
+                        <field name="question_ids">
+                            <list editable="bottom">
+                                <field name="sequence"/>
+                                <field name="name"/>
+                                <field name="question_type"/>
+                                <field name="is_required"/>
+                                <field name="selection_options"/>
+                                <field name="active"/>
+                            </list>
+                        </field>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="appointment_service_search" model="ir.ui.view">
+        <field name="name">appointment.service.search</field>
+        <field name="model">appointment.service</field>
+        <field name="arch" type="xml">
+            <search string="Services">
+                <field name="name"/>
+                <field name="code"/>
+                <field name="business_id"/>
+                <field name="category_id"/>
+                <filter name="active" string="Active" domain="[('active', '=', True)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
+                <filter name="booking_enabled" string="Booking Enabled" domain="[('booking_enabled', '=', True)]"/>
+                <group>
+                    <filter name="group_business" string="Business" context="{'group_by': 'business_id'}"/>
+                    <filter name="group_category" string="Category" context="{'group_by': 'category_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="appointment_service_action" model="ir.actions.act_window">
+        <field name="name">Services</field>
+        <field name="res_model">appointment.service</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Create a service for a business to make it bookable.
+            </p>
+        </field>
+    </record>
+
+</odoo>

@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Booking question views (Step 8). Primary configuration happens
+         inline on the Service form; these standalone views support
+         reuse of one question across services of a business. -->
+
+    <record id="appointment_question_list" model="ir.ui.view">
+        <field name="name">appointment.question.list</field>
+        <field name="model">appointment.question</field>
+        <field name="arch" type="xml">
+            <list string="Booking Questions">
+                <field name="sequence"/>
+                <field name="name"/>
+                <field name="business_id"/>
+                <field name="question_type"/>
+                <field name="is_required"/>
+                <field name="service_ids" widget="many2many_tags"/>
+                <field name="active"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="appointment_question_form" model="ir.ui.view">
+        <field name="name">appointment.question.form</field>
+        <field name="model">appointment.question</field>
+        <field name="arch" type="xml">
+            <form string="Booking Question">
+                <header>
+                    <field name="active" widget="boolean_toggle"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <field name="name" placeholder="Question"/>
+                    </div>
+                    <group>
+                        <group string="Question">
+                            <field name="question_type"/>
+                            <field name="is_required"/>
+                            <field name="sequence"/>
+                        </group>
+                        <group string="Scope">
+                            <field name="business_id"/>
+                            <field name="service_ids" widget="many2many_tags"
+                                   domain="[('business_id', '=', business_id)]"/>
+                        </group>
+                    </group>
+                    <field name="selection_options" placeholder="Dropdown options, one per line"/>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="appointment_question_search" model="ir.ui.view">
+        <field name="name">appointment.question.search</field>
+        <field name="model">appointment.question</field>
+        <field name="arch" type="xml">
+            <search string="Booking Questions">
+                <field name="name"/>
+                <field name="business_id"/>
+                <field name="service_ids"/>
+                <filter name="active" string="Active" domain="[('active', '=', True)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
+                <filter name="required" string="Required" domain="[('is_required', '=', True)]"/>
+                <group>
+                    <filter name="group_business" string="Business" context="{'group_by': 'business_id'}"/>
+                    <filter name="group_type" string="Type" context="{'group_by': 'question_type'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="appointment_question_action" model="ir.actions.act_window">
+        <field name="name">Booking Questions</field>
+        <field name="res_model">appointment.question</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Create a booking question for a business and attach it to services.
+            </p>
+        </field>
+    </record>
+
+</odoo>

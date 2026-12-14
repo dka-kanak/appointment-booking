@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Top-level backend menu (Step 3 foundation).
+         Child menus (Configuration, Services, Staff, Bookings) and
+         their actions are added in later steps; no dummy actions here. -->
+
+    <menuitem id="menu_appointment_booking_root"
+              name="Appointment Booking"
+              groups="group_appointment_user"
+              sequence="35"/>
+
+    <menuitem id="menu_appointment_business"
+              name="Businesses"
+              parent="menu_appointment_booking_root"
+              action="appointment_business_action"
+              groups="group_appointment_user"
+              sequence="10"/>
+
+    <menuitem id="menu_appointment_booking"
+              name="Appointments"
+              parent="menu_appointment_booking_root"
+              action="appointment_booking_action"
+              groups="group_appointment_user"
+              sequence="5"/>
+
+    <menuitem id="menu_appointment_service_category"
+              name="Service Categories"
+              parent="menu_appointment_booking_root"
+              action="appointment_service_category_action"
+              groups="group_appointment_user"
+              sequence="20"/>
+
+    <menuitem id="menu_appointment_service"
+              name="Services"
+              parent="menu_appointment_booking_root"
+              action="appointment_service_action"
+              groups="group_appointment_user"
+              sequence="30"/>
+
+    <menuitem id="menu_appointment_question"
+              name="Booking Questions"
+              parent="menu_appointment_booking_root"
+              action="appointment_question_action"
+              groups="group_appointment_user"
+              sequence="50"/>
+
+    <menuitem id="menu_appointment_staff"
+              name="Staff"
+              parent="menu_appointment_booking_root"
+              action="appointment_staff_action"
+              groups="group_appointment_user"
+              sequence="40"/>
+
+</odoo>

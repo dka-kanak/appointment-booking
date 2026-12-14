@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Internal security groups (Step 3). Model permissions live in
+         ir.access.csv (Odoo 20 ir.access): Appointment User = read,
+         Appointment Manager = create/read/write (no delete, Step 8B/9B
+         archive-only policy), both restricted to assigned businesses;
+         System Administrator = crud on all businesses. Answers are
+         Manager/Administrator-only (no reader access).
+         There are deliberately no group-less (restriction) records. -->
+
+    <record id="group_appointment_user" model="res.groups">
+        <field name="name">Appointment Booking User</field>
+        <field name="comment">Internal users who work with appointment booking data (services, staff, bookings).</field>
+        <field name="implied_ids" eval="[(4, ref('base.group_user'))]"/>
+    </record>
+
+    <record id="group_appointment_manager" model="res.groups">
+        <field name="name">Appointment Booking Manager</field>
+        <field name="comment">Managers inherit all Appointment Booking User rights and may configure the module.</field>
+        <field name="implied_ids" eval="[(4, ref('group_appointment_user'))]"/>
+    </record>
+
+</odoo>

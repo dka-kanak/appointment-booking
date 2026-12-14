@@ -1,13 +1,242 @@
-# Development Plan
+# Development Plan — Appointment & Booking Management System
 
-## Overview
+> **Authority:** `docs/PRD.md` (esp. §3 architecture, §20 testing, §21 phases, §25 workflow) and `docs/API_SPECIFICATION.md` (API contract). This plan implements them; it does not change them. Items marked **PROPOSAL — approval required** need sign-off before the phase that depends on them starts.
+> **Stack:** Odoo 20 (Community-compatible) custom module `knk_appointment_booking` · Flutter iOS (Mobile Rollout Phase 1) · Android future (Mobile Rollout Phase 2) · Odoo is the single source of truth · REST prefix `/api/v1/`.
 
-## Project Structure
+---
 
-## Milestones
+## 1. Phase numbering — mapping (read first)
 
-## Development Environment
+The PRD defines **two separate numbering schemes** (PRD §21, clarified Step 2). Both are preserved; neither is renumbered.
 
-## Testing Strategy
+- **Internal Development Phases 1–7** (PRD §21): Odoo Foundation → Booking Engine → Odoo UI → API Development → (iOS) UI → Integration → Final QA.
+- **Mobile Rollout Phases** (PRD §21): **Rollout 1 = iOS first release**, **Rollout 2 = Android (future)**.
 
-## Deployment
+This plan's **Stages 1–11** are the delivery sequence. Mapping:
+
+| Plan Stage | Delivers | PRD Internal Phase | Mobile Rollout |
+|---|---|---|---|
+| 1. Architecture & documentation approval | Approved design + contracts | — (precondition for Phase 1) | — |
+| 2. Module foundation | Installable skeleton, security groups | Phase 1 – Odoo Foundation | — |
+| 3. Business/service/staff management | Master data models + Odoo UI for them | Phase 1 (cont.) + Phase 3 – Odoo UI (partial) | — |
+| 4. Availability & booking engine | Services logic, transactional booking | Phase 2 – Booking Engine | — |
+| 5. REST API & authentication | `/api/v1/` controllers, OTP/tokens | Phase 4 – API Development | Enables Rollout 1 |
+| 6. Notifications & payments | APNs transport, optional Razorpay integration | Phase 4/6 (cont.) | Rollout 1 (APNs); FCM later |
+| 7. Odoo testing & security verification | Test suite green, security review | Phase 3 (completion) + Phase 7 – Final QA (backend part) | Rollout 1 (backend-ready) |
+| 8. Flutter iOS application | iPhone app (Xcode) | Phase 5 – iOS UI | **Rollout 1** |
+| 9. iOS–Odoo integration & E2E testing | Connected app, E2E journeys | Phase 6 – Integration + Phase 7 (mobile part) | Rollout 1 |
+| 10. Production readiness & iOS release | Production MVP | Phase 7 deliverable | **Rollout 1 release** |
+| 11. Android future rollout | Flutter Android + FCM | Future work after internal Phase 7 | **Rollout 2** |
+
+> Sequencing note: PRD internal Phase 3 (Odoo UI) is split across Stages 3 and 7 (master-data screens early, full dashboard/reports completed and verified in Stage 7). The PRD numbering itself is unchanged.
+
+---
+
+## 2. Cross-cutting standards (apply to every stage)
+
+### 2.1 Odoo module structure (PRD §3.3 — target layout, `appointment-booking/odoo/knk_appointment_booking/`)
+
+```text
+knk_appointment_booking/
+├── __init__.py  __manifest__.py
+├── models/        # business, service, staff, booking, question, answer, notification, res_partner ext.
+├── controllers/   # auth, business, service, availability, booking, customer, device, notification, payment
+├── services/      # availability_service, booking_service, notification_service, payment_service, token_service
+├── security/      # security.xml (groups), ir.model.access.csv
+├── data/          # sequence.xml, cron.xml, mail_template.xml
+├── views/         # dashboard, business, service, staff, booking, schedule, configuration, menus
+├── wizard/        # appointment_reschedule_wizard.py
+├── report/        # appointment_report.xml + templates
+├── static/description/icon.png
+└── tests/         # test_availability, test_booking, test_cancellation, test_security, test_api, test_payment, test_notification
+```
+
+Optional integrations are **separate modules** depending on the core (PRD §3.2 pattern): `knk_appointment_booking_payment` (Razorpay), `knk_appointment_booking_hr` (`hr`/`hr_holidays`), `knk_appointment_booking_sms` (OTP/reminders), and — only if ever approved — `knk_appointment_booking_appointment` (Enterprise bridge). **The core module must never depend on Enterprise modules** (Community-compatible requirement).
+
+### 2.2 Model and controller implementation order
+
+1. **Models:** security groups → `appointment.business` → category/service → `appointment.staff` (link `resource.resource`, optional `hr.employee`) → `appointment.question/answer` → `appointment.booking` (link `calendar.event`) → `appointment.notification` → device/token models → payment-state models (core) .
+2. **Services before controllers** (PRD §25: business logic out of controllers): availability → booking → notification → token/auth → payment.
+3. **Controllers:** auth → business/service/staff reads → availability → booking lifecycle → notifications/devices → payments (webhook last, behind signature verification).
+
+### 2.3 Security implementation (PRD §17, API_SPEC §8)
+
+Groups (Administrator, Business Owner/Manager, Staff, Customer — PRD §13) → `ir.model.access.csv` → record rules for business isolation → controller authorization checks → OTP/token hashing & rotation → rate limiting → audit logging. Security is implemented per-stage (models ship with their rules), then independently verified in Stage 7.
+
+### 2.4 Testing standards (PRD §20)
+
+- **Unit/service tests (TransactionCase):** availability computation, double-booking prevention, cancellation/rescheduling policies, slot generation, payment state machine, notification dedup.
+- **API tests (HttpCase):** every endpoint — auth flows (OTP expiry/attempts, refresh rotation/reuse, logout revocation), authorization (other-customer access → 404), business isolation, validation, error contracts, idempotency replay.
+- **Edge cases (PRD §18):** same-slot race, leave/inactive/closed, past dates, timezone mismatch, duplicate taps, payment failure, timeouts.
+- **Mobile (Stages 8–9):** Flutter widget/unit tests + Xcode-run integration on Simulator and physical iPhone.
+- A phase is **not** complete until its tests pass (PRD §25 workflow rule 9).
+
+### 2.5 Database safety & environments
+
+- Dedicated test database **`abook20_test`** (name fixed by instruction). **It must not be created until Stage 2 execution is explicitly approved** — this plan creates nothing.
+- The existing running Odoo instance and **all existing databases remain untouched**; this project runs in its own process (own port, e.g. 8091 **PROPOSAL**, `--db-filter=abook20_test`, addons path including `appointment-booking/odoo/`). Never install/upgrade modules against any pre-existing database.
+- Environments: `abook20_test` (dev/test) → staging (**PROPOSAL:** `abook20_stage`) → production (**PROPOSAL:** name at Stage 10). Backups before any upgrade; migrations are forward-only from tested states.
+
+### 2.6 Git workflow & review checkpoints
+
+- Work on the selected branch only (no branch switching without instruction); small, phase-scoped commits **only when instructed** — no auto-commit/push during development stages unless told.
+- **Never** `git add .` / `git add -A`; stage explicit paths. Preserve unrelated pre-existing modifications (`docs/PRD.md` edits, any Odoo source local changes) — surface them, never sweep them in.
+- Checkpoints: end of Stages 1, 4, 5, 7, 9, 10 require explicit review/approval before proceeding (see each stage's Completion conditions).
+
+---
+
+## 3. Stage 1 — Architecture and documentation approval
+
+- **Objective:** Freeze the design basis so later stages implement an approved contract, not interpretations.
+- **Scope:** This plan + `API_SPECIFICATION.md`; resolve §12 decisions; confirm Enterprise-independence and module name/deps (core: `base, contacts, calendar, resource, mail, portal`; `website` optional — PRD §3.2).
+- **Dependencies:** PRD (complete), Step-1 audit findings.
+- **Tasks:** review API_SPEC proposals (§12); decide mobile auth parameters; confirm business-isolation model (shared DB + record rules vs per-business DB — PRD §12 leaves this open); confirm iOS-first scope.
+- **Deliverables:** approved API_SPEC + this plan (decisions recorded in §12).
+- **Acceptance criteria:** every §12 decision either approved or explicitly deferred with owner; no open contradiction with PRD.
+- **Testing requirements:** none (documentation stage) — consistency checklist in §11.
+- **Completion conditions:** written approval to start Stage 2. *No code, no database in this stage.*
+
+## 4. Stage 2 — Odoo Community-compatible module foundation
+
+- **Objective:** Installable empty-but-secure module skeleton on the isolated test DB. *(PRD Internal Phase 1)*
+- **Scope:** directory structure (§2.1), manifest (Odoo 20.0, deps above), security groups + empty access rules, sequences, menus skeleton, install/upgrade cleanliness.
+- **Dependencies:** Stage 1 approval; explicit approval to create `abook20_test`.
+- **Tasks:** scaffold module in `appointment-booking/odoo/knk_appointment_booking/`; create `abook20_test` (own process/port per §2.5); install module; smoke-test install/upgrade/uninstall-reinstall cycle.
+- **Deliverables:** `knk_appointment_booking` skeleton installing cleanly on `abook20_test`; zero Enterprise dependencies (`grep` manifest + imports).
+- **Acceptance criteria:** module installs on fresh `abook20_test`; no Enterprise imports; existing databases untouched (verify by listing before/after).
+- **Testing requirements:** install/upgrade test in `TransactionCase`; CI-style rerun instructions documented.
+- **Completion conditions:** clean install demonstrated; Stage 3 approved.
+
+## 5. Stage 3 — Business, service and staff management
+
+- **Objective:** Master data the booking engine operates on. *(PRD Phases 1-cont. + 3-partial)*
+- **Scope:** models `appointment.business`, service category/service, `appointment.staff` (linked to `resource.resource`, optional `hr.employee`), working schedules via `resource.calendar`, questions; Odoo views/menus for these (PRD §4.2–4.6, §14); access rules per business.
+- **Dependencies:** Stage 2.
+- **Tasks (model order §2.2):** business → category/service → staff/schedule → question/answer; views; seed/demo-data strategy (**PROPOSAL:** demo data module-flagged, never in production data files).
+- **Deliverables:** master-data CRUD in Odoo backend with business isolation enforced.
+- **Acceptance criteria:** create/configure business+services+staff+schedules; record rules hide other businesses' data at ORM level (tested, not just UI).
+- **Testing requirements:** TransactionCase: CRUD, assignment rules (staff↔service), isolation, schedule interval computation via `resource.calendar`.
+- **Completion conditions:** master data usable end-to-end in Odoo UI.
+
+## 6. Stage 4 — Availability and booking engine
+
+- **Objective:** The transactional core (PRD §4.9, §4.7–4.8, §18). *(PRD Internal Phase 2)*
+- **Scope:** `services/availability_service.py` (work intervals − breaks − leaves − existing bookings; duration/buffers/min-notice/horizon), `services/booking_service.py` (single-transaction create with re-validation + locking, confirm/cancel/reschedule state machine PRD §4.7, idempotency), `appointment.booking` (+ `calendar.event` link, alarms), reschedule wizard, calendar views integration.
+- **Dependencies:** Stage 3.
+- **Tasks:** slot generation; pending-hold policy with expiry (value: §12 proposal); race-safe creation; cancellation releases slot; reschedule atomic swap; chatter/audit on status changes.
+- **Deliverables:** booking engine usable from Odoo backend (no mobile API yet); PRD §18 edge cases handled server-side.
+- **Acceptance criteria:** double-booking impossible under concurrent creation (test); past/horizon/leave rules enforced; cancelled slot rebookable.
+- **Testing requirements:** TransactionCase heavy — availability matrix, concurrency/duplicate-submit, cancel/reschedule, timezone cases (PRD §18 table verbatim as test list).
+- **Completion conditions:** engine tests green; **checkpoint review** before API stage.
+
+## 7. Stage 5 — REST API and authentication
+
+- **Objective:** Full `/api/v1/` surface per API_SPEC §§2–6 (reads, availability, booking lifecycle, profile). *(PRD Internal Phase 4)*
+- **Scope:** `services/token_service.py` (OTP issue/verify, access+refresh issuance hashed, rotation, revocation, reuse-revocation), auth controllers (§3 API_SPEC), customer identity→`res.partner` mapping, business/service/staff read controllers, availability + booking controllers delegating to Stage-4 services, device registration (§6.1–6.3), notifications list/read (§6.4–6.5, in-app/email channels), rate limiting + audit logging hooks.
+- **Dependencies:** Stage 4; OTP/SMS provider decision (§12) for real delivery (dev may stub transport behind the same interface).
+- **Tasks:** implement in controller order §2.2; strict validation + §1.6 error contract; idempotency on booking create; never trust client customer ids/prices.
+- **Deliverables:** API testable via HttpCase/curl against `abook20_test`; API_SPEC endpoint checklist fully implemented.
+- **Acceptance criteria:** OTP→tokens→refresh-rotation→logout flows pass; expired/reused tokens rejected; cross-customer access → 404; slot conflict → `409 SLOT_UNAVAILABLE`.
+- **Testing requirements:** HttpCase per endpoint (happy + auth/validation/error paths); TransactionCase for token/session lifecycle.
+- **Completion conditions:** API acceptance suite green; **checkpoint review**.
+
+## 8. Stage 6 — Notifications and payment integration
+
+- **Objective:** Push delivery (APNs) + modular payments. *(PRD Internal Phases 4/6)*
+- **Scope:** `appointment.notification` model + `notification_service` (platform-independent logic: types/templates/scheduling/dedup/retry per PRD §8.4, cron in `data/cron.xml`); **APNs transport** for iOS (Mobile Rollout Phase 1); core payment state machine (`services/payment_service.py`) + initiation/status/verify endpoints (API_SPEC §7.1–7.4); optional `knk_appointment_booking_payment` module wiring Razorpay + webhook (§7.5, signature-verified, idempotent).
+- **Dependencies:** Stage 5; APNs credentials (Apple Developer) and Razorpay test-mode credentials via environment — never committed.
+- **Tasks:** server-side device-token lifecycle (register/update/remove per API_SPEC §6, exercised via API tests — real-device registration comes in Stages 8–9); reminder cron with delivery tracking; payment initiation→verify→webhook→refund lifecycle (API_SPEC §7.6, incl. duplicate-refund prevention) (duplicate/delayed/out-of-order safe); pending-payment booking hold/expiry (§12 value).
+- **Deliverables:** booking/payment notifications delivered in-app + email; APNs transport implemented and proven by automated/unit tests with a mocked APNs transport; test-mode payment lifecycle proven without trusting client status. *(Real-device APNs delivery is verified later — Stages 8–9 — once the Flutter app exists; no physical iPhone is required in this stage.)*
+- **Acceptance criteria:** no duplicate reminders; bad-signature webhook rejected without state change; replayed webhook is a no-op; failed payment never confirms a booking.
+- **Testing requirements:** HttpCase webhook tests (valid/invalid/replayed signatures), TransactionCase notification dedup + payment transitions, and **automated/unit tests for the APNs transport** (payload construction, token lifecycle, retry/failure handling against a mocked APNs transport). Real iOS device-token registration and end-to-end APNs delivery verification are deferred to Stages 8–9, when the Flutter application exists.
+- **Completion conditions:** payment+notification acceptance tests green.
+
+## 9. Stage 7 — Odoo backend testing and security verification
+
+- **Objective:** Prove the backend is safe to connect a customer app to. *(PRD Internal Phase 3 completion + Phase 7 backend part)*
+- **Scope:** complete Odoo UI (dashboard/KPIs/charts, calendar views, reports — PRD §4.1, §4.8, §15); full test-suite run; security verification per PRD §17/API_SPEC §8; NFR checks (pagination/indexes/no-N+1 — PRD §19).
+- **Dependencies:** Stages 3–6.
+- **Tasks:** dashboard/reports views; IDOR/isolation penetration pass (other-customer & cross-business probes); rate-limit/OTP brute-force tests; log-hygiene check (no tokens/OTPs/PII); upgrade-path test (install → upgrade on copy of `abook20_test`).
+- **Deliverables:** complete backend UI; test report; security checklist signed off line-by-line (PRD §17 items 1–16).
+- **Acceptance criteria:** PRD §22 backend criteria met (module installs, master data, availability, double-booking, cancel/reschedule, reminders, isolation); zero critical security findings open.
+- **Testing requirements:** entire TransactionCase + HttpCase suites; manual security checklist execution recorded.
+- **Completion conditions:** **checkpoint review** — go/no-go for mobile connection.
+
+## 10. Stage 8 — Flutter iOS application
+
+- **Objective:** Native-feeling iPhone app for Mobile Rollout Phase 1. *(PRD Internal Phase 5)* **Planning only in this document; no Flutter files in earlier stages.**
+- **Scope:** Flutter/Dart, Material 3 custom theme + iOS-native UX (PRD §5.1), feature-based structure (PRD §16.2): splash/onboarding/auth(OTP)/home/explore/services/staff/availability/booking/payments/My Bookings/notifications/profile; secure storage (iOS Keychain); APNs registration; Xcode build/run/test on Simulator + physical iPhone; **state management decision (Riverpod vs Bloc — PRD §16.2, §12)**.
+- **Dependencies:** Stage 7 go-ahead (API stable); API_SPEC contract frozen.
+- **Tasks:** implement screens/flows (PRD §5.3–5.15, §6 flow) against API_SPEC; loading/empty/error states; swipe-back/safe-area/notch handling; date/time pickers iOS-style where appropriate.
+- **Deliverables:** TestFlight-capable iOS build running against `abook20_test` API.
+- **Acceptance criteria:** full customer journey (register→browse→book→pay-as-required→cancel/reschedule→notifications) completable in-app; no cached-availability-as-guaranteed behaviour.
+- **Testing requirements:** Flutter unit/widget tests; Xcode UI/integration tests on Simulator + device; **real-device APNs verification begins here**: register the physical iPhone's APNs token via `POST /devices` (API_SPEC §6.1) and verify sandbox push delivery to that device.
+- **Completion conditions:** iOS app feature-complete against API_SPEC v1.
+
+## 11. Stage 9 — iOS–Odoo integration and end-to-end testing
+
+- **Objective:** Prove the connected system. *(PRD Internal Phase 6 + Phase 7 mobile part)*
+- **Scope:** end-to-end journeys (PRD §20 integration list: Odoo↔iOS sync both directions, cancel/reschedule sync, reminder→push), concurrent-booking test (two devices, same slot), payment E2E in provider test mode incl. webhook, offline/retry behaviour, timezone cases, and **end-to-end APNs delivery verification on a physical iPhone** (device-token registration §6.1 → booking/payment/reminder events → push received; token rotation §6.2 and removal on logout §6.3 also exercised here).
+- **Dependencies:** Stages 6–8.
+- **Tasks:**scripted E2E suite; defect fix loop (fixes land in owning stage's code, retest full suite); performance smoke (availability/list endpoints under fixture load — PRD §19).
+- **Deliverables:** E2E test report; known-defect list (empty or accepted).
+- **Acceptance criteria:** PRD §22 MVP criteria all demonstrated end-to-end; only one of two racing bookings succeeds.
+- **Testing requirements:** E2E + regression of Stages 4–8 suites.
+- **Completion conditions:** **checkpoint review** — release decision for Stage 10.
+
+## 12. Stage 10 — Production readiness and iOS release
+
+- **Objective:** Ship Mobile Rollout Phase 1. *(PRD Internal Phase 7 deliverable)*
+- **Scope:** production environment (separate DB/host — §2.5), HTTPS/TLS, backups, config (no secrets in code), App Store submission (Apple Developer Program, signing, privacy nutrition labels, review), Razorpay live-mode cutover if payments enabled, monitoring/logging, support/rollback runbook.
+- **Dependencies:** Stage 9 checkpoint go.
+- **Tasks:** prod provisioning; data-migration plan (fresh prod vs `abook20_test` is disposable — production starts clean unless a seed/migration is approved); release checklist (PRD §22 verbatim); staged rollout plan.
+- **Deliverables:** production Odoo + released iOS MVP; operational runbook.
+- **Acceptance criteria:** PRD §22 checklist fully ticked on production-like environment; rollback tested.
+- **Testing requirements:** prod-config smoke tests; upgrade test from release candidate.
+- **Completion conditions:** iOS release live/approved; **checkpoint review** before any Android work.
+
+## 13. Stage 11 — Android future rollout (Mobile Rollout Phase 2)
+
+- **Objective:** Android app **after** iOS release. Future scope only — not current implementation.
+- **Scope:** Flutter Android target reusing the same platform-agnostic codebase/API; FCM transport added behind the platform-independent notification layer (API_SPEC §6); Android secure storage; Play Store release process.
+- **Dependencies:** Stage 10 complete; explicit instruction to start (Android is postponed per PRD §21 until then).
+- **Tasks/Deliverables/Acceptance:** mirror Stage 8–10 for Android/FCM/Play; acceptance = same PRD §22 journeys on Android with zero backend/API changes required.
+- **Testing requirements:** Android device matrix + FCM delivery verification.
+- **Completion conditions:** Android release approved as its own checkpoint.
+
+---
+
+## 14. Consistency review (Step 2, Task 3)
+
+Checked against PRD before finalizing this plan:
+
+- ✅ API endpoints cover all mobile workflows (auth/OTP, browse, availability, booking lifecycle, notifications/devices, payments incl. webhook) — API_SPEC §§3–7 trace PRD §§5–10.
+- ✅ Every PRD §21 internal phase appears in Stages 2–10; Mobile Rollout 1 (iOS) = Stages 8–10, Rollout 2 (Android) = Stage 11 only.
+- ✅ Payment/notification architecture identical in both documents: platform-independent notification logic, APNs now/FCM later; server-side payment verification, provider-modular.
+- ✅ Core module has **no Enterprise dependency** (deps §2.1); optional integrations separate (PRD §3.2 pattern); `website` optional.
+- ✅ Database isolation (`abook20_test`, own process) and untouched existing DBs/instance stated (§2.5).
+- ✅ Unresolved decisions are listed, not silently resolved by editing the PRD (§15 below). PRD itself untouched in Step 2.
+
+## 15. Remaining decisions requiring approval
+
+| # | Decision | Proposal in documents | Needed by |
+|---|---|---|---|
+| 1 | Access-token lifetime | 30 min (API_SPEC §2.1) | Stage 5 |
+| 2 | Refresh-token lifetime + sliding rotation | 30 days, rotate on use, reuse revokes family | Stage 5 |
+| 3 | OTP validity / attempts / resend cooldown / per-mobile & per-IP caps | 5 min / 5 attempts / 30 s / 5 per 10 min | Stage 5 |
+| 4 | Max concurrent sessions per customer | 5 (oldest revoked) | Stage 5 |
+| 5 | SMS/OTP provider + sender identity | Undecided (interface-first in Stage 5) | Stage 5 (live OTP) |
+| 6 | Password login endpoints enabled? | Disabled at OTP launch (API_SPEC §2.2/§3.8) | Stage 5 |
+| 7 | Public (unauthenticated) business/service browsing | Public read-only | Stage 5 |
+| 8 | Pagination defaults/max | 20 / 100 | Stage 5 |
+| 9 | Money representation in JSON | Decimal strings | Stage 5 contracts |
+| 10 | Idempotency-Key retention | 24 h per customer | Stage 5/6 |
+| 11 | Pending-payment hold duration before slot release | Undecided — must pick before Stage 6 | Stage 6 |
+| 12 | Custom-question answer payload typing | Typed value fields per question type | Stage 4/5 |
+| 13 | Multi-business deployment: shared DB + record rules vs separate DBs (PRD §12 open point) | Shared DB + record rules (assumed) | Stage 3 |
+| 14 | Flutter state management: Riverpod vs Bloc (PRD §16.2) | Undecided | Stage 8 |
+| 15 | Environment naming/ports (staging DB name, test port 8091, production DB) | `abook20_stage`, port 8091 proposals in §2.5 | Stage 2/10 |
+| 16 | Demo/seed data in module | Flagged demo data only, never production | Stage 3 |
+| 17 | Public opaque IDs (UUID) vs integer ids in v1 | Integer ids per PRD examples; revisit pre-launch | Stage 5 (contract) |
+
+*End of plan. No implementation starts until Stage 1 approval.*

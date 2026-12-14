@@ -1,0 +1,118 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- appointment.business backend views (Step 4) -->
+
+    <record id="appointment_business_list" model="ir.ui.view">
+        <field name="name">appointment.business.list</field>
+        <field name="model">appointment.business</field>
+        <field name="arch" type="xml">
+            <list string="Businesses">
+                <field name="logo"/>
+                <field name="name"/>
+                <field name="city"/>
+                <field name="state_id"/>
+                <field name="country_id"/>
+                <field name="currency_id"/>
+                <field name="manager_user_ids" widget="many2many_tags"/>
+                <field name="booking_enabled"/>
+                <field name="active"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="appointment_business_form" model="ir.ui.view">
+        <field name="name">appointment.business.form</field>
+        <field name="model">appointment.business</field>
+        <field name="arch" type="xml">
+            <form string="Business">
+                <header>
+                    <field name="active" widget="boolean_toggle"/>
+                </header>
+                <sheet>
+                    <div class="oe_title">
+                        <field name="name" placeholder="Business Name"/>
+                    </div>
+                    <group>
+                        <group string="Profile">
+                            <field name="logo"/>
+                            <field name="cover_image"/>
+                            <field name="company_id" options="{'no_open': True, 'no_create': True}"/>
+                            <field name="partner_id"/>
+                            <field name="currency_id" options="{'no_open': True, 'no_create': True}"/>
+                            <field name="manager_user_ids" widget="many2many_tags"
+                                   domain="[('share', '=', False)]"/>
+                            <field name="user_user_ids" widget="many2many_tags"
+                                   domain="[('share', '=', False)]"/>
+                        </group>
+                        <group string="Contact">
+                            <field name="phone"/>
+                            <field name="whatsapp_number"/>
+                            <field name="email" widget="email"/>
+                            <field name="city"/>
+                            <field name="state_id" domain="[('country_id', '=', country_id)]"/>
+                            <field name="country_id"/>
+                            <field name="google_maps_url" widget="url"/>
+                        </group>
+                    </group>
+                    <notebook>
+                        <page string="About">
+                            <field name="description" placeholder="Description"/>
+                            <field name="address" placeholder="Address"/>
+                        </page>
+                        <page string="Booking">
+                            <group>
+                                <field name="booking_enabled"/>
+                                <field name="confirmation_mode"/>
+                                <field name="timezone"/>
+                                <field name="working_schedule_id" domain="[('company_id', '=', company_id)]"/>
+                                <field name="advance_booking_limit"/>
+                                <field name="minimum_booking_notice"/>
+                                <field name="default_buffer"/>
+                            </group>
+                            <field name="booking_instructions" placeholder="Customer booking instructions"/>
+                        </page>
+                        <page string="Policies">
+                            <field name="cancellation_policy" placeholder="Cancellation policy"/>
+                            <field name="reschedule_policy" placeholder="Rescheduling policy"/>
+                            <field name="terms_and_conditions" placeholder="Terms and conditions"/>
+                            <field name="privacy_policy" placeholder="Privacy policy"/>
+                        </page>
+                    </notebook>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="appointment_business_search" model="ir.ui.view">
+        <field name="name">appointment.business.search</field>
+        <field name="model">appointment.business</field>
+        <field name="arch" type="xml">
+            <search string="Businesses">
+                <field name="name"/>
+                <field name="city"/>
+                <field name="manager_user_ids"/>
+                <filter name="active" string="Active" domain="[('active', '=', True)]"/>
+                <filter name="archived" string="Archived" domain="[('active', '=', False)]"/>
+                <filter name="booking_enabled" string="Booking Enabled" domain="[('booking_enabled', '=', True)]"/>
+                <group>
+                    <filter name="group_company" string="Company" context="{'group_by': 'company_id'}"/>
+                    <filter name="group_country" string="Country" context="{'group_by': 'country_id'}"/>
+                    <filter name="group_currency" string="Currency" context="{'group_by': 'currency_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="appointment_business_action" model="ir.actions.act_window">
+        <field name="name">Businesses</field>
+        <field name="res_model">appointment.business</field>
+        <field name="view_mode">list,form</field>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Create a business profile to start configuring bookings.
+            </p>
+        </field>
+    </record>
+
+</odoo>
