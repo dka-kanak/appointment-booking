@@ -2034,9 +2034,9 @@ Requirements:
 
 1. HTTPS for all production API traffic.
 2. Secure token storage.
-3. Token expiration and revocation.
-4. OTP expiration and attempt limits.
-5. Rate limiting for authentication endpoints.
+3. Token expiration and revocation (access token 30 minutes; refresh token 30 days sliding; session idle 30 days; session absolute 90 days; six active sessions with LRU eviction; refresh grace 60 seconds).
+4. OTP expiration and attempt limits (OTP validity 300 seconds; maximum 5 wrong attempts, locking on the fifth; 30-second resend cooldown; 5 requests per 10 minutes per mobile, 10 per 10 minutes per IP).
+5. Rate limiting for authentication endpoints (dedicated READ COMMITTED rate-limit cursor; atomic once-only consumption; approved OTP thresholds).
 6. Server-side authorization.
 7. Customer data isolation.
 8. Business record isolation.

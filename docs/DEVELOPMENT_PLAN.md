@@ -195,13 +195,13 @@ work.
 ## 8. Stage 6 — Notifications and payment integration
 
 - **Objective:** Push delivery (APNs) + modular payments. *(PRD Internal Phases 4/6)*
-- **Scope:** `appointment.notification` model + `notification_service` (platform-independent logic: types/templates/scheduling/dedup/retry per PRD §8.4, cron in `data/cron.xml`); **APNs transport** for iOS (Mobile Rollout Phase 1); core payment state machine (`services/payment_service.py`) + initiation/status/verify endpoints (API_SPEC §7.1–7.4); optional `knk_appointment_booking_payment` module wiring Razorpay + webhook (§7.5, signature-verified, idempotent).
-- **Dependencies:** Stage 5; APNs credentials (Apple Developer) and Razorpay test-mode credentials via environment — never committed.
-- **Tasks:** server-side device-token lifecycle (register/update/remove per API_SPEC §6, exercised via API tests — real-device registration comes in Stages 8–9); reminder cron with delivery tracking; payment initiation→verify→webhook→refund lifecycle (API_SPEC §7.6, incl. duplicate-refund prevention) (duplicate/delayed/out-of-order safe); pending-payment booking hold/expiry (§12 value).
-- **Deliverables:** booking/payment notifications delivered in-app + email; APNs transport implemented and proven by automated/unit tests with a mocked APNs transport; test-mode payment lifecycle proven without trusting client status. *(Real-device APNs delivery is verified later — Stages 8–9 — once the Flutter app exists; no physical iPhone is required in this stage.)*
-- **Acceptance criteria:** no duplicate reminders; bad-signature webhook rejected without state change; replayed webhook is a no-op; failed payment never confirms a booking.
-- **Testing requirements:** HttpCase webhook tests (valid/invalid/replayed signatures), TransactionCase notification dedup + payment transitions, and **automated/unit tests for the APNs transport** (payload construction, token lifecycle, retry/failure handling against a mocked APNs transport). Real iOS device-token registration and end-to-end APNs delivery verification are deferred to Stages 8–9, when the Flutter application exists.
-- **Completion conditions:** payment+notification acceptance tests green.
+- **Scope:** `appointment.device`, `appointment.notification`, `appointment.notification.delivery` models; `appointment.device.service`, `appointment.notification.service`, `appointment.notification.delivery.service` services; device/notification controllers (register/update/deregister, list/detail/read/read-all); reminder and delivery cron jobs; booking event integration hooks (create/cancel/reschedule → notification + pending delivery within same transaction); APNs transport mock for testing. Core payment state machine + initiation/status/verify endpoints deferred to Stage 11 (`knk_appointment_booking_payment` add-on).
+- **Dependencies:** Stage 5; device-token encryption key from `KNK_ABOOK_DEVICE_TOKEN_SECRET` environment variable (never `ir.config_parameter`, never committed).
+- **Tasks:** server-side device-token lifecycle (register/update/deregister per API_SPEC §6.6); notification creation with event-key deduplication; delivery record creation, claim, mark-sent/mark-failed; booking-event notification hooks; reminder cron with delivery tracking; mock APNs transport (no live provider calls).
+- **Deliverables:** device registration/update/deregister endpoints; notification list/detail/read/read-all endpoints; booking event → notification/outbox integration; reminder + delivery processing cron; APNs transport proven by automated/unit tests with mocked transport. *(Real-device APNs delivery is verified later — Stages 8–9 — once the Flutter app exists; no physical iPhone is required in this stage.)*
+- **Acceptance criteria:** no duplicate reminders; notification dedup by event key; delivery claim concurrency safe (one worker per delivery); push failure does not roll back booking or invalidate in-app notification; no live provider calls.
+- **Testing requirements:** HttpCase device controller tests; HttpCase notification controller tests; TransactionCase encryption round-trip/nonce-uniqueness/wrong-key/tampering tests; TransactionCase device concurrency/ownership tests; TransactionCase delivery state-machine tests; TransactionCase concurrent delivery worker claim tests; TransactionCase transactional outbox rollback/commit tests; TransactionCase reminder cron tests. Real iOS device-token registration and end-to-end APNs delivery verification are deferred to Stages 8–9, when the Flutter application exists.
+- **Completion conditions:** device+notification acceptance tests green; no live provider calls.
 
 ## 9. Stage 7 — Odoo backend testing and security verification
 
@@ -273,10 +273,19 @@ Checked against PRD before finalizing this plan:
 
 | # | Decision | Proposal in documents | Needed by |
 |---|---|---|---|
-| 1 | Access-token lifetime | 30 min (API_SPEC §2.1) | Stage 5 |
-| 2 | Refresh-token lifetime + sliding rotation | 30 days, rotate on use, reuse revokes family | Stage 5 |
-| 3 | OTP validity / attempts / resend cooldown / per-mobile & per-IP caps | 5 min / 5 attempts / 30 s / 5 per 10 min | Stage 5 |
-| 4 | Max concurrent sessions per customer | 5 (oldest revoked) | Stage 5 |
+| 1 | Access-token lifetime | 30 min (API_SPEC §2.1) | Stage 5 — now approved (product owner §7) |
+| 2 | Refresh-token lifetime + sliding rotation | 30 days, rotate on use, reuse revokes family | Stage 5 — now approved (product owner §7) |
+| 3 | OTP validity / attempts / resend cooldown / per-mobile & per-IP caps | 300 s / 5 wrong attempts (lock on 5th) / 30 s cooldown / mobile 5 per 10 min, IP 10 per 10 min | Stage 5 — now approved (product owner §7) |
+| 4 | Max concurrent sessions per customer | 6 (oldest revoked first / LRU; previously approved, unchanged) | Stage 5 — approved (product owner §7); corrects the earlier "5 sessions" reference |
+| 4a | Session idle expiry | 30 days | Stage 5 — now approved (product owner §7) |
+| 4b | Session absolute expiry | 90 days | Stage 5 — now approved (product owner §7) |
+| 4c | Activity timestamp write throttle | Maximum once per 5 minutes | Stage 5 — now approved (product owner §7) |
+| 4d | Refresh grace period | 60 seconds (previously approved, unchanged) | Stage 5 — approved (product owner §7) |
+| 4e | Refresh signing-key rotation | Versioned signing keys with controlled retirement of old keys | Stage 5 — now approved (product owner §7) |
+| 4f | Production OTP delivery | Disabled until SMS provider selection/configuration is separately approved | Stage 5 — now approved (product owner §7) |
+| 4g | Failed OTP delivery | Must not leave a usable OTP | Stage 5 — now approved (product owner §7) |
+| 4h | Rate-limit cursor | Dedicated READ COMMITTED cursor; retry-safe (once) consumption | Stage 5 — now approved (product owner §7) |
+| 4i | Retention and account deletion | Preserve session audit history; no silent cascade-delete of authentication lineage; controlled retention/anonymization | Stage 5 — now approved (product owner §7) |
 | 5 | SMS/OTP provider + sender identity | Undecided (interface-first in Stage 5) | Stage 5 (live OTP) |
 | 6 | Password login endpoints enabled? | Disabled at OTP launch (API_SPEC §2.2/§3.8) | Stage 5 |
 | 7 | Public (unauthenticated) business/service browsing | Public read-only | Stage 5 |
@@ -290,5 +299,23 @@ Checked against PRD before finalizing this plan:
 | 15 | Environment naming/ports (staging DB name, test port 8091, production DB) | `abook20_stage`, port 8091 proposals in §2.5 | Stage 2/10 |
 | 16 | Demo/seed data in module | Flagged demo data only, never production | Stage 3 |
 | 17 | Public opaque IDs (UUID) vs integer ids in v1 | Integer ids per PRD examples; revisit pre-launch | Stage 5 (contract) |
+
+## WP2-D-B — Versioned signing-key architecture (decision 4e implemented)
+
+Refresh signing keys are versioned and configured exclusively through environment variables (never `ir.config_parameter`):
+
+- `KNK_ABOOK_AUTH_SECRET_KEYS`: comma-separated `kid:base64secret` entries (≥ 32-byte keys).
+- `KNK_ABOOK_AUTH_ACTIVE_KID`: kid used for new v2 issuance.
+- `KNK_ABOOK_AUTH_LEGACY_V1_KID`: kid used exclusively to verify legacy v1 tokens.
+- `KNK_ABOOK_AUTH_DISABLED_KIDS`: comma-separated disabled kids (fail closed).
+- `KNK_ABOOK_AUTH_V2_ISSUANCE_ENABLED`: defaults to `false` (disabled).
+
+Token formats:
+- Legacy v1: `v1.{session_key}.{generation}.{signature}`
+- Versioned v2: `v2.{kid}.{session_key}.{generation}.{signature}` (kid bound to the signature)
+
+Semantics: active key issues new v2 tokens (only when issuance is enabled); previous key verifies tokens issued before rotation but never issues; disabled/retired keys fail closed. Invalid signatures, unknown/disabled kids, and malformed tokens **never** revoke sessions — only a cryptographically verified old-generation replay revokes the lineage (reason `reuse`).
+
+Deployment: dual v1/v2 verification with v2 issuance disabled; keyring configured separately; v2 issuance enabled only on explicit approval; rollback is not safe after v2 tokens are issued. No production keys are generated or activated; v2 issuance remains disabled by default. Full details: API_SPECIFICATION.md §8.7.
 
 *End of plan. No implementation starts until Stage 1 approval.*

@@ -1,0 +1,470 @@
+# Part of Odoo. See LICENSE file for full copyright and licensing details.
+
+"""Authenticated booking lifecycle controllers (WP2-E-3).
+
+Endpoints:
+
+* POST /api/v1/bookings           (D1 — create booking)
+* GET  /api/v1/bookings           (D2 — list customer bookings)
+* GET  /api/v1/bookings/{id}      (D3 — booking detail)
+* POST /api/v1/bookings/{id}/cancel  (D4 — cancel booking)
+* POST /api/v1/bookings/{id}/reschedule  (D5 — reschedule booking)
+
+Controllers are thin: they resolve the authenticated customer from the
+bearer access token, validate input, delegate to the existing booking
+service, and wrap results in the approved ``{data, meta}`` /
+``{error: {code, message, details, request_id}}`` envelopes.
+
+No customer ID is ever accepted from the client.  No payment provider
+calls are made.
+"""
+
+from odoo import http, fields
+from odoo.exceptions import AccessError, ValidationError
+from odoo.http import request
+
+from ..services.booking_service import BookingServiceError
+from .api_base import (APIError, error_response, generate_request_id,
+                       map_service_error, paginate_params,
+                       parse_json_body, reject_unsupported_params,
+                       success_response)
+
+# Access token lifetime: frozen at 30 minutes (1800 seconds)
+ACCESS_TOKEN_TTL_SECONDS = 1800
+
+# Documented booking status groups for the list endpoint
+STATUS_GROUP_UPCOMING = ('confirmed', 'pending_confirmation')
+
+# Allowed booking create body fields
+BOOKING_CREATE_FIELDS = {
+    'business_id', 'service_id', 'staff_id', 'appointment_date',
+    'start_time', 'customer_notes', 'answers',
+}
+
+# Allowed booking cancel body fields
+BOOKING_CANCEL_FIELDS = {'reason'}
+
+# Allowed booking reschedule body fields
+BOOKING_RESCHEDULE_FIELDS = {
+    'appointment_date', 'start_time', 'staff_id',
+}
+
+# Allowed booking list query params
+BOOKING_LIST_PARAMS = {'status_group', 'limit', 'offset'}
+
+# Booking source for API-created bookings
+BOOKING_SOURCE_API = 'website'
+
+
+def _utc_z(dt):
+    """Format a naive UTC datetime as an ISO-8601 string with Z suffix."""
+    if not dt:
+        return None
+    if isinstance(dt, str):
+        return dt
+    return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
+
+
+def _decimal_str(value):
+    """Format a monetary value as a decimal string with two places."""
+    if value is None:
+        return '0.00'
+    return f'{float(value):.2f}'
+
+
+def _currency_code(currency_id):
+    """Return the ISO currency code for a currency record id."""
+    if not currency_id:
+        return ''
+    Currency = request.env['res.currency'].sudo().browse(int(currency_id))
+    if not Currency.exists():
+        return ''
+    return getattr(Currency, 'code', None) or Currency.name or ''
+
+
+def _booking_dto_from_record(booking):
+    """Transform a booking record into the public DTO.
+
+    Money values are decimal strings; currency is an ISO code; datetimes
+    use UTC Z formatting.
+    """
+    return {
+        'booking_id': booking.id,
+        'booking_number': booking.name,
+        'business_id': booking.business_id.id,
+        'service_id': booking.service_id.id,
+        'staff_id': booking.staff_id.id,
+        'status': booking.booking_status,
+        'payment_status': booking.payment_status,
+        'appointment_date': fields.Date.to_string(booking.appointment_date),
+        'start_datetime': _utc_z(booking.start_datetime),
+        'end_datetime': _utc_z(booking.end_datetime),
+        'timezone': booking.booking_timezone,
+        'service_name': booking.service_name,
+        'staff_name': booking.staff_name,
+        'duration': booking.duration,
+        'total_amount': _decimal_str(booking.total_amount),
+        'currency': _currency_code(booking.currency_id.id),
+        'cancellation_reason': booking.cancellation_reason or False,
+    }
+
+
+def _booking_dto_from_result(result):
+    """Transform a service-layer ``_booking_result`` dict into the public DTO."""
+    return {
+        'booking_id': result['booking_id'],
+        'booking_number': result['booking_number'],
+        'business_id': result['business_id'],
+        'service_id': result['service_id'],
+        'staff_id': result['staff_id'],
+        'status': result['status'],
+        'payment_status': result['payment_status'],
+        'appointment_date': result['appointment_date'],
+        'start_datetime': _utc_z(result['start_datetime']),
+        'end_datetime': _utc_z(result['end_datetime']),
+        'timezone': result['timezone'],
+        'service_name': result['service_name'],
+        'staff_name': result['staff_name'],
+        'duration': result['duration'],
+        'total_amount': _decimal_str(result['total_amount']),
+        'currency': _currency_code(result['currency_id']),
+        'cancellation_reason': result['cancellation_reason'] or False,
+    }
+
+
+def _resolve_business_service(business_id, service_id, request_id):
+    """Fetch and validate business and service records for booking creation.
+
+    Returns ``(business, service)`` recordset pair.  Raises ``APIError``
+    when either is missing, inactive, booking-disabled, or mismatched.
+    """
+    Business = request.env['appointment.business'].sudo()
+    Service = request.env['appointment.service'].sudo()
+
+    business = Business.browse(int(business_id))
+    if not business.exists() or not business.active or not business.booking_enabled:
+        raise APIError('BUSINESS_NOT_AVAILABLE', 'The business is not available.',
+                       http_status=404)
+
+    service = Service.browse(int(service_id))
+    if (not service.exists() or not service.active
+            or not service.booking_enabled
+            or service.business_id.id != business.id):
+        raise APIError('SERVICE_NOT_AVAILABLE', 'The service is not available.',
+                       http_status=404)
+
+    return business, service
+
+
+def _resolve_staff(staff_id, business, service, request_id):
+    """Fetch and validate an optional staff member for booking creation."""
+    if not staff_id:
+        return None
+    Staff = request.env['appointment.staff'].sudo()
+    staff = Staff.browse(int(staff_id))
+    if (not staff.exists() or not staff.active
+            or not staff.booking_enabled
+            or staff.business_id.id != business.id
+            or staff not in service.staff_ids):
+        raise APIError('SERVICE_NOT_AVAILABLE',
+                       'The selected staff member is not available.',
+                       http_status=404)
+    return staff
+
+
+class BookingController(http.Controller):
+    """Authenticated booking lifecycle endpoints."""
+
+    # ------------------------------------------------------------------
+    # D1 — POST /api/v1/bookings (create booking)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/bookings', type='http', auth='public',
+                methods=['POST'], csrf=False, save_session=False)
+    def create_booking(self, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            body = parse_json_body()
+
+            # Resolve authenticated customer from bearer token
+            session = require_access_token(request_id)
+            customer = session.customer_id
+
+            # Validate and coerce business / service
+            business_id = body.get('business_id')
+            service_id = body.get('service_id')
+            if not isinstance(business_id, int) or not business_id:
+                raise APIError('VALIDATION_ERROR',
+                               'A valid business_id is required.',
+                               http_status=422)
+            if not isinstance(service_id, int) or not service_id:
+                raise APIError('VALIDATION_ERROR',
+                               'A valid service_id is required.',
+                               http_status=422)
+            business, service = _resolve_business_service(
+                business_id, service_id, request_id)
+
+            # Validate date/time
+            appointment_date = body.get('appointment_date')
+            start_time = body.get('start_time')
+            if not isinstance(appointment_date, str) or not appointment_date.strip():
+                raise APIError('VALIDATION_ERROR',
+                               'appointment_date is required.',
+                               http_status=422)
+            if not isinstance(start_time, str) or not start_time.strip():
+                raise APIError('VALIDATION_ERROR',
+                               'start_time is required.',
+                               http_status=422)
+
+            # Optional staff
+            staff_id = body.get('staff_id')
+            staff = _resolve_staff(staff_id, business, service, request_id)
+
+            # Optional customer notes
+            customer_notes = body.get('customer_notes', '')
+            if customer_notes is None:
+                customer_notes = ''
+            if not isinstance(customer_notes, str):
+                raise APIError('VALIDATION_ERROR',
+                               'customer_notes must be a string.',
+                               http_status=422)
+
+            # Answers: accept [{question_id, value}] list or {question_id: value} dict
+            answers_input = body.get('answers', {})
+            if answers_input is None:
+                answers_input = {}
+            if isinstance(answers_input, list):
+                answers = {}
+                for item in answers_input:
+                    if (not isinstance(item, dict)
+                            or 'question_id' not in item
+                            or 'value' not in item):
+                        raise APIError(
+                            'VALIDATION_ERROR',
+                            'Each answer must have question_id and value.',
+                            http_status=422)
+                    answers[str(item['question_id'])] = item['value']
+            elif isinstance(answers_input, dict):
+                answers = answers_input
+            else:
+                raise APIError('VALIDATION_ERROR',
+                               'answers must be an object or array.',
+                               http_status=422)
+
+            # Idempotency key from header
+            idempotency_key = request.httprequest.headers.get(
+                'Idempotency-Key', '').strip() or None
+
+            BookingService = request.env['appointment.booking.service'].sudo()
+            try:
+                result = BookingService._create_booking(
+                    customer, business, service,
+                    appointment_date.strip(), start_time.strip(),
+                    staff=staff, booking_source=BOOKING_SOURCE_API,
+                    customer_notes=customer_notes,
+                    idempotency_context=(
+                        {'key': idempotency_key} if idempotency_key else None),
+                    answers=answers,
+                )
+            except BookingServiceError as exc:
+                return error_response(exc.code, exc.message, request_id,
+                                      status=400)
+
+            return success_response(_booking_dto_from_result(result),
+                                    request_id, status=200)
+        except APIError as exc:
+            return map_service_error(exc, request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+
+    # ------------------------------------------------------------------
+    # D2 — GET /api/v1/bookings (list customer bookings)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/bookings', type='http', auth='public',
+                methods=['GET'], csrf=False, save_session=False)
+    def list_bookings(self, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, BOOKING_LIST_PARAMS)
+            session = require_access_token(request_id)
+            customer = session.customer_id
+
+            limit, offset = paginate_params(
+                kwargs.get('limit'), kwargs.get('offset'))
+            status_group = kwargs.get('status_group')
+
+            Booking = request.env['appointment.booking'].sudo()
+            domain = [('customer_id', '=', customer.id)]
+
+            if status_group == 'upcoming':
+                now_utc = fields.Datetime.now()
+                domain = domain + [
+                    ('booking_status', 'in', STATUS_GROUP_UPCOMING),
+                    ('start_datetime', '>=',
+                     fields.Datetime.to_string(now_utc)),
+                ]
+            elif status_group:
+                raise APIError('VALIDATION_ERROR',
+                               'Unsupported status_group: %s' % status_group,
+                               http_status=422)
+
+            bookings = Booking.search(domain,
+                                      order='start_datetime desc, id desc',
+                                      limit=limit, offset=offset)
+            total = Booking.search_count(domain)
+
+            return success_response({
+                'items': [_booking_dto_from_record(b) for b in bookings],
+                'total': total,
+                'limit': limit,
+                'offset': offset,
+            }, request_id, status=200)
+        except APIError as exc:
+            return map_service_error(exc, request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+
+    # ------------------------------------------------------------------
+    # D3 — GET /api/v1/bookings/{id} (booking detail)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/bookings/<int:booking_id>', type='http',
+                auth='public', methods=['GET'], csrf=False,
+                save_session=False)
+    def booking_detail(self, booking_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            session = require_access_token(request_id)
+            customer = session.customer_id
+
+            BookingService = request.env['appointment.booking.service'].sudo()
+            booking = BookingService._get_owned_booking(customer, booking_id)
+
+            return success_response(_booking_dto_from_record(booking),
+                                    request_id, status=200)
+        except APIError as exc:
+            return map_service_error(exc, request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+
+    # ------------------------------------------------------------------
+    # D4 — POST /api/v1/bookings/{id}/cancel (cancel booking)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/bookings/<int:booking_id>/cancel', type='http',
+                auth='public', methods=['POST'], csrf=False,
+                save_session=False)
+    def cancel_booking(self, booking_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            body = parse_json_body()
+
+            session = require_access_token(request_id)
+            customer = session.customer_id
+
+            reason = body.get('reason', '')
+            if not isinstance(reason, str) or not reason.strip():
+                raise APIError('CANCELLATION_REASON_REQUIRED',
+                               'A cancellation reason is required.',
+                               http_status=422)
+
+            BookingService = request.env['appointment.booking.service'].sudo()
+            try:
+                result = BookingService._cancel_booking(
+                    customer, booking_id, reason.strip(),
+                    actor_kind='customer')
+            except BookingServiceError as exc:
+                return error_response(exc.code, exc.message, request_id,
+                                      status=400)
+
+            return success_response(_booking_dto_from_result(result),
+                                    request_id, status=200)
+        except APIError as exc:
+            return map_service_error(exc, request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+
+    # ------------------------------------------------------------------
+    # D5 — POST /api/v1/bookings/{id}/reschedule (reschedule booking)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/bookings/<int:booking_id>/reschedule', type='http',
+                auth='public', methods=['POST'], csrf=False,
+                save_session=False)
+    def reschedule_booking(self, booking_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            body = parse_json_body()
+
+            session = require_access_token(request_id)
+            customer = session.customer_id
+
+            appointment_date = body.get('appointment_date')
+            start_time = body.get('start_time')
+            if not isinstance(appointment_date, str) or not appointment_date.strip():
+                raise APIError('VALIDATION_ERROR',
+                               'appointment_date is required.',
+                               http_status=422)
+            if not isinstance(start_time, str) or not start_time.strip():
+                raise APIError('VALIDATION_ERROR',
+                               'start_time is required.',
+                               http_status=422)
+
+            staff_id = body.get('staff_id')
+            staff = None
+            if staff_id is not None:
+                if not isinstance(staff_id, int) or not staff_id:
+                    raise APIError('VALIDATION_ERROR',
+                                   'Invalid staff_id.',
+                                   http_status=422)
+
+            BookingService = request.env['appointment.booking.service'].sudo()
+            Booking = request.env['appointment.booking'].sudo()
+            Staff = request.env['appointment.staff'].sudo()
+
+            # Resolve ownership first (raises APIError 404 if not found/owned)
+            booking = BookingService._get_owned_booking(customer, booking_id)
+
+            staff_rec = None
+            if staff_id is not None:
+                business = booking.business_id
+                service = booking.service_id
+                staff_rec = Staff.browse(int(staff_id))
+                if (not staff_rec.exists() or not staff_rec.active
+                        or not staff_rec.booking_enabled
+                        or staff_rec.business_id.id != business.id
+                        or staff_rec not in service.staff_ids):
+                    raise APIError('SERVICE_NOT_AVAILABLE',
+                                   'The selected staff member is not available.',
+                                   http_status=404)
+
+            try:
+                result = BookingService._reschedule_booking(
+                    customer, booking_id,
+                    appointment_date.strip(), start_time.strip(),
+                    staff=staff_rec, actor_kind='customer')
+            except BookingServiceError as exc:
+                return error_response(exc.code, exc.message, request_id,
+                                      status=400)
+
+            return success_response(_booking_dto_from_result(result),
+                                    request_id, status=200)
+        except APIError as exc:
+            return map_service_error(exc, request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)

@@ -7,3 +7,11 @@ from . import appointment_booking
 from . import appointment_answer
 from . import appointment_availability
 from . import appointment_idempotency_request
+from . import appointment_otp_challenge
+from . import appointment_auth_session
+from . import appointment_refresh_token
+from . import appointment_rate_limit
+from . import appointment_device
+from . import appointment_notification
+from . import appointment_notification_delivery
+from . import res_config_settings

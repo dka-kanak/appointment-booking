@@ -1,0 +1,224 @@
+# Part of Odoo. See LICENSE file for full copyright and licensing details.
+
+"""Public read controllers for services (WP2-E-2 Group C).
+
+Endpoints:
+
+* GET /api/v1/services                                (Group C1 — service listing)
+* GET /api/v1/businesses/{id}/services                (Group C2 — services for a business)
+* GET /api/v1/services/{id}                           (Group C3 — service detail)
+* GET /api/v1/services/{id}/staff                     (Group C6 — eligible staff)
+
+Controllers are thin: they query the ``appointment.service`` and
+``appointment.staff`` models (read only, through ``sudo`` since public
+users hold no ACL on them), filter to documented public fields, and wrap
+results in the approved ``{data, meta}`` / ``{error: {code, message,
+details, request_id}}`` envelopes.
+
+Business-wise isolation: services are always scoped to the requested
+business; services belonging to unrelated businesses are never returned.
+"""
+
+from odoo import http
+from odoo.http import request
+
+from .api_base import (APIError, error_response, generate_request_id,
+                       paginate_params, reject_unsupported_params,
+                       success_response)
+
+
+def _service_item(service):
+    """Return the documented public DTO for a service in list responses.
+
+    Fields per PRD §4.3 / API_SPEC §4.4.  ``price`` is returned as a plain
+    number (WP1 decision; decimal-string representation is a PROPOSAL
+    awaiting approval).  ``image_url`` is null in v1.
+    """
+    return {
+        'id': service.id,
+        'business_id': service.business_id.id,
+        'name': service.name,
+        'code': service.code or False,
+        'category_id': service.category_id.id if service.category_id else None,
+        'description': service.description or False,
+        'image_url': None,
+        'duration_minutes': service.duration or 0,
+        'price': float(service.price or 0.0),
+        'currency': service.currency_id.name or False,
+        'online_booking_enabled': bool(service.booking_enabled),
+    }
+
+
+def _service_detail(service):
+    """Return the documented public DTO for a service detail response.
+
+    PRD §4.3 fields plus §4.5 additions: buffer_before_minutes,
+    buffer_after_minutes, slot_interval_minutes, advance_payment_type,
+    booking_instructions, cancellation_policy, location.
+    """
+    item = _service_item(service)
+    item.update({
+        'buffer_before_minutes': service.buffer_before or 0,
+        'buffer_after_minutes': service.buffer_after or 0,
+        'slot_interval_minutes': service.slot_interval or 0,
+        'advance_payment_type': service.advance_payment_type or 'none',
+        'booking_instructions': service.booking_instructions or False,
+        'cancellation_policy': service.cancellation_policy or False,
+        'location': service.location or False,
+    })
+    return item
+
+
+def _staff_item_for_service(staff):
+    """Return the documented public DTO for staff eligible for a service.
+
+    PRD §4.6 / API_SPEC §4.6: { id, name, profile_image_url,
+    specialization, experience_years, booking_enabled }.
+    """
+    return {
+        'id': staff.id,
+        'name': staff.name,
+        'profile_image_url': None,
+        'specialization': False,
+        'experience_years': False,
+        'booking_enabled': bool(staff.booking_enabled),
+    }
+
+
+class ServiceController(http.Controller):
+    """Public service read endpoints."""
+
+    # ------------------------------------------------------------------
+    # Group C1 — GET /api/v1/services (listing)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/services', type='http', auth='public',
+                methods=['GET'], csrf=False, save_session=False)
+    def services_list(self, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(
+                kwargs,
+                {'business_id', 'category_id', 'search', 'staff_id',
+                 'limit', 'offset', 'sort', 'order'},
+            )
+            if not kwargs.get('business_id'):
+                raise APIError('VALIDATION_ERROR',
+                               'business_id is required.',
+                               http_status=422)
+            limit, offset = paginate_params(
+                kwargs.get('limit'), kwargs.get('offset'))
+            sort = kwargs.get('sort') or 'name'
+            order = kwargs.get('order') or 'asc'
+            if sort not in ('name', 'id', 'code', 'duration', 'price'):
+                raise APIError('INVALID_PAGINATION',
+                               'Unsupported sort field: %s' % sort,
+                               http_status=422)
+            if order not in ('asc', 'desc'):
+                raise APIError('INVALID_PAGINATION',
+                               'Unsupported sort order: %s' % order,
+                               http_status=422)
+
+            Service = request.env['appointment.service'].sudo()
+            domain = [('active', '=', True), ('booking_enabled', '=', True),
+                      ('business_id', '=', int(kwargs['business_id']))]
+            if kwargs.get('category_id'):
+                domain.append(('category_id', '=', int(kwargs['category_id'])))
+            if kwargs.get('search'):
+                domain.append(('name', 'ilike', kwargs['search']))
+            if kwargs.get('staff_id'):
+                # services assignable to a staff member
+                domain.append(('staff_ids', 'in', [int(kwargs['staff_id'])]))
+
+            order_str = '%s %s' % (sort, order)
+            services = Service.search(domain, order=order_str,
+                                      limit=limit, offset=offset)
+            total = Service.search_count(domain)
+
+            return success_response({
+                'items': [_service_item(s) for s in services],
+                'total': total,
+                'limit': limit,
+                'offset': offset,
+            }, request_id, status=200)
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception:  # pragma: no cover - safety net
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)
+
+    # ------------------------------------------------------------------
+    # Group C2 — GET /api/v1/businesses/{id}/services
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/businesses/<int:business_id>/services', type='http',
+                auth='public', methods=['GET'], csrf=False,
+                save_session=False)
+    def business_services(self, business_id, **kwargs):
+        kwargs['business_id'] = business_id
+        return self.services_list(**kwargs)
+
+    # ------------------------------------------------------------------
+    # Group C3 — GET /api/v1/services/{id} (detail)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/services/<int:service_id>', type='http',
+                auth='public', methods=['GET'], csrf=False,
+                save_session=False)
+    def services_detail(self, service_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            Service = request.env['appointment.service'].sudo()
+            service = Service.browse(service_id)
+            if not service.exists() or not service.active \
+                    or not service.booking_enabled:
+                raise APIError('NOT_FOUND', 'Service not found.',
+                               http_status=404)
+            return success_response(_service_detail(service), request_id,
+                                    status=200)
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception:  # pragma: no cover - safety net
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)
+
+    # ------------------------------------------------------------------
+    # Group C6 — GET /api/v1/services/{id}/staff (eligible staff)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/services/<int:service_id>/staff', type='http',
+                auth='public', methods=['GET'], csrf=False,
+                save_session=False)
+    def services_staff(self, service_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            Service = request.env['appointment.service'].sudo()
+            service = Service.browse(service_id)
+            if not service.exists() or not service.active \
+                    or not service.booking_enabled:
+                raise APIError('NOT_FOUND', 'Service not found.',
+                               http_status=404)
+
+            eligible = service.staff_ids.filtered(
+                lambda member: member.active
+                and member.booking_enabled
+                and member.business_id == service.business_id)
+            return success_response({
+                'items': [_staff_item_for_service(s) for s in eligible],
+            }, request_id, status=200)
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception:  # pragma: no cover - safety net
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)

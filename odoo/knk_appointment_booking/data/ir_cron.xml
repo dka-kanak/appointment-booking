@@ -1,0 +1,47 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+    <!-- Cleanup of expired private authentication artifacts. The job runs as
+         the system root user, processes one bounded batch per private model
+         per run and relies on the cron framework's transaction commit. -->
+    <data noupdate="1">
+        <record id="ir_cron_cleanup_auth_artifacts" model="ir.cron">
+            <field name="name">Appointment API: Clean Up Expired Authentication Artifacts</field>
+            <field name="model_id" ref="model_appointment_otp_challenge"/>
+            <field name="state">code</field>
+            <field name="code">model._cron_cleanup_expired()</field>
+            <field name="user_id" ref="base.user_root"/>
+            <field name="interval_number">10</field>
+            <field name="interval_type">minutes</field>
+        </record>
+        <record id="ir_cron_cleanup_auth_sessions" model="ir.cron">
+            <field name="name">Appointment API: Clean Up Expired Sessions</field>
+            <field name="model_id" ref="model_appointment_auth_session"/>
+            <field name="state">code</field>
+            <field name="code">model._cleanup_batch()</field>
+            <field name="user_id" ref="base.user_root"/>
+            <field name="interval_number">10</field>
+            <field name="interval_type">minutes</field>
+        </record>
+        <!-- Notification reminder processing: creates reminder notifications
+             for upcoming appointments and processes due deliveries.
+             Runs as a bounded batch; never deletes audit records. -->
+        <record id="ir_cron_process_notification_reminders" model="ir.cron">
+            <field name="name">Appointment API: Process Notification Reminders</field>
+            <field name="model_id" ref="model_appointment_notification_delivery_service"/>
+            <field name="state">code</field>
+            <field name="code">model.process_reminders()</field>
+            <field name="user_id" ref="base.user_root"/>
+            <field name="interval_number">15</field>
+            <field name="interval_type">minutes</field>
+        </record>
+        <record id="ir_cron_process_notification_deliveries" model="ir.cron">
+            <field name="name">Appointment API: Process Notification Deliveries</field>
+            <field name="model_id" ref="model_appointment_notification_delivery_service"/>
+            <field name="state">code</field>
+            <field name="code">model.process_due_deliveries()</field>
+            <field name="user_id" ref="base.user_root"/>
+            <field name="interval_number">5</field>
+            <field name="interval_type">minutes</field>
+        </record>
+    </data>
+</odoo>

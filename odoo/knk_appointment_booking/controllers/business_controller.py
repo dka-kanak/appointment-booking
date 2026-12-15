@@ -1,0 +1,170 @@
+# Part of Odoo. See LICENSE file for full copyright and licensing details.
+
+"""Public read controllers for businesses (WP2-E-2 Group A).
+
+Endpoints:
+
+* GET /api/v1/businesses          (Group A1 — business listing)
+* GET /api/v1/businesses/{id}     (Group A2 — business detail)
+
+Controllers are thin: they query the ``appointment.business`` model (read
+only, through ``sudo`` since public users hold no ACL on it), filter to
+documented public fields, and wrap results in the approved
+``{data, meta}`` / ``{error: {code, message, details, request_id}}``
+envelopes.
+
+Business-wise isolation: every query is scoped to active, booking-enabled
+businesses; cross-business data is never returned.
+"""
+
+from odoo import http
+from odoo.http import request
+
+from .api_base import (APIError, error_response, generate_request_id,
+                       paginate_params, reject_unsupported_params,
+                       success_response)
+
+
+def _business_list_item(business):
+    """Return the documented public DTO for a business in list responses.
+
+    Only documented fields are exposed.  Logo/cover URLs are null in v1
+    (WP1 decision).  Internal fields (company_id, manager assignments,
+    partner reference, policies, buffers, etc.) are deliberately omitted.
+    """
+    return {
+        'id': business.id,
+        'name': business.name,
+        'logo_url': None,
+        'cover_image_url': None,
+        'category': None,
+        'city': business.city or False,
+        'timezone': business.timezone or 'UTC',
+        'currency': business.currency_id.name or False,
+    }
+
+
+def _business_detail(business):
+    """Return the documented public DTO for a business detail response.
+
+    Exposes the PRD §4.2 customer-facing field set.  Internal notes,
+    credentials, record-rule/company internals, and other customers'
+    data are never returned.
+    """
+    return {
+        'id': business.id,
+        'name': business.name,
+        'logo_url': None,
+        'cover_image_url': None,
+        'category': None,
+        'city': business.city or False,
+        'timezone': business.timezone or 'UTC',
+        'currency': business.currency_id.name or False,
+        'description': business.description or False,
+        'phone': business.phone or False,
+        'whatsapp_number': business.whatsapp_number or False,
+        'email': business.email or False,
+        'address': business.address or False,
+        'state': business.state_id.name or False,
+        'country': business.country_id.name or False,
+        'google_maps_url': business.google_maps_url or False,
+        'opening_hours': False,
+        'closing_hours': False,
+        'booking_enabled': bool(business.booking_enabled),
+        'advance_booking_limit': business.advance_booking_limit or 0,
+        'minimum_booking_notice_minutes': business.minimum_booking_notice or 0,
+        'default_buffer_minutes': business.default_buffer or 0,
+        'confirmation_mode': business.confirmation_mode or 'manual',
+        'booking_instructions': business.booking_instructions or False,
+        'cancellation_policy': business.cancellation_policy or False,
+        'rescheduling_policy': business.rescheduling_policy or False,
+        'terms_and_conditions': business.terms_and_conditions or False,
+        'privacy_policy': business.privacy_policy or False,
+    }
+
+
+class BusinessController(http.Controller):
+    """Public business read endpoints."""
+
+    # ------------------------------------------------------------------
+    # Group A1 — GET /api/v1/businesses (listing)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/businesses', type='http', auth='public',
+                methods=['GET'], csrf=False, save_session=False)
+    def businesses_list(self, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(
+                kwargs,
+                {'search', 'category', 'limit', 'offset', 'sort', 'order'},
+            )
+            limit, offset = paginate_params(
+                kwargs.get('limit'), kwargs.get('offset'))
+            sort = kwargs.get('sort') or 'name'
+            order = kwargs.get('order') or 'asc'
+            if sort not in ('name', 'id'):
+                raise APIError('INVALID_PAGINATION',
+                               'Unsupported sort field: %s' % sort,
+                               http_status=422)
+            if order not in ('asc', 'desc'):
+                raise APIError('INVALID_PAGINATION',
+                               'Unsupported sort order: %s' % order,
+                               http_status=422)
+
+            Business = request.env['appointment.business'].sudo()
+            domain = [('active', '=', True), ('booking_enabled', '=', True)]
+            if kwargs.get('search'):
+                domain.append(('name', 'ilike', kwargs['search']))
+            if kwargs.get('category'):
+                # category filter by name (businesses have no category model
+                # yet; kept as a documented no-op filter for future use)
+                pass
+
+            order_str = '%s %s' % (sort, order)
+            businesses = Business.search(domain, order=order_str,
+                                         limit=limit, offset=offset)
+            total = Business.search_count(domain)
+
+            return success_response({
+                'items': [_business_list_item(b) for b in businesses],
+                'total': total,
+                'limit': limit,
+                'offset': offset,
+            }, request_id, status=200)
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception:  # pragma: no cover - safety net
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)
+
+    # ------------------------------------------------------------------
+    # Group A2 — GET /api/v1/businesses/{id} (detail)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/businesses/<int:business_id>', type='http',
+                auth='public', methods=['GET'], csrf=False,
+                save_session=False)
+    def businesses_detail(self, business_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            Business = request.env['appointment.business'].sudo()
+            business = Business.browse(business_id)
+            if not business.exists() or not business.active \
+                    or not business.booking_enabled:
+                raise APIError('NOT_FOUND', 'Business not found.',
+                               http_status=404)
+            return success_response(_business_detail(business), request_id,
+                                    status=200)
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception:  # pragma: no cover - safety net
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)

@@ -413,6 +413,13 @@ class AppointmentBookingService(models.AbstractModel):
                     booking,
                     fields.Datetime.to_datetime(fields.Datetime.now()),
                     token=request._INTERNAL_TOKEN)
+                # Create booking-created notification within the same
+                # transaction. If the booking transaction rolls back, the
+                # notification also rolls back (transactional outbox).
+                self.env['appointment.notification.delivery.service'].notify_booking_created(
+                    booking,
+                    now=fields.Datetime.to_datetime(fields.Datetime.now()),
+                    token=booking._INTERNAL_TOKEN)
                 return self._booking_result(booking)
         except BookingServiceError:
             raise
@@ -463,6 +470,12 @@ class AppointmentBookingService(models.AbstractModel):
         try:
             updated = self._atomic_booking_model().browse(booking.id)._reschedule_atomic(
                 local_date, start_time, staff=staff)
+            # Create booking-rescheduled notification within the same
+            # transaction.
+            self.env['appointment.notification.delivery.service'].notify_booking_rescheduled(
+                updated,
+                now=fields.Datetime.to_datetime(fields.Datetime.now()),
+                token=updated._INTERNAL_TOKEN)
             return self._booking_result(updated)
         except AccessError as exc:
             raise BookingServiceError(
@@ -541,4 +554,9 @@ class AppointmentBookingService(models.AbstractModel):
         privileged.message_post(
             body=_('Appointment cancelled. Reason: %(reason)s', reason=reason.strip()),
             subtype_xmlid='mail.mt_note')
+        # Create booking-cancelled notification within the same transaction.
+        self.env['appointment.notification.delivery.service'].notify_booking_cancelled(
+            privileged,
+            now=fields.Datetime.to_datetime(fields.Datetime.now()),
+            token=privileged._INTERNAL_TOKEN)
         return self._booking_result(privileged)

@@ -40,23 +40,28 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 
 ```json
 {
-  "success": true,
-  "message": "Appointment created successfully",
-  "data": { "booking_id": 25, "booking_number": "APT00025", "status": "confirmed" }
+  "data": { "booking_id": 25, "booking_number": "APT00025", "status": "confirmed" },
+  "meta": { "request_id": "<opaque-request-id>" }
 }
 ```
 
-- `message` is a human-readable English string (PRD example); clients must key logic off `success`/`data`/`error.code`, never off `message`.
-- List responses add `meta` (see §1.6).
+- `data` carries the endpoint-specific payload (never `success: true`, never a `message` wrapper).
+- `meta` always contains `request_id`; list responses additionally include `limit`, `offset`, `total`.
+- `request_id` is also echoed in the `X-Request-ID` HTTP response header.
+- List responses add `meta.limit`, `meta.offset`, `meta.total` (see §1.7).
 
 ### 1.5 Error response format (PRD §10.8)
 
 ```json
 {
-  "success": false,
-  "error": { "code": "SLOT_UNAVAILABLE", "message": "This time slot is no longer available." }
+  "error": { "code": "SLOT_UNAVAILABLE", "message": "This time slot is no longer available.", "details": {}, "request_id": "<opaque-request-id>" }
 }
 ```
+
+- `error.code` is a stable machine-readable string; clients key logic off it, never off `error.message`.
+- `error.details` (optional): `{ "fields": { "<field>": "<reason>" } }`.
+- `error.request_id` mirrors `meta.request_id` and the `X-Request-ID` HTTP header.
+- No `success: false` wrapper; no stack traces, SQL, or internal exception details.
 
 ### 1.6 HTTP status codes and stable error codes
 
@@ -80,21 +85,17 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 | 429 | `RATE_LIMITED` | Rate limit exceeded; `Retry-After` header set |
 | 500 | `INTERNAL_ERROR` | Unexpected server error; never expose stack traces/SQL |
 
-`error.details` (optional): `{ "fields": { "<field>": "<reason>" } }`.
-
 **Existence-hiding rule (applies everywhere, incl. §§5, 8):** if the caller is authenticated but the target belongs to another customer or another business, return `404` (`NOT_FOUND`/`BOOKING_NOT_FOUND`) — indistinguishable from missing. Return `403` only when the resource is the caller's own (or public) and the *action* is not permitted. Policy blocks on the caller's own booking (cancellation deadline, reschedule rules) use their specific `422` codes (§§5.8–5.9), not `403`. `409 SLOT_UNAVAILABLE` is reserved for booking-create/reschedule races (§§5.4, 5.9); availability *queries* never return `409` (§5.3).
 
 ### 1.7 Pagination (list endpoints)
 
-- Query: `?page=1&page_size=20`. **PROPOSAL — approval required:** default `page_size=20`, maximum `100`; out-of-range values → `422`.
+- Query: `?limit=20&offset=0`. Default `limit=20`, maximum `100`; out-of-range values → `422`. **Reject** `page` and `page_size` with `422 VALIDATION_ERROR`.
 - Response:
 
 ```json
 {
-  "success": true,
-  "message": "OK",
   "data": [ ],
-  "meta": { "page": 1, "page_size": 20, "total_items": 57, "total_pages": 3 }
+  "meta": { "request_id": "<opaque-request-id>", "limit": 20, "offset": 0, "total": 57 }
 }
 ```
 
@@ -142,24 +143,25 @@ customer-safe service data.
 
 ### 2.1 Customer authentication (mobile) — OTP + custom tokens
 
-**Proposed Authentication Architecture — Approval Required** (PRD §5.5, §10.2, §17). The Community-compatible core architecture is approved; the authentication *parameters* below (token lifetimes, OTP limits, session limits, rotation/reuse policies in the §2.1 table) are **proposals requiring approval** and are marked as such wherever they appear:
+**Authentication architecture — approved.** The Community-compatible core architecture is approved (PRD §5.5, §10.2, §17). The authentication parameters in the table below were proposals and are now **approved product-owner decisions** (product owner §7), except the items still marked **PROPOSAL — approval required**. The signed-generation refresh-token design, the 60-second grace period, and the six-session LRU limit are previously approved and unchanged.
 
-1. Customer requests an OTP for a mobile number → server validates, applies rate limits, sends OTP via configured SMS provider (provider itself is an integration decision; core module must not require it to install, PRD §8.2 pattern).
-2. Customer submits OTP → server verifies **server-side** (expiry + attempt limits §8.3). On success the server finds/creates the customer mapped to an Odoo `res.partner` + a secured, non-internal-user auth identity (PRD §5.5: *“Do not create unrestricted internal Odoo users for every customer”*).
-3. Server issues an **access token** (short-lived) + **refresh token** (long-lived, rotating). Tokens are stored **hashed** server-side (only hashes persisted; plaintext exists only at issuance) and in the mobile keychain/keystore on device (iOS Keychain in Phase 1, PRD §16.1).
-4. Every authenticated call sends `Authorization: Bearer <access_token>`. The server derives the customer from the token's server-side session record. **Customer ids in request bodies/paths sent by the client are ignored/rejected** (PRD §10.6: *“Do not trust a customer ID sent by the application”*).
-
-**Proposed lifetimes — PROPOSAL — approval required:**
-
-| Parameter | Proposed default | Notes |
+| Parameter | Approved value | Notes |
 |---|---|---|
-| OTP validity | 5 minutes | Single-use; invalidated after successful verify |
-| OTP attempts per issued OTP | 5 | 6th attempt → `OTP_ATTEMPTS_EXCEEDED`, OTP burned, new OTP required |
+| OTP validity | 300 seconds (5 minutes) | Single-use; invalidated after successful verify |
+| OTP wrong attempts | 5; lock on the fifth wrong attempt | Fifth wrong submission locks the challenge; no sixth attempt |
 | OTP resend cooldown | 30 seconds per mobile number | Earlier → `429 RATE_LIMITED` |
-| OTP requests per mobile / per IP | 5 per 10 minutes each | **PROPOSAL**; tune with provider cost limits |
+| OTP requests per mobile | 5 per 10 minutes | Per normalized mobile number |
+| OTP requests per IP | 10 per 10 minutes | Per IP address |
 | Access token expiry | 30 minutes | Stateless-looking to client; validated against server session/record |
-| Refresh token expiry | 30 days (sliding on each rotation) | Each refresh rotates: old refresh token revoked immediately (reuse → revoke token family, `401`) |
-| Session/device limit | **PROPOSAL:** max 5 active sessions per customer; oldest revoked beyond limit | Listed via device registration (§6) |
+| Refresh token expiry | 30 days, sliding on each rotation | Each refresh rotates; old refresh token revoked immediately (reuse → revoke token family, `401`) |
+| Session idle expiry | 30 days | Sliding idle window enforced consistently |
+| Session absolute expiry | 90 days | Absolute session lifetime enforced consistently |
+| Session/device limit | 6 active sessions per customer | Least recently used revoked beyond limit (previously approved, unchanged) |
+| Activity timestamp write throttle | Maximum once per 5 minutes | Idle sliding writes throttled |
+| Refresh grace period | 60 seconds | Previously approved, unchanged; grace replay never extends idle or absolute expiry |
+| Refresh signing keys | Versioned signing keys | Controlled retirement of old keys; preserves a verification path for previously issued tokens |
+| SMS / OTP provider | **PROPOSAL — approval required** | No real provider, credentials, or external calls until separately approved |
+| Password login endpoints | Disabled at OTP launch | `/auth/login` and `/auth/forgot-password` return `404` when disabled |
 
 Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/auth/refresh`, `/auth/logout`; §17.3 token expiration/revocation).
 
@@ -202,7 +204,7 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
 
 ### 3.1 `POST /auth/request-otp` — Request OTP
 
-- **Auth:** Public. **Authorization:** none. **Rate limits:** §2.1 OTP limits apply.
+- **Auth:** Public. **Authorization:** none. **Rate limits:** §2.1 OTP limits apply (per-mobile 5/10 min, per-IP 10/10 min).
 - **Body:** `{ "mobile_number": "+91XXXXXXXXXX" }` (E.164; country handling per business/deployment config — **PROPOSAL**).
 - **Example request:**
 
@@ -216,9 +218,9 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
 { "success": true, "message": "OTP sent", "data": { "expires_in_seconds": 300 } }
 ```
 
-- **Validation:** valid E.164 mobile; business/deployment must have OTP delivery configured → otherwise `422 VALIDATION_ERROR`.
-- **Errors:** `400 BAD_REQUEST`, `422 VALIDATION_ERROR`, `429 RATE_LIMITED`.
-- **Business rules:** Issuing a new OTP invalidates previous unconsumed OTPs for that number (**PROPOSAL**). No account is created at this step.
+- **Validation:** valid E.164 mobile; business/deployment must have OTP delivery configured → otherwise `422 VALIDATION_ERROR`. In production OTP delivery is disabled until an SMS provider is separately approved → `503 OTP_DELIVERY_UNAVAILABLE`.
+- **Errors:** `400 BAD_REQUEST`, `422 VALIDATION_ERROR`, `429 RATE_LIMITED`, `503 OTP_DELIVERY_UNAVAILABLE`.
+- **Business rules:** One pending OTP per normalized mobile + purpose. Issuing a new OTP invalidates previous unused OTPs for the same normalized mobile and purpose (**supersede**). Issuance is serialized at the database level (no unsafe check-then-insert). A resend respects the 30-second cooldown and the mobile/IP thresholds. No account is created at this step. The OTP is never returned in the API response and never written to production logs. A failed SMS delivery must not leave a usable OTP that the customer could use.
 
 ### 3.2 `POST /auth/verify-otp` — Verify OTP & login/register
 
@@ -228,8 +230,6 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
 
 ```json
 {
-  "success": true,
-  "message": "Login successful",
   "data": {
     "access_token": "<access-token>",
     "refresh_token": "<refresh-token>",
@@ -237,13 +237,14 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
     "access_expires_in_seconds": 1800,
     "refresh_expires_in_seconds": 2592000,
     "customer": { "id": 42, "name": "Rahul Sharma", "mobile_number": "+919876543210", "email": null }
-  }
+  },
+  "meta": { "request_id": "<opaque-request-id>" }
 }
 ```
 
 - **Validation:** OTP format/expiry/attempts (§2.1); name required for new customers.
 - **Errors:** `401 OTP_INVALID`, `401 OTP_EXPIRED`, `401 OTP_ATTEMPTS_EXCEEDED`, `422 VALIDATION_ERROR`, `429 RATE_LIMITED`.
-- **Business rules:** Server-side verification only (PRD §5.5); OTP is single-use; tokens stored hashed (§2.1); identity mapped to `res.partner` + secured auth identity, never an unrestricted internal user.
+- **Business rules:** Server-side verification only (PRD §5.5); the fifth wrong attempt locks the challenge (no sixth attempt); OTP is single-use; tokens stored hashed (§2.1); identity mapped to `res.partner` + secured auth identity, never an unrestricted internal user.
 
 ### 3.3 `POST /auth/refresh` — Refresh access token (rotation)
 
@@ -251,12 +252,12 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
 - **Body:** `{}`
 - **Example response:** same token block as §3.2; the presented refresh token is revoked and replaced (rotation).
 - **Errors:** `401 UNAUTHENTICATED`, `401 TOKEN_EXPIRED` (refresh expired → full re-login via OTP), `403 FORBIDDEN` (revoked/reused token family).
-- **Business rules:** Reuse of an already-rotated refresh token revokes the whole session family (**PROPOSAL — approval required**, standard token-theft defence).
+- **Business rules:** Refresh tokens are opaque signed generation tokens (not random opaque tokens). Only the current generation rotates; the immediately previous generation is replayable for **60 seconds** after it was superseded, and repeated replay returns the same successor token. Grace replay never rotates, never issues a different token, and never extends the session idle or absolute expiry. Reusing `current - 2` or older, or the previous generation after its grace window, revokes the whole session lineage. Signing keys are versioned with controlled retirement of old keys, preserving a verification path for previously issued tokens without weakening revocation.
 
 ### 3.4 `POST /auth/logout` — Logout current session
 
 - **Auth:** Access token. **Body:** `{}`
-- **Response:** `{ "success": true, "message": "Logged out", "data": {} }`
+- **Response:** `{ "data": {}, "meta": { "request_id": "<opaque-request-id>" } }`
 - **Business rules:** Revokes the current session's access + refresh tokens server-side (PRD §17.3). Subsequent calls with either token → `401`.
 
 ### 3.5 `POST /auth/logout-all` — Logout all sessions/devices
@@ -272,9 +273,8 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
 
 ```json
 {
-  "success": true,
-  "message": "OK",
-  "data": { "id": 42, "name": "Rahul Sharma", "mobile_number": "+919876543210", "email": "rahul@example.com" }
+  "data": { "id": 42, "name": "Rahul Sharma", "mobile_number": "+919876543210", "email": "rahul@example.com" },
+  "meta": { "request_id": "<opaque-request-id>" }
 }
 ```
 
@@ -359,18 +359,17 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 
 - **Auth:** Public. **Query:** `business_id`, `service_id`, `staff_id` (opt), `date` (all required except staff).
 - **Example request:** `GET /api/v1/availability/slots?business_id=1&service_id=10&staff_id=5&date=2026-12-15`
-- **Envelope mapping (PRD §10.5 → this contract):** the PRD §10.5 example nests a second `"success": true` inside `data`. That inner field is redundant illustration, **not** adopted: the single standard envelope (§1.4) applies to every endpoint including this one, and `data` carries only `timezone`, `date`, `slots`. Clients key off the outer `success` only.
-- **Example response (envelope per §1.4):**
+- **Envelope mapping (PRD §10.5 → this contract):** the PRD §10.5 example nests a second `"success": true` inside `data`. That inner field is redundant illustration, **not** adopted: the single standard envelope (§1.4) applies to every endpoint including this one, and `data` carries only `timezone`, `date`, `slots`. Clients key off the outer `data` presence only.
+- **Example response:**
 
 ```json
 {
-  "success": true,
-  "message": "OK",
   "data": {
     "timezone": "Asia/Kolkata",
     "date": "2026-12-15",
     "slots": [ { "start": "09:00", "end": "09:30", "available": true }, { "start": "09:30", "end": "10:00", "available": true } ]
-  }
+  },
+  "meta": { "request_id": "<opaque-request-id>" }
 }
 ```
 
@@ -453,7 +452,7 @@ Notification **business logic is platform-independent** (PRD §8.2, clarified St
 ```
 
 `platform` ∈ `ios` (Phase 1) — `android` accepted only when Mobile Rollout Phase 2 ships (**PROPOSAL:** reject unknown platforms with `422` until then).
-- **Response (201):** `{ "device_id": 7, "platform": "ios" }`.
+- **Response (201):** `{ "data": { "device_id": 7, "platform": "ios" }, "meta": { "request_id": "<opaque-request-id>" } }`.
 - **Business rules:** One token per device record; re-registering the same token for the same customer updates the record (no duplicates). Token stored server-side only for delivery; never logged in plaintext (§8).
 
 ### 6.2 `PUT /devices/{device_id}` — Update device token / metadata
@@ -474,7 +473,40 @@ Notification **business logic is platform-independent** (PRD §8.2, clarified St
 ### 6.5 `POST /notifications/{id}/read` and `POST /notifications/read-all`
 
 - **Auth:** Customer (own notifications). **Body:** `{}`.
-- **Response:** updated item(s) with `is_read: true`. `read-all` returns `{ "updated_count": <n> }`. Idempotent (already-read → success).
+- **Response:** updated item(s) with `is_read: true` inside `{ "data": {...}, "meta": { "request_id": ... } }`. `read-all` returns `{ "data": { "updated_count": <n> }, "meta": { "request_id": "<opaque-request-id>" } }`. Idempotent (already-read → success).
+
+### 6.6 Device token security architecture
+
+**Device token storage — never plaintext.** A device push token is never stored in plaintext. Two forms are persisted:
+
+1. **`device_token_hash`** — SHA-256 digest of the normalized raw token, indexed for lookup and uniqueness. One hash is globally unique: one physical device cannot be registered by two customers.
+2. **`encrypted_device_token`** — AES-GCM encrypted raw token for future APNs/FCM delivery. The encryption key comes exclusively from the environment variable `KNK_ABOOK_DEVICE_TOKEN_SECRET` (never `ir.config_parameter`, never hardcoded, never the OTP/refresh signing secret). Storage format: `key_version:nonce_b64:ciphertext_tag_b64`.
+
+**API exposure.** API responses never return the raw token, token hash, ciphertext, nonce, or key-version metadata. Device DTOs expose only `id`, `platform`, `device_name`, `app_version`, `active`, `registered_at`, `last_used_at`.
+
+**Key version.** Each encrypted record stores its encryption key version. Unsupported versions fail closed; future key rotation introduces a new version without making existing records undecryptable.
+
+**Fail closed.** If `KNK_ABOOK_DEVICE_TOKEN_SECRET` is missing or invalid, device registration fails closed with `500 INTERNAL_ERROR`.
+
+**Key separation.** The device-token encryption key is distinct from the signing-key secret (`KNK_ABOOK_AUTH_SECRET`) used for refresh tokens and OTP.
+
+### 6.7 Notification architecture
+
+**Three models, three concerns.**
+
+1. **`appointment.notification`** — durable, customer-visible in-app record. Fields: customer, optional booking, optional business, notification type, title, body, read/unread state, scheduled datetime, event key (deduplication), created at. Never stores provider credentials or raw push tokens.
+2. **`appointment.notification.delivery`** — per-channel delivery attempt record. Tracks channel (in-app/push/email), provider, delivery state (pending/sent/failed/delivered), attempt count, retry timing, sanitized provider error. A notification may have multiple delivery records.
+3. **`appointment.device`** — registered customer device with encrypted push token (see §6.6).
+
+**Transactional outbox.** Notification and pending delivery records are created within the same Odoo transaction as the triggering booking event (create/cancel/reschedule). If the booking transaction rolls back, notifications also roll back. External delivery processing happens after commit through bounded cron workers; push failure never rolls back a successful booking and never deletes or invalidates the in-app notification.
+
+**Deduplication.** Notifications are deduplicated by `event_key` (stable per logical business event, e.g. `booking_created|<booking_id>`). Duplicate processing is idempotent — one in-app row per event key. Database-level uniqueness prevents races.
+
+**Delivery state machine.** `pending → sent|failed|delivered`. Terminal states never downgrade. Attempt count increments once per attempt; maximum attempts enforced. Transient failures retry with bounded exponential backoff; permanent failures are temporary. Concurrent workers claim deliveries via `FOR UPDATE NOWAIT` row locks — no duplicate concurrent sends.
+
+**Reminder cron.** Runs on a bounded interval; creates reminder notifications (24h/2h/30min before appointment) for confirmed/pending bookings only. Cancelled, rejected, no-show, and other terminal bookings are excluded. Deduplicated by event key. Never modifies booking lifecycle state.
+
+**APNs / FCM boundary.** Phase 1 = iOS (APNs). Android/FCM = Phase 2 (future). The notification business logic is platform-independent; APNs/FCM are transport details handled by a thin adapter layer behind the delivery service. No live provider calls in this stage; APNs credentials come from environment configuration only when a future approved integration stage begins.
 
 ---
 
@@ -553,12 +585,12 @@ Refunds are initiated **server-side only** — there is intentionally **no** cus
 
 ### 8.2 Token handling
 
-- Access/refresh tokens: opaque, random, ≥128-bit entropy (**PROPOSAL**), stored **hashed** server-side, transmitted only over TLS, kept in iOS Keychain on device; never in logs, URLs, or analytics (PRD §17.16). Rotation + reuse-revocation (§3.3); logout revokes (§3.4).
+- Access tokens: opaque, random, ≥128-bit entropy, stored **hashed** server-side, transmitted only over TLS, kept in iOS Keychain on device; never in logs, URLs, or analytics (PRD §17.16). Refresh tokens: opaque signed generation tokens tied to a `(session_key, generation)` pair; only the hash is stored server-side. Rotation + reuse-revocation (§3.3); logout revokes (§3.4).
 - No tokens/keys embedded in the Flutter app (PRD §17.13); provider secrets server-side only.
 
 ### 8.3 OTP brute-force prevention & rate limiting
 
-- OTP: 5-minute expiry, 5 attempts, single-use, resend cooldown, per-mobile and per-IP request caps (§2.1 **PROPOSALS**).
+- OTP: 300-second expiry, 5 wrong attempts (lock on 5th), single-use, 30-second resend cooldown, per-mobile 5/10 min and per-IP 10/10 min request caps (§2.1 — approved).
 - General API rate limiting (PRD §10.1, §17.5): per-IP and per-customer limits on auth endpoints (strict), booking creation, and payment initiation; `429` + `Retry-After`. Exact thresholds are **PROPOSAL — approval required** (numbers in §2.1 for OTP; business endpoints to be tuned during load testing, Development Plan Stage 7).
 - Repeated auth failures trigger exponential backoff/alerting (**PROPOSAL**).
 
@@ -578,8 +610,57 @@ Refunds are initiated **server-side only** — there is intentionally **no** cus
 - HTTPS mandatory in production (PRD §17.1); `proxy_mode`/TLS termination is a deployment concern (Development Plan Stage 10), not an API change.
 - iOS Phase 1 / Android future is a client transport concern only: APNs vs FCM device tokens (§6) — API business logic stays platform-independent (PRD §8.2/§21).
 
+### 8.7 Refresh-token signing keys (WP2-D-B)
+
+Refresh tokens are HMAC-signed, opaque, deterministic for a `(session_key, generation)` pair. Two formats:
+
+- **Legacy v1**: `v1.{session_key}.{generation}.{signature}` where `signature = base64url(HMAC-SHA256(legacy_key, "v1.{session_key}.{generation}"))`, unpadded.
+- **Versioned v2**: `v2.{kid}.{session_key}.{generation}.{signature}` where `signature = HMAC-SHA256(key_for_kid, "v2.{kid}.{session_key}.{generation}")`. The signing-key identifier (`kid`) is cryptographically bound to the token payload.
+
+**Keyring configuration (environment variables only — never `ir.config_parameter`):**
+- `KNK_ABOOK_AUTH_SECRET_KEYS`: comma-separated `kid:base64secret` entries. Each key material decodes to at least 32 bytes (256 bit); `kid` matches `[A-Za-z0-9_-]{3,64}` and is stable and non-secret.
+- `KNK_ABOOK_AUTH_ACTIVE_KID`: the `kid` used for new v2 issuance (only when issuance is enabled).
+- `KNK_ABOOK_AUTH_LEGACY_V1_KID`: the `kid` used **exclusively** to verify legacy v1 tokens.
+- `KNK_ABOOK_AUTH_DISABLED_KIDS`: comma-separated disabled kids (fail closed).
+- `KNK_ABOOK_AUTH_V2_ISSUANCE_ENABLED`: `1`/`true` enables v2 issuance; defaults to `false` and must not be enabled in E2 or production.
+
+**Key semantics:**
+- **Active key**: signs new v2 tokens only when issuance is explicitly enabled.
+- **Previous key**: verifies tokens issued before rotation; never issues new tokens.
+- **Disabled key**: cannot verify or issue; fails closed.
+- **Retired key**: no longer accepted for verification; sessions using it require reauthentication.
+- **Emergency disable**: explicit configuration change; no automatic or hidden behavior; no arbitrary fallback.
+- Verification accepts only explicitly configured active/previous keys — never tries all keys, never falls back to an arbitrary secret.
+- **Invalid signature, unknown kid, disabled kid, or malformed token never triggers session or refresh-lineage revocation.** Only a cryptographically verified old-generation token meeting the approved replay policy revokes the lineage.
+
+**Safe deployment sequence:**
+1. Deploy dual v1/v2 verification with v2 issuance disabled; verify compatibility and monitoring.
+2. Configure the keyring and active key.
+3. Obtain explicit operational approval before enabling v2 issuance.
+4. Keep previous keys available during the compatibility window; retire legacy v1 only after the agreed migration window.
+
+**Rollback:** older code cannot parse v2 tokens, so rollback is not safe after v2 tokens have been issued. Already-issued v2 tokens require the new code (or reauthentication). Do not propose destructive database resets or silent token deletion.
+
+**No production signing keys are generated or activated in this stage; v2 issuance remains disabled by default.**
+
 ---
 
 ## 9. Open items in this specification
 
-All **PROPOSAL — approval required** items are collected for decision in `DEVELOPMENT_PLAN.md` §15 (token lifetimes, OTP limits, pagination defaults, money representation, payment hold duration, password-login enablement, public listing auth, identifier opacity). The 24-hour booking idempotency retention was approved in STEP 9D-C. No proposal here overrides the PRD; where the PRD is silent, the proposal is labelled rather than presented as a requirement.
+Token lifetimes (access 30 min, refresh 30 days sliding), session lifetimes (idle 30 days, absolute 90 days), the six-session LRU limit, the 60-second refresh grace, signed-generation refresh tokens, OTP validity/attempts/cooldown/thresholds, versioned signing-key rotation, production OTP-disabled behavior, failed-delivery invalidation, the dedicated READ COMMITTED rate-limit cursor, and retry-safe rate-limit consumption are now **approved product-owner decisions** (product owner §7) and are reflected in §2.1, §3, §8 and `DEVELOPMENT_PLAN.md` §15.
+
+The following items remain genuinely unapproved and require separate product-owner sign-off before the stage that depends on them:
+
+- SMS / OTP provider selection and sender identity (no real credentials or provider calls)
+- Password-login enablement (`/auth/login`, `/auth/forgot-password`, reset-password)
+- Pending-payment hold duration before slot release (Stage 6)
+- Money representation as decimal strings (Stage 5 contracts)
+- Public (unauthenticated) business/service browsing auth (Stage 5)
+- Opaque public UUIDs vs integer ids in v1 (pre-launch)
+- Custom-question answer payload typing (typed value fields per question type)
+- Multi-business deployment: shared DB + record rules vs separate DBs (assumed shared DB)
+- Flutter state management: Riverpod vs Bloc (Stage 8)
+- Environment naming/ports (staging DB name, test port, production DB)
+- Demo/seed data in module (flagged demo data only, never production)
+
+The 24-hour booking idempotency retention was approved in STEP 9D-C. No item here overrides the PRD; where the PRD is silent, the item is labelled rather than presented as a requirement.

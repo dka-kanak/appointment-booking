@@ -1,0 +1,188 @@
+# Part of Odoo. See LICENSE file for full copyright and licensing details.
+
+"""Shared API base infrastructure for the /api/v1/ REST controllers.
+
+Provides:
+
+* Consistent success envelope ``{data, meta}``.
+* Consistent error envelope ``{error: {code, message, details, request_id}}``.
+* Request ID generation and propagation to body, meta and
+  ``X-Request-ID`` response header.
+* Bearer access-token resolution through ``appointment.session.service``.
+* JSON body parsing and strict validation.
+* HTTP status mapping for service-layer errors.
+* Safe unexpected-exception handling (generic 500, no internals leaked).
+* Offset-based pagination parsing helper (default 20, maximum 100).
+
+Controllers must remain thin and delegate business logic to services.
+Never log credentials, OTPs, raw access tokens, refresh tokens or signing
+secrets.
+"""
+
+import secrets
+
+from odoo import http
+from odoo.http import request
+from odoo.exceptions import AccessError, ValidationError
+
+
+class APIError(Exception):
+    """Structured API error with a stable code, message and HTTP status."""
+
+    def __init__(self, code, message, http_status=400, details=None,
+                 retry_after=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.http_status = http_status
+        self.details = details or {}
+        self.retry_after = retry_after
+
+
+def generate_request_id():
+    """Return an opaque, non-secret request identifier."""
+    return secrets.token_hex(16)
+
+
+def success_response(data, request_id, status=200, extra_headers=None):
+    """Build a ``{data, meta}`` success response with ``X-Request-ID``."""
+    body = {'data': data, 'meta': {'request_id': request_id}}
+    headers = dict(extra_headers or {})
+    headers['X-Request-ID'] = request_id
+    return request.make_json_response(body, status=status, headers=headers)
+
+
+def error_response(code, message, request_id, status=400, details=None,
+                   retry_after=None, extra_headers=None):
+    """Build an ``{error: {code, message, details, request_id}}`` response."""
+    body = {'error': {
+        'code': code,
+        'message': message,
+        'details': details or {},
+        'request_id': request_id,
+    }}
+    headers = dict(extra_headers or {})
+    headers['X-Request-ID'] = request_id
+    if retry_after:
+        headers['Retry-After'] = str(retry_after)
+    return request.make_json_response(body, status=status, headers=headers)
+
+
+def parse_json_body():
+    """Parse and return the JSON request body as a dict.
+
+    Raises ``APIError(400, 'MALFORMED_JSON')`` when the body is absent,
+    malformed or not a JSON object.
+    """
+    try:
+        data = request.get_json_data()
+    except (ValueError, AttributeError, TypeError):
+        raise APIError('MALFORMED_JSON', 'Invalid JSON request body.',
+                       http_status=400)
+    if not isinstance(data, dict):
+        raise APIError('MALFORMED_JSON', 'Request body must be a JSON object.',
+                       http_status=400)
+    return data
+
+
+def resolve_access_token():
+    """Resolve the bearer access token from the Authorization header.
+
+    Returns ``(session, token)`` where ``session`` is an
+    ``appointment.auth.session`` recordset (possibly empty) and ``token`` is
+    the raw bearer string or ``None`` when no Authorization header is present.
+    """
+    auth_header = request.httprequest.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return request.env['appointment.auth.session'], None
+    token = auth_header[7:].strip()
+    if not token:
+        return request.env['appointment.auth.session'], None
+    SessionModel = request.env['appointment.auth.session']
+    SessionService = request.env['appointment.session.service'].sudo()
+    session = SessionService.authenticate_access_token(
+        token, token=SessionModel._INTERNAL_TOKEN)
+    return session, token
+
+
+def require_access_token(request_id):
+    """Resolve and require a valid access token, returning the session record.
+
+    Raises ``APIError(401, 'INVALID_ACCESS_TOKEN')`` when the token is
+    missing, invalid or expired.
+    """
+    session, _token = resolve_access_token()
+    if not session:
+        raise APIError('INVALID_ACCESS_TOKEN',
+                       'Missing, invalid or expired access token.',
+                       http_status=401)
+    return session
+
+
+def resolve_refresh_token(request_id):
+    """Resolve the bearer refresh token from the Authorization header.
+
+    Raises ``APIError(401, 'INVALID_REFRESH_TOKEN')`` when missing or
+    malformed.
+    """
+    auth_header = request.httprequest.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        raise APIError('INVALID_REFRESH_TOKEN',
+                       'Missing or invalid refresh token.', http_status=401)
+    token = auth_header[7:].strip()
+    if not token:
+        raise APIError('INVALID_REFRESH_TOKEN',
+                       'Missing or invalid refresh token.', http_status=401)
+    return token
+
+
+def paginate_params(limit=None, offset=None):
+    """Parse and validate offset-based pagination parameters.
+
+    Returns ``(limit, offset)`` with default limit 20 and maximum 100.
+    Rejects negative, malformed or excessive values.
+    """
+    try:
+        limit = 20 if limit is None else int(limit)
+    except (TypeError, ValueError):
+        raise APIError('INVALID_PAGINATION', 'Invalid limit parameter.',
+                       http_status=400)
+    try:
+        offset = 0 if offset is None else int(offset)
+    except (TypeError, ValueError):
+        raise APIError('INVALID_PAGINATION', 'Invalid offset parameter.',
+                       http_status=400)
+    if limit < 1:
+        raise APIError('INVALID_PAGINATION', 'Limit must be positive.',
+                       http_status=400)
+    if limit > 100:
+        raise APIError('INVALID_PAGINATION', 'Limit must not exceed 100.',
+                       http_status=400)
+    if offset < 0:
+        raise APIError('INVALID_PAGINATION', 'Offset must not be negative.',
+                       http_status=400)
+    return limit, offset
+
+
+def reject_unsupported_params(params, allowed):
+    """Reject request parameters that are not in the allowed set."""
+    extra = set(params) - set(allowed)
+    if extra:
+        raise APIError('UNSUPPORTED_PARAMETER',
+                       'Unsupported parameter(s): %s.'
+                       % ', '.join(sorted(extra)),
+                       http_status=422)
+
+
+def map_service_error(exc, request_id):
+    """Map a service-layer exception to an API error response."""
+    if isinstance(exc, APIError):
+        return error_response(exc.code, exc.message, request_id,
+                              status=exc.http_status,
+                              details=exc.details,
+                              retry_after=exc.retry_after)
+    if isinstance(exc, (AccessError, ValidationError)):
+        return error_response('INVALID_REQUEST', str(exc), request_id,
+                              status=400)
+    return error_response('INTERNAL_ERROR', 'An unexpected error occurred.',
+                          request_id, status=500)
