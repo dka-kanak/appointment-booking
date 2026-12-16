@@ -12,7 +12,8 @@
             <list string="Appointments"
                   decoration-muted="booking_status in ('cancelled', 'rejected', 'no_show')"
                   decoration-info="booking_status == 'pending_confirmation'"
-                  decoration-success="booking_status == 'confirmed'">
+                  decoration-success="booking_status == 'confirmed' or payment_status == 'paid'"
+                  decoration-warning="payment_status == 'unpaid'">
                 <field name="name"/>
                 <field name="appointment_date"/>
                 <field name="start_datetime"/>
@@ -35,6 +36,13 @@
         <field name="model">appointment.booking</field>
         <field name="arch" type="xml">
             <form string="Appointment">
+                <header>
+                    <button name="action_mark_as_paid" type="object"
+                            string="Mark as Paid" class="btn-primary"
+                            confirm="Have you received the payment?"
+                            groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+                            invisible="booking_status != 'completed' or payment_option != 'pay_at_business' or payment_status != 'unpaid'"/>
+                </header>
                 <sheet>
                     <div class="oe_title">
                         <h1>
@@ -52,7 +60,14 @@
                         </group>
                         <group string="Status">
                             <field name="booking_status"/>
-                            <field name="payment_status"/>
+                            <field name="payment_status" widget="badge"
+                                   decoration-success="payment_status == 'paid'"
+                                   decoration-warning="payment_status == 'unpaid'"/>
+                            <field name="payment_option" readonly="1"/>
+                            <field name="paid_confirmed_by_id" readonly="1"
+                                   groups="knk_appointment_booking.group_appointment_manager,base.group_system"/>
+                            <field name="paid_confirmed_at" readonly="1"
+                                   groups="knk_appointment_booking.group_appointment_manager,base.group_system"/>
                             <field name="booking_source"/>
                             <field name="company_id" groups="base.group_system"/>
                         </group>

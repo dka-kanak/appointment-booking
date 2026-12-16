@@ -10,6 +10,16 @@ _logger = logging.getLogger(__name__)
 from odoo.exceptions import AccessError, ValidationError
 
 
+class MarkAsPaidNotAllowed(ValidationError):
+    """Frozen internal error for an authorized but ineligible Mark as Paid."
+
+    This is an internal Odoo action error (PRD §9.3, API §7.7); it does not
+    define a public HTTP endpoint or status code.
+    """
+
+    code = 'MARK_AS_PAID_NOT_ALLOWED'
+
+
 class AppointmentBooking(models.Model):
     """Appointment booking record (PRD §4.7, §11.4).
 
@@ -59,6 +69,7 @@ class AppointmentBooking(models.Model):
     _check_company_auto = True
     _ATOMIC_WRITE_TOKEN = object()
     _LIFECYCLE_WRITE_TOKEN = object()
+    _MARK_AS_PAID_TOKEN = object()
 
     _unique_booking_reference = models.UniqueIndex(
         '(name)',
@@ -298,6 +309,12 @@ class AppointmentBooking(models.Model):
         Partner = self.env['res.partner']
         is_admin = self._is_system_admin()
 
+        # Mark as Paid audit fields are server-owned: generic creation (by
+        # any user, including administrators) never accepts them (PRD §9.3).
+        for vals in vals_list:
+            vals.pop('paid_confirmed_by_id', None)
+            vals.pop('paid_confirmed_at', None)
+
         # Generic ORM creation may create non-blocking drafts or historical
         # terminal records, but it must never create a booking that occupies
         # staff time. Blocking bookings go through _reserve_atomic().
@@ -471,16 +488,17 @@ class AppointmentBooking(models.Model):
                 "Availability-affecting fields can only be changed through "
                 "validated atomic booking flows: %(fields)s.",
                 fields=", ".join(availability_changes)))
-        # Payment status and the Mark as Paid audit fields are protected
-        # even for System Administrators (PRD §9.3). Only a future
-        # dedicated, controlled payment transition may change them.
+        # The payment option snapshot, payment status and the Mark as Paid
+        # audit fields are protected even for System Administrators
+        # (PRD §9.3). Only a dedicated, controlled payment operation may
+        # change them.
         payment_status_change = self._protected_write_changes(
-            vals, {'payment_status', 'paid_confirmed_by_id',
-                   'paid_confirmed_at'})
+            vals, {'payment_option', 'payment_status',
+                   'paid_confirmed_by_id', 'paid_confirmed_at'})
         if payment_status_change:
             raise AccessError(_(
-                "Payment status and Mark as Paid audit fields must use a "
-                "dedicated controlled payment transition."))
+                "Payment fields must use a dedicated controlled payment "
+                "transition."))
         if not is_admin:
             changed = self._protected_write_changes(vals)
             if changed:
@@ -558,6 +576,15 @@ class AppointmentBooking(models.Model):
             raise AccessError(_(
                 "Atomic booking writes are only available to the validated "
                 "reservation and rescheduling flows."))
+        # Payment status and Mark as Paid audit fields are never writable
+        # through the atomic reservation/reschedule path, even with its
+        # token (PRD §9.3). Only the dedicated controlled transition may
+        # change them.
+        if set(vals) & {'payment_status', 'paid_confirmed_by_id',
+                        'paid_confirmed_at', 'payment_option'}:
+            raise AccessError(_(
+                "Payment fields must use a dedicated controlled payment "
+                "transition."))
         if 'booking_status' in vals:
             if self.booking_status != 'draft' or vals['booking_status'] not in {
                     'confirmed', 'pending_confirmation'}:
@@ -572,6 +599,13 @@ class AppointmentBooking(models.Model):
             raise AccessError(_(
                 "Lifecycle writes are only available to validated internal "
                 "booking operations."))
+        # Payment fields are outside the lifecycle allow-list below and are
+        # explicitly rejected here as well (defence in depth, PRD §9.3).
+        if set(vals) & {'payment_status', 'paid_confirmed_by_id',
+                        'paid_confirmed_at', 'payment_option'}:
+            raise AccessError(_(
+                "Payment fields must use a dedicated controlled payment "
+                "transition."))
         allowed = {'booking_status', 'cancellation_reason', 'hold_expires_at'}
         if set(vals) - allowed:
             raise AccessError(_(
@@ -585,6 +619,131 @@ class AppointmentBooking(models.Model):
                 or not vals['cancellation_reason'].strip():
             raise ValidationError(_("A cancellation reason is required."))
         return super().write(vals)
+
+    def _write_mark_as_paid(self, vals, *, token=None):
+        """Write the Mark as Paid transition and its audit fields.
+
+        Only the dedicated ``_mark_as_paid`` transition may call this hook
+        with the private class-level token. The caller cannot supply audit
+        values through generic ORM writes (PRD §9.3).
+        """
+        if token is not self._MARK_AS_PAID_TOKEN:
+            raise AccessError(_(
+                "Mark as Paid writes are only available to the controlled "
+                "payment transition."))
+        allowed = {'payment_status', 'paid_confirmed_by_id',
+                   'paid_confirmed_at'}
+        if set(vals) != allowed or vals.get('payment_status') != 'paid':
+            raise AccessError(_(
+                "The Mark as Paid transition may only mark the booking as "
+                "paid and record its audit fields."))
+        for record in self:
+            if record.booking_status != 'completed' \
+                    or record.payment_option != 'pay_at_business' \
+                    or record.payment_status != 'unpaid':
+                raise MarkAsPaidNotAllowed(_(
+                    "MARK_AS_PAID_NOT_ALLOWED: This booking cannot be "
+                    "marked as paid."))
+            if record.paid_confirmed_by_id or record.paid_confirmed_at:
+                raise AccessError(_(
+                    "The Mark as Paid audit fields are already recorded and "
+                    "cannot be overwritten."))
+        return super().write(vals)
+
+    # --- Mark as Paid (controlled payment transition, PRD §9.3) --------
+    def _is_authorized_to_mark_as_paid(self, user=None):
+        """Whether ``user`` may act on this booking's business.
+
+        Allowed: System Administrators and assigned Business Managers of the
+        booking's business. Staff and readers are never authorized.
+        """
+        self.ensure_one()
+        user = user or self.env.user
+        if self.env.uid == SUPERUSER_ID or user.id == SUPERUSER_ID:
+            return True
+        if user.has_group('base.group_system'):
+            return True
+        if user.share:
+            return False
+        manager_group = self.env.ref(
+            'knk_appointment_booking.group_appointment_manager',
+            raise_if_not_found=False)
+        if not manager_group or manager_group not in user.all_group_ids:
+            return False
+        business = self.sudo().business_id
+        return bool(business and user in business.manager_user_ids)
+
+    def _lock_booking_row(self):
+        """Serialize on the booking row inside the caller's transaction."""
+        self.ensure_one()
+        self.env.cr.execute(
+            'SELECT id FROM appointment_booking WHERE id = %s FOR UPDATE',
+            [self.id])
+        self.invalidate_recordset()
+
+    def _mark_as_paid(self):
+        """Controlled Mark as Paid transition for Pay at Business.
+
+        Authorization is derived from the authenticated environment. The
+        booking row is locked before eligibility is evaluated and before the
+        payment state is changed. A repeat on an already paid completed
+        Pay at Business booking returns the current paid state without a
+        write or a second audit event. No argument is accepted, so callers
+        cannot supply statuses, audit users or timestamps.
+        """
+        self.ensure_one()
+        actor = self.env.user
+        if not self._is_authorized_to_mark_as_paid(actor):
+            raise AccessError(_(
+                "You are not authorized to confirm payment for this "
+                "booking."))
+        self._lock_booking_row()
+        if not self.exists():
+            raise AccessError(_(
+                "You are not authorized to confirm payment for this "
+                "booking."))
+        # Re-check authorization and eligibility under the row lock.
+        if not self._is_authorized_to_mark_as_paid(actor):
+            raise AccessError(_(
+                "You are not authorized to confirm payment for this "
+                "booking."))
+        if self.booking_status != 'completed' \
+                or self.payment_option != 'pay_at_business':
+            raise MarkAsPaidNotAllowed(_(
+                "MARK_AS_PAID_NOT_ALLOWED: This booking cannot be marked "
+                "as paid."))
+        if self.payment_status == 'paid':
+            # Authorized repeat of a recorded confirmation: current paid state
+            # is returned without another write or audit event.
+            return True
+        if self.payment_status != 'unpaid':
+            raise MarkAsPaidNotAllowed(_(
+                "MARK_AS_PAID_NOT_ALLOWED: This booking cannot be marked "
+                "as paid."))
+        if self.paid_confirmed_by_id or self.paid_confirmed_at:
+            raise MarkAsPaidNotAllowed(_(
+                "MARK_AS_PAID_NOT_ALLOWED: This booking cannot be marked "
+                "as paid."))
+        self._write_mark_as_paid({
+            'payment_status': 'paid',
+            'paid_confirmed_by_id': actor.id,
+            'paid_confirmed_at': fields.Datetime.now(),
+        }, token=self._MARK_AS_PAID_TOKEN)
+        self.message_post(
+            body=_("Payment confirmed as received (Mark as Paid)."),
+            subtype_xmlid='mail.mt_note',
+        )
+        return True
+
+    def action_mark_as_paid(self):
+        """Odoo backend button entry point for the Mark as Paid action.
+
+        Thin wrapper over the controlled ``_mark_as_paid`` transition. All
+        authorization and eligibility checks happen server-side there.
+        """
+        self.ensure_one()
+        self._mark_as_paid()
+        return True
 
     @api.model
     def _reserve_atomic(self, business, service, customer, local_date,

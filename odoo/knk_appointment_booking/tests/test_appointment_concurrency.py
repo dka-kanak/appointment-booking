@@ -376,6 +376,104 @@ with Registry({self.dbname!r}).cursor() as cr:
             cr.close()
             raise
 
+    def test_concurrent_mark_as_paid_preserves_original_audit(self):
+        """A concurrent Mark as Paid waits on the row lock and becomes an
+        idempotent repeat: it must not overwrite payment status or audit."""
+        ids = self.ids_by_name
+        with db_connect(self.dbname).cursor() as setup_cr:
+            setup_env = api.Environment(setup_cr, SUPERUSER_ID, {})
+            booking = setup_env['appointment.booking'].create({
+                'business_id': ids['business_a'],
+                'service_id': ids['service_30_a'],
+                'staff_id': ids['staff_a1'],
+                'customer_id': ids['customer'],
+                'start_datetime': '2027-01-04 10:00:00',
+                'end_datetime': '2027-01-04 10:30:00',
+            })
+            setup_cr.execute("""
+                UPDATE appointment_booking
+                   SET booking_status = 'completed',
+                       payment_option = 'pay_at_business',
+                       payment_status = 'unpaid'
+                 WHERE id = %s
+            """, [booking.id])
+            booking_id = booking.id
+            setup_cr.commit()
+
+        parent_cr = db_connect(self.dbname).cursor()
+        parent_cr.execute("SET LOCAL lock_timeout = '10s'")
+        parent_env = api.Environment(parent_cr, SUPERUSER_ID, {})
+        parent_booking = parent_env['appointment.booking'].browse(booking_id)
+        parent_booking._mark_as_paid()
+        expected_at = parent_booking.paid_confirmed_at
+        expected_by_id = parent_booking.paid_confirmed_by_id.id
+
+        script = f'''\
+from odoo.tools import config
+config.parse_config([
+    '--config=/dev/null', '--addons-path={ADDONS_PATH[0]},{ADDONS_PATH[1]}',
+    '--data-dir={DATA_DIR}', '--db_host={self._db_host}',
+    '--db_port={self._db_port!s}', '--db_user={self._db_user}',
+    '--http-port=8091', '--workers=0',
+])
+from odoo import SUPERUSER_ID, api
+from odoo.http.retrying import retrying
+from odoo.modules.registry import Registry
+with Registry({self.dbname!r}).cursor() as cr:
+    cr.execute("SET LOCAL application_name = 'knk_mark_paid_child'")
+    cr.execute("SET LOCAL lock_timeout = '10s'")
+    env = api.Environment(cr, SUPERUSER_ID, {{}})
+    retrying(
+        lambda: env['appointment.booking'].browse({booking_id})._mark_as_paid(),
+        env, close_on_commit=False)
+    print('RESULT:PAID', flush=True)
+'''
+        child = subprocess.Popen(
+            [PYTHON, '-c', script], cwd=ODOO_ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            deadline = time.monotonic() + 10
+            blocked_on_lock = False
+            while time.monotonic() < deadline and child.poll() is None:
+                with db_connect(self.dbname).cursor() as monitor_cr:
+                    monitor_cr.execute("""
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE application_name = 'knk_mark_paid_child'
+                          AND state = 'active' AND wait_event_type = 'Lock'
+                    """)
+                    if monitor_cr.fetchone():
+                        blocked_on_lock = True
+                        break
+                time.sleep(0.05)
+            self.assertTrue(
+                blocked_on_lock,
+                'Mark as Paid child did not wait on the booking row lock')
+            parent_cr.commit()
+            child_result = self._child_result(child)
+        except Exception:
+            parent_cr.rollback()
+            if child.poll() is None:
+                child.kill()
+            child.communicate()
+            raise
+        finally:
+            parent_cr.close()
+
+        self.assertEqual(child_result, 'RESULT:PAID')
+        with db_connect(self.dbname).cursor() as verify_cr:
+            verify_env = api.Environment(verify_cr, SUPERUSER_ID, {})
+            verified = verify_env['appointment.booking'].browse(booking_id)
+            self.assertEqual(verified.payment_status, 'paid')
+            self.assertEqual(verified.booking_status, 'completed')
+            self.assertEqual(verified.paid_confirmed_at, expected_at)
+            self.assertEqual(verified.paid_confirmed_by_id.id, expected_by_id)
+            notes = verify_env['mail.message'].search_count([
+                ('model', '=', 'appointment.booking'),
+                ('res_id', '=', booking_id),
+                ('body', 'ilike', 'Mark as Paid'),
+            ])
+            self.assertEqual(notes, 1)
+
     def test_same_staff_same_slot_only_one_reservation_succeeds(self):
         staff_id = self.ids_by_name['staff_a1']
         service_id = self.ids_by_name['service_30_a']
