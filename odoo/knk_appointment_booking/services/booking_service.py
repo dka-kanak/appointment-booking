@@ -418,8 +418,7 @@ class AppointmentBookingService(models.AbstractModel):
                 # notification also rolls back (transactional outbox).
                 self.env['appointment.notification.delivery.service'].notify_booking_created(
                     booking,
-                    now=fields.Datetime.to_datetime(fields.Datetime.now()),
-                    token=booking._INTERNAL_TOKEN)
+                    now=fields.Datetime.to_datetime(fields.Datetime.now()))
                 return self._booking_result(booking)
         except BookingServiceError:
             raise
@@ -474,8 +473,7 @@ class AppointmentBookingService(models.AbstractModel):
             # transaction.
             self.env['appointment.notification.delivery.service'].notify_booking_rescheduled(
                 updated,
-                now=fields.Datetime.to_datetime(fields.Datetime.now()),
-                token=updated._INTERNAL_TOKEN)
+                now=fields.Datetime.to_datetime(fields.Datetime.now()))
             return self._booking_result(updated)
         except AccessError as exc:
             raise BookingServiceError(
@@ -557,6 +555,5 @@ class AppointmentBookingService(models.AbstractModel):
         # Create booking-cancelled notification within the same transaction.
         self.env['appointment.notification.delivery.service'].notify_booking_cancelled(
             privileged,
-            now=fields.Datetime.to_datetime(fields.Datetime.now()),
-            token=privileged._INTERNAL_TOKEN)
+            now=fields.Datetime.to_datetime(fields.Datetime.now()))
         return self._booking_result(privileged)

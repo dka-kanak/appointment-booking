@@ -33,14 +33,19 @@ No test secrets are printed or logged.
 
 import os
 import hashlib
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from uuid import uuid4
+from zoneinfo import ZoneInfo
 
+import psycopg2
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
-from odoo import api, SUPERUSER_ID
+from odoo import api, fields, SUPERUSER_ID
 from odoo.exceptions import AccessError, ValidationError
-from odoo.tests.common import TransactionCase, HttpCase
+from odoo.sql_db import db_connect
+from odoo.tests.common import TransactionCase, HttpCase, new_test_user
 
 from ..models.appointment_device import (
+    DeviceTokenError,
     encrypt_device_token, decrypt_device_token, hash_device_token,
     _device_encryption_key, DEVICE_TOKEN_ENV, DEVICE_TOKEN_KEY_VERSION,
 )
@@ -52,8 +57,16 @@ from ..services.appointment_notification_delivery_service import (
     AppointmentNotificationDeliveryService)
 
 T0 = datetime(2027, 1, 1, 12, 0, 0)
-TEST_ENCRYPTION_SECRET = 's' * 48  # 48 chars >= 32 bytes
+TEST_ENCRYPTION_SECRET = 's' * 32  # 32 bytes for AES-256-GCM
 TEST_RAW_TOKEN = 'aaaa' * 32  # fake push token, never a real secret
+
+
+def _next_weekday(days_ahead=7):
+    today_ist = datetime.now(UTC).astimezone(ZoneInfo('Asia/Kolkata')).date()
+    candidate = today_ist + timedelta(days=days_ahead)
+    while candidate.weekday() >= 5:
+        candidate += timedelta(days=1)
+    return candidate
 
 
 class TestDeviceEncryption(TransactionCase):
@@ -101,8 +114,8 @@ class TestDeviceEncryption(TransactionCase):
 
     def test_wrong_key_rejection(self):
         stored = encrypt_device_token(TEST_RAW_TOKEN)
-        # Temporarily swap to a wrong key.
-        os.environ[DEVICE_TOKEN_ENV] = 'w' * 48
+        # Temporarily swap to a wrong 32-byte key.
+        os.environ[DEVICE_TOKEN_ENV] = 'w' * 32
         try:
             self.assertIsNone(decrypt_device_token(stored))
         finally:
@@ -181,11 +194,12 @@ class TestDeviceService(TransactionCase):
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
 
     def test_register_same_customer_reuses(self):
-        device1, created1 = self.Service.register_device(
+        device1, created1, raw1 = self.Service.register_device(
             self.customer, 'ios', TEST_RAW_TOKEN,
             token=self.Device._INTERNAL_TOKEN)
         self.assertTrue(created1)
-        device2, created2 = self.Service.register_device(
+        self.assertEqual(raw1, TEST_RAW_TOKEN)
+        device2, created2, _raw2 = self.Service.register_device(
             self.customer, 'ios', TEST_RAW_TOKEN,
             token=self.Device._INTERNAL_TOKEN)
         self.assertFalse(created2)
@@ -197,31 +211,33 @@ class TestDeviceService(TransactionCase):
         self.assertEqual(count, 1)
 
     def test_token_owned_by_another_customer_fails(self):
-        device, _created = self.Service.register_device(
+        device, _created, _raw = self.Service.register_device(
             self.customer, 'ios', TEST_RAW_TOKEN,
             token=self.Device._INTERNAL_TOKEN)
         self.assertTrue(device)
-        # Different customer, same token -> fail closed.
-        with self.assertRaises(ValidationError):
+        # Different customer, same token -> fail closed with DeviceServiceError.
+        with self.assertRaises(DeviceServiceError) as ctx:
             self.Service.register_device(
                 self.customer_b, 'ios', TEST_RAW_TOKEN,
                 token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
         # Original customer's device still active.
         device.invalidate_recordset()
         self.assertTrue(device.active)
 
     def test_different_customers_different_tokens_coexist(self):
-        dev_a, _ca = self.Service.register_device(
+        dev_a, _ca, _ra = self.Service.register_device(
             self.customer, 'ios', TEST_RAW_TOKEN,
             token=self.Device._INTERNAL_TOKEN)
-        dev_b, _cb = self.Service.register_device(
+        dev_b, _cb, _rb = self.Service.register_device(
             self.customer_b, 'ios', TEST_RAW_TOKEN + 'x',
             token=self.Device._INTERNAL_TOKEN)
         self.assertNotEqual(dev_a.id, dev_b.id)
         self.assertNotEqual(dev_a.device_token_hash, dev_b.device_token_hash)
 
     def test_rotate_token_updates_hash_and_ciphertext(self):
-        device, _created = self.Service.register_device(
+        device, _created, _raw = self.Service.register_device(
             self.customer, 'ios', TEST_RAW_TOKEN,
             token=self.Device._INTERNAL_TOKEN)
         old_hash = device.device_token_hash
@@ -238,7 +254,7 @@ class TestDeviceService(TransactionCase):
         self.assertEqual(decrypted, new_token)
 
     def test_deregister_soft_deactivates(self):
-        device, _created = self.Service.register_device(
+        device, _created, _raw = self.Service.register_device(
             self.customer, 'ios', TEST_RAW_TOKEN,
             token=self.Device._INTERNAL_TOKEN)
         self.Service.deregister_device(
@@ -247,8 +263,11 @@ class TestDeviceService(TransactionCase):
         self.assertFalse(device.active)
         self.assertIsNotNone(device.revoked_at)
         self.assertEqual(device.revoke_reason, 'logout')
-        # Row retained for audit.
-        self.assertTrue(self.Device.search([('id', '=', device.id)]))
+        # Row retained for audit (active_test=False because soft-deactivated).
+        self.assertTrue(
+            self.Device.with_context(active_test=False).search([
+                ('id', '=', device.id),
+            ]))
 
 
 class TestNotificationService(TransactionCase):
@@ -348,6 +367,7 @@ class TestDeliveryService(TransactionCase):
         super().setUpClass()
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
         cls.Service = cls.env['appointment.notification.delivery.service']
+        cls.NotificationService = cls.env['appointment.notification.service']
         cls.Notification = cls.env['appointment.notification']
         cls.Delivery = cls.env['appointment.notification.delivery']
         cls.customer = cls.env['res.partner'].create({
@@ -358,15 +378,16 @@ class TestDeliveryService(TransactionCase):
         super().setUp()
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
 
-    def _make_notification(self, event_key='del|evt|1'):
-        n, _created = self.Service.create_notification(
+    def _make_notification(self, event_key=None):
+        event_key = event_key or ('del|evt|%s' % uuid4().hex)
+        n, _created = self.NotificationService.create_notification(
             self.customer, 'reminder', 'T', 'B',
             event_key=event_key, token=self.Notification._INTERNAL_TOKEN)
         return n
 
     def test_pending_to_sent(self):
         notification = self._make_notification()
-        delivery = self.Service.create_delivery(
+        delivery = self.NotificationService.create_delivery(
             notification, 'push', provider='apns',
             token=self.Delivery._INTERNAL_TOKEN)
         self.assertEqual(delivery.delivery_state, 'pending')
@@ -380,7 +401,7 @@ class TestDeliveryService(TransactionCase):
 
     def test_pending_to_failed_terminal(self):
         notification = self._make_notification()
-        delivery = self.Service.create_delivery(
+        delivery = self.NotificationService.create_delivery(
             notification, 'push', provider='apns',
             token=self.Delivery._INTERNAL_TOKEN)
         # Exhaust all attempts.
@@ -396,7 +417,7 @@ class TestDeliveryService(TransactionCase):
 
     def test_terminal_state_cannot_downgrade(self):
         notification = self._make_notification()
-        delivery = self.Service.create_delivery(
+        delivery = self.NotificationService.create_delivery(
             notification, 'push', provider='apns',
             token=self.Delivery._INTERNAL_TOKEN)
         # Mark terminally failed.
@@ -407,14 +428,15 @@ class TestDeliveryService(TransactionCase):
         delivery.invalidate_recordset()
         self.assertEqual(delivery.delivery_state, 'failed')
         # Attempting to mark sent again should not override terminal state.
-        self.Service.mark_delivery_sent(
+        applied = self.Service.mark_delivery_sent(
             delivery, 'msg-2', token=self.Delivery._INTERNAL_TOKEN)
+        self.assertFalse(applied)
         delivery.invalidate_recordset()
         self.assertEqual(delivery.delivery_state, 'failed')
 
     def test_sanitized_provider_error(self):
         notification = self._make_notification()
-        delivery = self.Service.create_delivery(
+        delivery = self.NotificationService.create_delivery(
             notification, 'push', provider='apns',
             token=self.Delivery._INTERNAL_TOKEN)
         code, message = self.Service.sanitize_provider_error(
@@ -432,7 +454,7 @@ class TestDeliveryService(TransactionCase):
 
     def test_in_app_delivery_marked_sent_immediately(self):
         notification = self._make_notification()
-        delivery = self.Service.create_delivery(
+        delivery = self.NotificationService.create_delivery(
             notification, 'in_app', provider=None,
             token=self.Delivery._INTERNAL_TOKEN)
         self.Service.mark_delivery_sent(
@@ -443,10 +465,10 @@ class TestDeliveryService(TransactionCase):
 
     def test_notification_remains_available_after_push_failure(self):
         notification = self._make_notification()
-        in_app = self.Service.create_delivery(
+        in_app = self.NotificationService.create_delivery(
             notification, 'in_app', provider=None,
             token=self.Delivery._INTERNAL_TOKEN)
-        push = self.Service.create_delivery(
+        push = self.NotificationService.create_delivery(
             notification, 'push', provider='apns',
             token=self.Delivery._INTERNAL_TOKEN)
         # Mark push as terminally failed.
@@ -461,94 +483,427 @@ class TestDeliveryService(TransactionCase):
         self.assertFalse(notification.is_read)
         self.assertIsNotNone(notification.created_at)
 
+    # ------------------------------------------------------------------
+    # Delivery deduplication (WP2-E-4-X)
+    # ------------------------------------------------------------------
+
+    def test_dedup_same_event_while_pending_returns_existing(self):
+        notification = self._make_notification()
+        d1 = self.NotificationService.create_delivery(
+            notification, 'push', provider='apns',
+            token=self.Delivery._INTERNAL_TOKEN)
+        d2 = self.NotificationService.create_delivery(
+            notification, 'push', provider='apns',
+            token=self.Delivery._INTERNAL_TOKEN)
+        self.assertEqual(d1.id, d2.id)
+        self.assertEqual(self.Delivery.search_count([
+            ('notification_id', '=', notification.id),
+            ('channel', '=', 'push'),
+        ]), 1)
+
+    def test_dedup_replay_after_sent_no_new_delivery(self):
+        notification = self._make_notification()
+        d1 = self.NotificationService.create_delivery(
+            notification, 'push', provider='apns',
+            token=self.Delivery._INTERNAL_TOKEN)
+        self.assertTrue(self.Service.mark_delivery_sent(
+            d1, 'apns-msg-101', token=self.Delivery._INTERNAL_TOKEN))
+        # Replay after sent (with provider_message_id=None) must return d1.
+        d2 = self.NotificationService.create_delivery(
+            notification, 'push', provider='apns',
+            token=self.Delivery._INTERNAL_TOKEN)
+        self.assertEqual(d1.id, d2.id)
+        d2.invalidate_recordset()
+        self.assertEqual(d2.delivery_state, 'sent')
+        self.assertEqual(d2.provider_message_id, 'apns-msg-101')
+        self.assertEqual(self.Delivery.search_count([
+            ('notification_id', '=', notification.id),
+            ('channel', '=', 'push'),
+        ]), 1)
+
+    def test_dedup_replay_after_failed_no_new_delivery(self):
+        notification = self._make_notification()
+        d1 = self.NotificationService.create_delivery(
+            notification, 'push', provider='apns',
+            token=self.Delivery._INTERNAL_TOKEN)
+        for _ in range(d1.max_attempts):
+            self.Service.mark_delivery_failed(
+                d1, 'provider_error', 'Permanent',
+                token=self.Delivery._INTERNAL_TOKEN)
+        d1.invalidate_recordset()
+        self.assertEqual(d1.delivery_state, 'failed')
+        d2 = self.NotificationService.create_delivery(
+            notification, 'push', provider='apns',
+            token=self.Delivery._INTERNAL_TOKEN)
+        self.assertEqual(d1.id, d2.id)
+        self.assertEqual(d2.delivery_state, 'failed')
+        self.assertEqual(self.Delivery.search_count([
+            ('notification_id', '=', notification.id),
+            ('channel', '=', 'push'),
+        ]), 1)
+
+    def test_dedup_channels_and_notifications_independent(self):
+        n1 = self._make_notification()
+        n2 = self._make_notification()
+        d1_app = self.NotificationService.create_delivery(
+            n1, 'in_app', provider=None, token=self.Delivery._INTERNAL_TOKEN)
+        d1_push = self.NotificationService.create_delivery(
+            n1, 'push', provider='apns', token=self.Delivery._INTERNAL_TOKEN)
+        d2_push = self.NotificationService.create_delivery(
+            n2, 'push', provider='apns', token=self.Delivery._INTERNAL_TOKEN)
+        self.assertEqual(len({d1_app.id, d1_push.id, d2_push.id}), 3)
+
+    def test_dedup_concurrent_creation_one_row(self):
+        """Two independent DB connections racing on _create_delivery -> 1 row."""
+        marker = uuid4().hex
+        with db_connect(self.env.cr.dbname).cursor() as cr_setup:
+            env_setup = api.Environment(cr_setup, SUPERUSER_ID, {})
+            partner = env_setup['res.partner'].create({
+                'name': 'Conc Dedup Partner %s' % marker,
+            })
+            NotifSvc = env_setup['appointment.notification.service']
+            Notif = env_setup['appointment.notification']
+            notif, _created = NotifSvc.create_notification(
+                partner, 'reminder', 'T', 'B',
+                event_key='conc|dedup|%s' % marker,
+                token=Notif._INTERNAL_TOKEN)
+            notif_id = notif.id
+            cr_setup.commit()
+
+        # Open two genuinely independent PostgreSQL transactions simultaneously
+        # (both establish REPEATABLE READ snapshots before either inserts).
+        delivery_ids = []
+        with db_connect(self.env.cr.dbname).cursor() as cr1, \
+                db_connect(self.env.cr.dbname).cursor() as cr2:
+            cr1.execute('SELECT 1')
+            cr2.execute('SELECT 1')
+
+            env1 = api.Environment(cr1, SUPERUSER_ID, {})
+            d1 = env1['appointment.notification.service'].create_delivery(
+                env1['appointment.notification'].browse(notif_id),
+                'push', provider='apns',
+                token=env1['appointment.notification.delivery']._INTERNAL_TOKEN)
+            delivery_ids.append(d1.id)
+            cr1.commit()
+
+            # Under PostgreSQL REPEATABLE READ, an overlapping snapshot
+            # either resolves to the same row or raises SerializationFailure
+            # (retried by Odoo's outer boundary). Never creates a 2nd row.
+            try:
+                env2 = api.Environment(cr2, SUPERUSER_ID, {})
+                d2 = env2['appointment.notification.service'].create_delivery(
+                    env2['appointment.notification'].browse(notif_id),
+                    'push', provider='apns',
+                    token=env2['appointment.notification.delivery']._INTERNAL_TOKEN)
+                delivery_ids.append(d2.id)
+                cr2.commit()
+            except psycopg2.errors.SerializationFailure:
+                cr2.rollback()
+
+        # Fresh snapshot replay after commit must reuse the exact same row.
+        with db_connect(self.env.cr.dbname).cursor() as cr3:
+            env3 = api.Environment(cr3, SUPERUSER_ID, {})
+            d3 = env3['appointment.notification.service'].create_delivery(
+                env3['appointment.notification'].browse(notif_id),
+                'push', provider='apns',
+                token=env3['appointment.notification.delivery']._INTERNAL_TOKEN)
+            delivery_ids.append(d3.id)
+            cr3.commit()
+
+        self.assertGreaterEqual(len(delivery_ids), 2)
+        self.assertEqual(len(set(delivery_ids)), 1)
+        with db_connect(self.env.cr.dbname).cursor() as cr_check:
+            env_check = api.Environment(cr_check, SUPERUSER_ID, {})
+            cnt = env_check['appointment.notification.delivery'].search_count([
+                ('notification_id', '=', notif_id),
+                ('channel', '=', 'push'),
+            ])
+            self.assertEqual(cnt, 1)
+
 
 class TestConcurrentDeliveryWorker(TransactionCase):
-    """Concurrent delivery worker claim tests.
-
-    Uses genuine independent transactions to verify only one worker
-    can claim a pending delivery at a time.
-    """
+    """Concurrent delivery worker claim, lease, recovery, and SKIP LOCKED tests."""
 
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
         cls.Service = cls.env['appointment.notification.delivery.service']
+        cls.NotificationService = cls.env['appointment.notification.service']
         cls.Notification = cls.env['appointment.notification']
         cls.Delivery = cls.env['appointment.notification.delivery']
-        cls.customer = cls.env['res.partner'].create({
-            'name': 'Concurrent Delivery Customer',
-        })
 
     def setUp(self):
         super().setUp()
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
 
+    def _commit_delivery(self, marker, channel='push', provider='apns',
+                         now=None, max_attempts=None):
+        """Create and commit an isolated notification + delivery on E2."""
+        now = now or datetime(2026, 12, 16, 10, 0, 0)
+        with db_connect(self.env.cr.dbname).cursor() as cr:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            partner = env['res.partner'].create({
+                'name': 'Conc Worker Customer %s' % marker,
+            })
+            N = env['appointment.notification']
+            D = env['appointment.notification.delivery']
+            notif, _created = N._create_notification(
+                partner, 'reminder', 'T', 'B',
+                event_key='conc|worker|%s' % marker,
+                now=now, token=N._INTERNAL_TOKEN)
+            delivery = D._create_delivery(
+                notif, channel, provider=provider, now=now,
+                token=D._INTERNAL_TOKEN, max_attempts=max_attempts)
+            ids = (partner.id, notif.id, delivery.id)
+            cr.commit()
+            return ids
+
+    def _finalize_cleanup(self, delivery_ids):
+        """Ensure test-committed deliveries leave no stray pending rows."""
+        with db_connect(self.env.cr.dbname).cursor() as cr:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            D = env['appointment.notification.delivery']
+            for did in delivery_ids:
+                d = D.browse(did)
+                if d.exists() and d.delivery_state in ('pending', 'processing'):
+                    d._write_internal({
+                        'delivery_state': 'failed',
+                        'error_code': 'test_cleanup',
+                        'error_message': 'Test fixture finalized.',
+                        'claimed_by': False,
+                        'claimed_at': False,
+                        'claim_expires_at': False,
+                    }, token=D._INTERNAL_TOKEN)
+            cr.commit()
+
     def test_only_one_worker_claims_pending_delivery(self):
-        notification, _created = self.Service.create_notification(
-            self.customer, 'reminder', 'T', 'B',
-            event_key='conc|del|1', token=self.Notification._INTERNAL_TOKEN)
-        delivery = self.Service.create_delivery(
-            notification, 'push', provider='apns',
-            token=self.Delivery._INTERNAL_TOKEN)
-
-        # Two independent transactions both attempt to claim.
-        claimed_ids = []
-
-        cr1 = self.registry.cursor()
+        marker = uuid4().hex
+        _pid, _nid, did = self._commit_delivery(marker)
         try:
-            env1 = api.Environment(cr1, SUPERUSER_ID, {})
-            Svc1 = env1['appointment.notification.delivery.service']
-            D1 = env1['appointment.notification.delivery']
-            d1 = Svc1.claim_pending_delivery(token=D1._INTERNAL_TOKEN)
-            if d1:
-                claimed_ids.append(d1.id)
-            cr1.commit()
-        finally:
-            cr1.close()
+            claimed_ids = []
 
-        cr2 = self.registry.cursor()
+            with db_connect(self.env.cr.dbname).cursor() as cr1:
+                env1 = api.Environment(cr1, SUPERUSER_ID, {})
+                Svc1 = env1['appointment.notification.delivery.service']
+                D1 = env1['appointment.notification.delivery']
+                d1 = Svc1.claim_pending_delivery(
+                    delivery_id=did, worker_id='worker-1',
+                    token=D1._INTERNAL_TOKEN)
+                if d1:
+                    claimed_ids.append(d1.id)
+                    self.assertEqual(d1.delivery_state, 'processing')
+                    self.assertEqual(d1.claimed_by, 'worker-1')
+                    self.assertIsNotNone(d1.claimed_at)
+                    self.assertIsNotNone(d1.claim_expires_at)
+                cr1.commit()
+
+            with db_connect(self.env.cr.dbname).cursor() as cr2:
+                env2 = api.Environment(cr2, SUPERUSER_ID, {})
+                Svc2 = env2['appointment.notification.delivery.service']
+                D2 = env2['appointment.notification.delivery']
+                d2 = Svc2.claim_pending_delivery(
+                    delivery_id=did, worker_id='worker-2',
+                    token=D2._INTERNAL_TOKEN)
+                if d2:
+                    claimed_ids.append(d2.id)
+                cr2.commit()
+
+            self.assertEqual(claimed_ids, [did])
+            with db_connect(self.env.cr.dbname).cursor() as cr_chk:
+                env_chk = api.Environment(cr_chk, SUPERUSER_ID, {})
+                D_chk = env_chk['appointment.notification.delivery']
+                self.assertEqual(D_chk.search_count([
+                    ('id', '=', did),
+                    ('delivery_state', '=', 'pending'),
+                ]), 0)
+                self.assertEqual(D_chk.browse(did).delivery_state, 'processing')
+        finally:
+            self._finalize_cleanup([did])
+
+    def test_two_workers_concurrent_skip_locked_claims_distinct_deliveries(self):
+        """Worker 2 skips row locked by Worker 1 (FOR UPDATE SKIP LOCKED)."""
+        # Use a far-past retry timestamp so these two rows sort ahead of any
+        # pre-existing E2 deliveries during the concurrent claim test.
+        early = datetime(2000, 1, 1, 0, 0, 0)
+        _p1, _n1, d1_id = self._commit_delivery('skip1-' + uuid4().hex, now=early)
+        _p2, _n2, d2_id = self._commit_delivery('skip2-' + uuid4().hex, now=early)
         try:
-            env2 = api.Environment(cr2, SUPERUSER_ID, {})
-            Svc2 = env2['appointment.notification.delivery.service']
-            D2 = env2['appointment.notification.delivery']
-            d2 = Svc2.claim_pending_delivery(token=D2._INTERNAL_TOKEN)
-            if d2:
-                claimed_ids.append(d2.id)
-            cr2.commit()
+            with db_connect(self.env.cr.dbname).cursor() as cr1, \
+                    db_connect(self.env.cr.dbname).cursor() as cr2:
+                # Worker 1 claims d1_id and keeps its transaction open (row lock held).
+                env1 = api.Environment(cr1, SUPERUSER_ID, {})
+                Svc1 = env1['appointment.notification.delivery.service']
+                D1 = env1['appointment.notification.delivery']
+                d1 = Svc1.claim_pending_delivery(
+                    now=early, worker_id='skip-w1', token=D1._INTERNAL_TOKEN)
+                self.assertEqual(d1.id, d1_id)
+
+                # While cr1 holds the row lock on d1_id, Worker 2 must skip it
+                # (no LockNotAvailable) and claim d2_id.
+                env2 = api.Environment(cr2, SUPERUSER_ID, {})
+                Svc2 = env2['appointment.notification.delivery.service']
+                D2 = env2['appointment.notification.delivery']
+                d2 = Svc2.claim_pending_delivery(
+                    now=early, worker_id='skip-w2', token=D2._INTERNAL_TOKEN)
+                self.assertEqual(d2.id, d2_id)
+
+                cr1.commit()
+                cr2.commit()
         finally:
-            cr2.close()
+            self._finalize_cleanup([d1_id, d2_id])
 
-        # Exactly one worker should have claimed the delivery.
-        self.assertEqual(len(claimed_ids), 1)
-        self.assertEqual(claimed_ids[0], delivery.id)
-        # No duplicate claim: the delivery is no longer pending.
-        pending_count = self.Delivery.search_count([
-            ('id', '=', delivery.id),
-            ('delivery_state', '=', 'pending'),
-        ])
-        self.assertEqual(pending_count, 0)
+    def test_active_lease_cannot_be_stolen_and_expired_lease_reclaimed(self):
+        t_claim = datetime(2026, 12, 16, 10, 0, 0)
+        _pid, _nid, did = self._commit_delivery('lease-' + uuid4().hex, now=t_claim)
+        try:
+            # Worker 1 claims with a 10-second lease.
+            with db_connect(self.env.cr.dbname).cursor() as cr1:
+                env1 = api.Environment(cr1, SUPERUSER_ID, {})
+                Svc1 = env1['appointment.notification.delivery.service']
+                D1 = env1['appointment.notification.delivery']
+                d1 = Svc1.claim_pending_delivery(
+                    now=t_claim, delivery_id=did, worker_id='owner-1',
+                    lease_seconds=10, token=D1._INTERNAL_TOKEN)
+                self.assertEqual(d1.id, did)
+                self.assertEqual(d1.claimed_by, 'owner-1')
+                cr1.commit()
 
-    def test_failed_claim_does_not_corrupt_state(self):
-        notification, _created = self.Service.create_notification(
-            self.customer, 'reminder', 'T', 'B',
-            event_key='conc|fail|1', token=self.Notification._INTERNAL_TOKEN)
-        delivery = self.Service.create_delivery(
-            notification, 'push', provider='apns',
-            token=self.Delivery._INTERNAL_TOKEN)
+            # Before lease expiry (+5s): Worker 2 cannot steal active lease.
+            with db_connect(self.env.cr.dbname).cursor() as cr2:
+                env2 = api.Environment(cr2, SUPERUSER_ID, {})
+                Svc2 = env2['appointment.notification.delivery.service']
+                D2 = env2['appointment.notification.delivery']
+                stolen = Svc2.claim_pending_delivery(
+                    now=t_claim + timedelta(seconds=5), delivery_id=did,
+                    worker_id='owner-2', token=D2._INTERNAL_TOKEN)
+                self.assertFalse(stolen)
+                cr2.commit()
 
-        # First claim succeeds.
-        d1 = self.Service.claim_pending_delivery(
-            token=self.Delivery._INTERNAL_TOKEN)
-        self.assertEqual(d1.id, delivery.id)
+            # After lease expiry (+11s): Worker 2 reclaims the stale lease.
+            t_reclaim = t_claim + timedelta(seconds=11)
+            with db_connect(self.env.cr.dbname).cursor() as cr3:
+                env3 = api.Environment(cr3, SUPERUSER_ID, {})
+                Svc3 = env3['appointment.notification.delivery.service']
+                D3 = env3['appointment.notification.delivery']
+                d3 = Svc3.claim_pending_delivery(
+                    now=t_reclaim, delivery_id=did, worker_id='owner-2',
+                    lease_seconds=60, token=D3._INTERNAL_TOKEN)
+                self.assertEqual(d3.id, did)
+                self.assertEqual(d3.delivery_state, 'processing')
+                self.assertEqual(d3.claimed_by, 'owner-2')
+                cr3.commit()
 
-        # Second claim finds nothing pending.
-        d2 = self.Service.claim_pending_delivery(
-            token=self.Delivery._INTERNAL_TOKEN)
-        self.assertFalse(d2)
-        delivery.invalidate_recordset()
-        self.assertEqual(delivery.delivery_state, 'pending')  # not yet processed
-        # State is unchanged (not corrupted by the failed claim).
+            # Stale Worker 1 cannot mark sent or failed after reassignment.
+            with db_connect(self.env.cr.dbname).cursor() as cr_stale:
+                env_s = api.Environment(cr_stale, SUPERUSER_ID, {})
+                Svc_s = env_s['appointment.notification.delivery.service']
+                D_s = env_s['appointment.notification.delivery']
+                d_s = D_s.browse(did)
+                self.assertFalse(Svc_s.mark_delivery_sent(
+                    d_s, 'stale-msg', now=t_reclaim, token=D_s._INTERNAL_TOKEN,
+                    expected_owner='owner-1'))
+                self.assertFalse(Svc_s.mark_delivery_failed(
+                    d_s, 'provider_error', 'Stale fail', now=t_reclaim,
+                    token=D_s._INTERNAL_TOKEN, expected_owner='owner-1'))
+                # Omitting expected_owner also cannot overwrite processing row.
+                self.assertFalse(Svc_s.mark_delivery_sent(
+                    d_s, 'unowned-msg', now=t_reclaim, token=D_s._INTERNAL_TOKEN))
+                cr_stale.commit()
+
+            # Worker 2 finalizes cleanly and clears ownership metadata.
+            with db_connect(self.env.cr.dbname).cursor() as cr_fin:
+                env_f = api.Environment(cr_fin, SUPERUSER_ID, {})
+                Svc_f = env_f['appointment.notification.delivery.service']
+                D_f = env_f['appointment.notification.delivery']
+                d_f = D_f.browse(did)
+                self.assertTrue(Svc_f.mark_delivery_sent(
+                    d_f, 'owner2-msg', now=t_reclaim, token=D_f._INTERNAL_TOKEN,
+                    expected_owner='owner-2'))
+                cr_fin.commit()
+
+            with db_connect(self.env.cr.dbname).cursor() as cr_chk:
+                env_chk = api.Environment(cr_chk, SUPERUSER_ID, {})
+                d_chk = env_chk['appointment.notification.delivery'].browse(did)
+                self.assertEqual(d_chk.delivery_state, 'sent')
+                self.assertEqual(d_chk.provider_message_id, 'owner2-msg')
+                self.assertEqual(d_chk.attempt_count, 1)
+                self.assertFalse(d_chk.claimed_by)
+                self.assertFalse(d_chk.claimed_at)
+                self.assertFalse(d_chk.claim_expires_at)
+        finally:
+            self._finalize_cleanup([did])
+
+    def test_worker_crash_after_claim_recovers_via_process_due_deliveries(self):
+        early = datetime(2000, 1, 1, 0, 0, 0)
+        _pid, _nid, did = self._commit_delivery(
+            'crash-' + uuid4().hex, channel='in_app', provider=None, now=early)
+        try:
+            # Worker 1 claims and commits, then crashes before finalization.
+            with db_connect(self.env.cr.dbname).cursor() as cr1:
+                env1 = api.Environment(cr1, SUPERUSER_ID, {})
+                Svc1 = env1['appointment.notification.delivery.service']
+                D1 = env1['appointment.notification.delivery']
+                d1 = Svc1.claim_pending_delivery(
+                    now=early, delivery_id=did, worker_id='crashed-worker',
+                    lease_seconds=30, token=D1._INTERNAL_TOKEN)
+                self.assertEqual(d1.id, did)
+                cr1.commit()
+
+            # Recovery worker runs after lease expires using detached phases.
+            processed = self.Service.process_due_deliveries(
+                now=early + timedelta(seconds=31), batch_size=5,
+                worker_id='recovery-worker', use_independent_tx=True)
+            self.assertIn(did, processed.ids)
+
+            with db_connect(self.env.cr.dbname).cursor() as cr_chk:
+                env_chk = api.Environment(cr_chk, SUPERUSER_ID, {})
+                d_chk = env_chk['appointment.notification.delivery'].browse(did)
+                self.assertEqual(d_chk.delivery_state, 'sent')
+                self.assertFalse(d_chk.claimed_by)
+                self.assertFalse(d_chk.claim_expires_at)
+        finally:
+            self._finalize_cleanup([did])
+
+    def test_failed_claim_and_transient_retry_preserve_state(self):
+        t0 = datetime(2026, 12, 16, 10, 0, 0)
+        _pid, _nid, did = self._commit_delivery(
+            'retry-' + uuid4().hex, now=t0, max_attempts=3)
+        try:
+            # First claim transitions to processing.
+            with db_connect(self.env.cr.dbname).cursor() as cr1:
+                env1 = api.Environment(cr1, SUPERUSER_ID, {})
+                Svc1 = env1['appointment.notification.delivery.service']
+                D1 = env1['appointment.notification.delivery']
+                d1 = Svc1.claim_pending_delivery(
+                    now=t0, delivery_id=did, worker_id='w-retry',
+                    token=D1._INTERNAL_TOKEN)
+                self.assertEqual(d1.id, did)
+                owner = d1.claimed_by
+                # Second claim finds nothing claimable while active.
+                d2 = Svc1.claim_pending_delivery(
+                    now=t0, delivery_id=did, worker_id='w-other',
+                    token=D1._INTERNAL_TOKEN)
+                self.assertFalse(d2)
+                d1.invalidate_recordset()
+                self.assertEqual(d1.delivery_state, 'processing')
+                self.assertEqual(d1.claimed_by, owner)
+
+                # Transient failure returns to pending with backoff and clears lease.
+                retries_remain = Svc1.mark_delivery_failed(
+                    d1, 'provider_error', 'Temporary timeout', now=t0,
+                    token=D1._INTERNAL_TOKEN, expected_owner=owner)
+                self.assertTrue(retries_remain)
+                d1.invalidate_recordset()
+                self.assertEqual(d1.delivery_state, 'pending')
+                self.assertEqual(d1.attempt_count, 1)
+                self.assertGreater(d1.next_retry_at, t0)
+                self.assertFalse(d1.claimed_by)
+                self.assertFalse(d1.claimed_at)
+                self.assertFalse(d1.claim_expires_at)
+                cr1.commit()
+        finally:
+            self._finalize_cleanup([did])
 
 
 class TestTransactionalOutbox(HttpCase):
@@ -568,11 +923,11 @@ class TestTransactionalOutbox(HttpCase):
         cls.Staff = cls.env['appointment.staff']
         cls.Calendar = cls.env['resource.calendar']
         cls.TOKEN = cls.SessionModel._INTERNAL_TOKEN
-        cls.T0 = datetime(2027, 1, 1, 12, 0, 0)
-        cls.manager = cls.env['res.users'].create({
-            'login': 'outbox_manager',
-            'groups': [(6, 0, [cls.env.ref('knk_appointment_booking.group_appointment_manager').id])],
-        })
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None)
+        cls.TEST_DATE = _next_weekday(7)
+        cls.manager = new_test_user(
+            cls.env, login='outbox_manager',
+            groups='knk_appointment_booking.group_appointment_manager')
         cls.business = cls.Business.create({
             'name': 'Outbox Business',
             'manager_user_ids': [(6, 0, [cls.manager.id])],
@@ -638,11 +993,12 @@ class TestTransactionalOutbox(HttpCase):
             json={
                 'business_id': self.business.id,
                 'service_id': self.service.id,
-                'appointment_date': '2027-01-15',
+                'appointment_date': self.TEST_DATE.isoformat(),
                 'start_time': '10:00',
             },
             headers={'Content-Type': 'application/json',
-                     'Authorization': f'Bearer {access_token}'},
+                     'Authorization': f'Bearer {access_token}',
+                     'Idempotency-Key': uuid4().hex},
             method='POST',
         )
         self.assertEqual(resp.status_code, 200)
@@ -653,15 +1009,32 @@ class TestTransactionalOutbox(HttpCase):
             ('event_key', '=', 'booking_created|%d' % booking_id),
         ])
         self.assertEqual(notif_count, 1)
-        # Delivery records created.
+        # Delivery records created (one in_app + one push).
         del_count = self.Delivery.search_count([
             ('notification_id.event_key', '=', 'booking_created|%d' % booking_id),
         ])
         self.assertGreaterEqual(del_count, 1)
 
+        # Replay after deliveries are marked sent must not create new pending rows.
+        DeliverySvc = self.env['appointment.notification.delivery.service']
+        booking = self.env['appointment.booking'].browse(booking_id)
+        for d in self.Delivery.search([
+            ('notification_id.event_key', '=', 'booking_created|%d' % booking_id),
+        ]):
+            DeliverySvc.mark_delivery_sent(
+                d, 'msg-%d' % d.id, token=self.Delivery._INTERNAL_TOKEN)
+        DeliverySvc.notify_booking_created(booking)
+        self.assertEqual(self.Delivery.search_count([
+            ('notification_id.event_key', '=', 'booking_created|%d' % booking_id),
+            ('delivery_state', '=', 'pending'),
+        ]), 0)
+
     def test_booking_transaction_rollback_rolls_back_notification(self):
         # A booking in the past (invalid slot) should roll back everything.
         _session, access_token = self._create_access_token()
+        before_count = self.Notification.search_count([
+            ('event_key', 'like', 'booking_created|%'),
+        ])
         resp = self.url_open(
             '/api/v1/bookings',
             json={
@@ -671,16 +1044,16 @@ class TestTransactionalOutbox(HttpCase):
                 'start_time': '10:00',
             },
             headers={'Content-Type': 'application/json',
-                     'Authorization': f'Bearer {access_token}'},
+                     'Authorization': f'Bearer {access_token}',
+                     'Idempotency-Key': uuid4().hex},
             method='POST',
         )
         self.assertNotEqual(resp.status_code, 200)
-        # No notification should exist for the failed booking.
-        notif_count = self.Notification.search_count([
+        # No new notification should exist for the failed booking.
+        after_count = self.Notification.search_count([
             ('event_key', 'like', 'booking_created|%'),
         ])
-        # Should be zero because the transaction rolled back.
-        self.assertEqual(notif_count, 0)
+        self.assertEqual(after_count, before_count)
 
     def test_cancellation_creates_notification(self):
         _session, access_token = self._create_access_token()
@@ -690,11 +1063,12 @@ class TestTransactionalOutbox(HttpCase):
             json={
                 'business_id': self.business.id,
                 'service_id': self.service.id,
-                'appointment_date': '2027-01-15',
+                'appointment_date': self.TEST_DATE.isoformat(),
                 'start_time': '10:00',
             },
             headers={'Content-Type': 'application/json',
-                     'Authorization': f'Bearer {access_token}'},
+                     'Authorization': f'Bearer {access_token}',
+                     'Idempotency-Key': uuid4().hex},
             method='POST',
         )
         self.assertEqual(resp.status_code, 200)
@@ -723,6 +1097,7 @@ class TestReminderCron(TransactionCase):
         super().setUpClass()
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
         cls.Service = cls.env['appointment.notification.delivery.service']
+        cls.BookingService = cls.env['appointment.booking.service']
         cls.Notification = cls.env['appointment.notification']
         cls.Booking = cls.env['appointment.booking']
         cls.Partner = cls.env['res.partner']
@@ -731,14 +1106,15 @@ class TestReminderCron(TransactionCase):
         cls.Staff = cls.env['appointment.staff']
         cls.Calendar = cls.env['resource.calendar']
         cls.TOKEN = cls.env['appointment.auth.session']._INTERNAL_TOKEN
-        cls.manager = cls.env['res.users'].create({
-            'login': 'reminder_manager',
-            'groups': [(6, 0, [cls.env.ref('knk_appointment_booking.group_appointment_manager').id])],
-        })
+        cls.TEST_DATE = _next_weekday(7)
+        cls.manager = new_test_user(
+            cls.env, login='reminder_manager',
+            groups='knk_appointment_booking.group_appointment_manager')
         cls.business = cls.Business.create({
             'name': 'Reminder Business',
             'manager_user_ids': [(6, 0, [cls.manager.id])],
             'timezone': 'Asia/Kolkata',
+            'confirmation_mode': 'auto',
             'phone': '+919876543210',
             'email': 'info@reminder.example',
             'address': '1 Park Street',
@@ -788,36 +1164,42 @@ class TestReminderCron(TransactionCase):
         super().setUp()
         os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
 
-    def _make_booking(self, appointment_date, start_time='10:00',
+    def _make_booking(self, appointment_date=None, start_time='10:00',
                       status='confirmed'):
-        return self.Booking.create({
-            'business_id': self.business.id,
-            'service_id': self.service.id,
-            'staff_id': self.staff.id,
-            'customer_id': self.customer.id,
-            'appointment_date': appointment_date,
-            'start_datetime': datetime.combine(
-                appointment_date,
-                datetime.strptime(start_time, '%H:%M').time(),
-            ),
-            'end_datetime': datetime.combine(
-                appointment_date,
-                datetime.strptime(start_time, '%H:%M').time()
-                + timedelta(minutes=30),
-            ),
-            'booking_status': status,
-            'payment_status': 'unpaid',
-            'booking_timezone': 'Asia/Kolkata',
-            'buffer_before_snapshot': 0,
-            'buffer_after_snapshot': 0,
-        })
+        appointment_date = appointment_date or self.TEST_DATE
+        if status == 'cancelled':
+            return self.Booking.create({
+                'business_id': self.business.id,
+                'service_id': self.service.id,
+                'staff_id': self.staff.id,
+                'customer_id': self.customer.id,
+                'appointment_date': appointment_date,
+                'start_datetime': datetime.combine(
+                    appointment_date,
+                    datetime.strptime(start_time, '%H:%M').time(),
+                ),
+                'end_datetime': datetime.combine(
+                    appointment_date,
+                    datetime.strptime(start_time, '%H:%M').time(),
+                ) + timedelta(minutes=30),
+                'booking_status': 'cancelled',
+                'payment_status': 'unpaid',
+                'booking_timezone': 'Asia/Kolkata',
+                'buffer_before_snapshot': 0,
+                'buffer_after_snapshot': 0,
+            })
+        result = self.BookingService._create_booking(
+            self.customer, self.business, self.service,
+            appointment_date, start_time, staff=self.staff,
+            idempotency_context={'key': 'rem-%s' % uuid4().hex})
+        return self.Booking.browse(result['booking_id'])
 
     def test_reminder_due_just_before_time(self):
         """Booking 24h away -> reminder created."""
-        future = datetime(2027, 1, 16, 10, 0, 0)  # 24h after T0
-        booking = self._make_booking(future.date(), '10:00', 'confirmed')
-        created = self.Service.process_reminders(
-            now=datetime(2027, 1, 15, 10, 0, 0),
+        booking = self._make_booking(self.TEST_DATE, '10:00', 'confirmed')
+        appt_utc = fields.Datetime.to_datetime(booking.start_datetime)
+        self.Service.process_reminders(
+            now=appt_utc - timedelta(hours=24),
             token=self.Notification._INTERNAL_TOKEN)
         # The 24h reminder should have been created.
         notif_count = self.Notification.search_count([
@@ -826,22 +1208,22 @@ class TestReminderCron(TransactionCase):
         self.assertGreaterEqual(notif_count, 1)
 
     def test_reminder_not_created_for_past_appointment(self):
-        past = datetime(2027, 1, 14, 10, 0, 0)  # 24h before T0
-        booking = self._make_booking(past.date(), '10:00', 'confirmed')
-        created = self.Service.process_reminders(
-            now=datetime(2027, 1, 15, 10, 0, 0),
+        booking = self._make_booking(self.TEST_DATE, '10:00', 'confirmed')
+        appt_utc = fields.Datetime.to_datetime(booking.start_datetime)
+        # Run cron 24h after the appointment start -> past appointment skipped.
+        self.Service.process_reminders(
+            now=appt_utc + timedelta(hours=24),
             token=self.Notification._INTERNAL_TOKEN)
-        # Past appointment should not get a reminder.
         notif_count = self.Notification.search_count([
             ('event_key', '=', 'reminder|%d|24.0' % booking.id),
         ])
         self.assertEqual(notif_count, 0)
 
     def test_reminder_excluded_for_cancelled_booking(self):
-        future = datetime(2027, 1, 16, 10, 0, 0)
-        booking = self._make_booking(future.date(), '10:00', 'cancelled')
-        created = self.Service.process_reminders(
-            now=datetime(2027, 1, 15, 10, 0, 0),
+        booking = self._make_booking(self.TEST_DATE, '10:00', 'cancelled')
+        appt_utc = fields.Datetime.to_datetime(booking.start_datetime)
+        self.Service.process_reminders(
+            now=appt_utc - timedelta(hours=24),
             token=self.Notification._INTERNAL_TOKEN)
         notif_count = self.Notification.search_count([
             ('event_key', '=', 'reminder|%d|24.0' % booking.id),
@@ -849,14 +1231,13 @@ class TestReminderCron(TransactionCase):
         self.assertEqual(notif_count, 0)
 
     def test_reminder_duplicate_prevention(self):
-        future = datetime(2027, 1, 16, 10, 0, 0)
-        booking = self._make_booking(future.date(), '10:00', 'confirmed')
-        c1 = self.Service.process_reminders(
-            now=datetime(2027, 1, 15, 10, 0, 0),
-            token=self.Notification._INTERNAL_TOKEN)
-        c2 = self.Service.process_reminders(
-            now=datetime(2027, 1, 15, 10, 0, 0),
-            token=self.Notification._INTERNAL_TOKEN)
+        booking = self._make_booking(self.TEST_DATE, '10:00', 'confirmed')
+        appt_utc = fields.Datetime.to_datetime(booking.start_datetime)
+        rem_now = appt_utc - timedelta(hours=24)
+        self.Service.process_reminders(
+            now=rem_now, token=self.Notification._INTERNAL_TOKEN)
+        self.Service.process_reminders(
+            now=rem_now, token=self.Notification._INTERNAL_TOKEN)
         # Second run should not create duplicates.
         notif_count = self.Notification.search_count([
             ('event_key', '=', 'reminder|%d|24.0' % booking.id),
@@ -864,42 +1245,105 @@ class TestReminderCron(TransactionCase):
         self.assertEqual(notif_count, 1)
 
     def test_concurrent_reminder_workers_no_duplicates(self):
-        future = datetime(2027, 1, 16, 10, 0, 0)
-        booking = self._make_booking(future.date(), '10:00', 'confirmed')
+        marker = uuid4().hex
+        rem_date = _next_weekday(7)
+        with db_connect(self.env.cr.dbname).cursor() as cr_setup:
+            env_s = api.Environment(cr_setup, SUPERUSER_ID, {})
+            cal = env_s['resource.calendar'].create({
+                'name': 'Conc Rem Cal %s' % marker,
+                'company_id': env_s.company.id,
+                'attendance_ids': [
+                    (0, 0, {'dayofweek': str(d), 'hour_from': 9, 'hour_to': 18})
+                    for d in range(0, 5)
+                ],
+            })
+            biz = env_s['appointment.business'].create({
+                'name': 'Conc Rem Biz %s' % marker,
+                'timezone': 'Asia/Kolkata',
+                'confirmation_mode': 'auto',
+                'advance_booking_limit': 30,
+                'minimum_booking_notice': 0,
+                'booking_enabled': True,
+                'active': True,
+            })
+            stf = env_s['appointment.staff'].create({
+                'name': 'Conc Rem Staff %s' % marker,
+                'business_id': biz.id,
+                'working_schedule_id': cal.id,
+                'booking_enabled': True,
+                'active': True,
+            })
+            svc = env_s['appointment.service'].create({
+                'name': 'Conc Rem Svc %s' % marker,
+                'code': 'CR%s' % marker[:8],
+                'business_id': biz.id,
+                'duration': 30,
+                'slot_interval': 30,
+                'booking_enabled': True,
+                'active': True,
+            })
+            svc.staff_ids = [(6, 0, [stf.id])]
+            cust = env_s['res.partner'].create({
+                'name': 'Conc Rem Cust %s' % marker,
+            })
+            res = env_s['appointment.booking.service']._create_booking(
+                cust, biz, svc, rem_date, '10:00', staff=stf,
+                idempotency_context={'key': 'conc-rem-%s' % marker})
+            booking_id = res['booking_id']
+            booking_obj = env_s['appointment.booking'].browse(booking_id)
+            rem_now = (
+                fields.Datetime.to_datetime(booking_obj.start_datetime)
+                - timedelta(hours=24))
+            cr_setup.commit()
 
-        cr1 = self.registry.cursor()
-        cr2 = self.registry.cursor()
         try:
-            env1 = api.Environment(cr1, SUPERUSER_ID, {})
-            Svc1 = env1['appointment.notification.delivery.service']
-            N1 = env1['appointment.notification']
-            c1 = Svc1.process_reminders(
-                now=datetime(2027, 1, 15, 10, 0, 0),
-                token=N1._INTERNAL_TOKEN)
-            cr1.commit()
+            with db_connect(self.env.cr.dbname).cursor() as cr1, \
+                    db_connect(self.env.cr.dbname).cursor() as cr2:
+                cr1.execute('SELECT 1')
+                cr2.execute('SELECT 1')
+
+                env1 = api.Environment(cr1, SUPERUSER_ID, {})
+                env1['appointment.notification.delivery.service'].process_reminders(
+                    now=rem_now, token=env1['appointment.notification']._INTERNAL_TOKEN)
+                cr1.commit()
+
+                try:
+                    env2 = api.Environment(cr2, SUPERUSER_ID, {})
+                    env2['appointment.notification.delivery.service'].process_reminders(
+                        now=rem_now,
+                        token=env2['appointment.notification']._INTERNAL_TOKEN)
+                    cr2.commit()
+                except psycopg2.errors.SerializationFailure:
+                    cr2.rollback()
+
+            # Fresh snapshot rerun after commit must also stay at 1.
+            with db_connect(self.env.cr.dbname).cursor() as cr3:
+                env3 = api.Environment(cr3, SUPERUSER_ID, {})
+                env3['appointment.notification.delivery.service'].process_reminders(
+                    now=rem_now, token=env3['appointment.notification']._INTERNAL_TOKEN)
+                cr3.commit()
+
+            with db_connect(self.env.cr.dbname).cursor() as cr_chk:
+                env_chk = api.Environment(cr_chk, SUPERUSER_ID, {})
+                notif_count = env_chk['appointment.notification'].search_count([
+                    ('event_key', '=', 'reminder|%d|24.0' % booking_id),
+                ])
+                self.assertEqual(notif_count, 1)
         finally:
-            cr1.close()
-        try:
-            env2 = api.Environment(cr2, SUPERUSER_ID, {})
-            Svc2 = env2['appointment.notification.delivery.service']
-            N2 = env2['appointment.notification']
-            c2 = Svc2.process_reminders(
-                now=datetime(2027, 1, 15, 10, 0, 0),
-                token=N2._INTERNAL_TOKEN)
-            cr2.commit()
-        finally:
-            cr2.close()
-        notif_count = self.Notification.search_count([
-            ('event_key', '=', 'reminder|%d|24.0' % booking.id),
-        ])
-        self.assertEqual(notif_count, 1)
+            with db_connect(self.env.cr.dbname).cursor() as cr_clean:
+                env_clean = api.Environment(cr_clean, SUPERUSER_ID, {})
+                b = env_clean['appointment.booking'].browse(booking_id)
+                if b.exists() and b.booking_status != 'cancelled':
+                    env_clean['appointment.booking.service']._cancel_booking(
+                        b.customer_id, b, 'Concurrent test cleanup')
+                cr_clean.commit()
 
     def test_reminder_cron_does_not_modify_booking_status(self):
-        future = datetime(2027, 1, 16, 10, 0, 0)
-        booking = self._make_booking(future.date(), '10:00', 'confirmed')
+        booking = self._make_booking(self.TEST_DATE, '10:00', 'confirmed')
+        appt_utc = fields.Datetime.to_datetime(booking.start_datetime)
         before_status = booking.booking_status
         self.Service.process_reminders(
-            now=datetime(2027, 1, 15, 10, 0, 0),
+            now=appt_utc - timedelta(hours=24),
             token=self.Notification._INTERNAL_TOKEN)
         booking.invalidate_recordset()
         self.assertEqual(booking.booking_status, before_status)
@@ -920,11 +1364,11 @@ class TestPaymentSeparation(HttpCase):
         cls.Staff = cls.env['appointment.staff']
         cls.Calendar = cls.env['resource.calendar']
         cls.TOKEN = cls.SessionModel._INTERNAL_TOKEN
-        cls.T0 = datetime(2027, 1, 1, 12, 0, 0)
-        cls.manager = cls.env['res.users'].create({
-            'login': 'pay_manager',
-            'groups': [(6, 0, [cls.env.ref('knk_appointment_booking.group_appointment_manager').id])],
-        })
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None)
+        cls.TEST_DATE = _next_weekday(7)
+        cls.manager = new_test_user(
+            cls.env, login='pay_manager',
+            groups='knk_appointment_booking.group_appointment_manager')
         cls.business = cls.Business.create({
             'name': 'Pay Business',
             'manager_user_ids': [(6, 0, [cls.manager.id])],
@@ -990,11 +1434,12 @@ class TestPaymentSeparation(HttpCase):
             json={
                 'business_id': self.business.id,
                 'service_id': self.service.id,
-                'appointment_date': '2027-01-15',
+                'appointment_date': self.TEST_DATE.isoformat(),
                 'start_time': '10:00',
             },
             headers={'Content-Type': 'application/json',
-                     'Authorization': f'Bearer {access_token}'},
+                     'Authorization': f'Bearer {access_token}',
+                     'Idempotency-Key': uuid4().hex},
             method='POST',
         )
         self.assertEqual(resp.status_code, 200)

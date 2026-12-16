@@ -19,6 +19,8 @@ No customer ID is ever accepted from the client.  No payment provider
 calls are made.
 """
 
+from datetime import datetime
+
 from odoo import http, fields
 from odoo.exceptions import AccessError, ValidationError
 from odoo.http import request
@@ -27,7 +29,8 @@ from ..services.booking_service import BookingServiceError
 from .api_base import (APIError, error_response, generate_request_id,
                        map_service_error, paginate_params,
                        parse_json_body, reject_unsupported_params,
-                       success_response)
+                       require_access_token, success_response)
+from .api_base import log_unexpected_exception
 
 # Access token lifetime: frozen at 30 minutes (1800 seconds)
 ACCESS_TOKEN_TTL_SECONDS = 1800
@@ -61,7 +64,7 @@ def _utc_z(dt):
     if not dt:
         return None
     if isinstance(dt, str):
-        return dt
+        dt = fields.Datetime.to_datetime(dt)
     return dt.strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
@@ -216,6 +219,14 @@ class BookingController(http.Controller):
                 raise APIError('VALIDATION_ERROR',
                                'start_time is required.',
                                http_status=422)
+            try:
+                fields.Date.to_date(appointment_date.strip())
+                datetime.strptime(start_time.strip(), '%H:%M')
+            except (ValueError, TypeError):
+                raise APIError('VALIDATION_ERROR',
+                               'appointment_date and start_time must be a '
+                               'valid date (YYYY-MM-DD) and time (HH:MM).',
+                               http_status=422)
 
             # Optional staff
             staff_id = body.get('staff_id')
@@ -252,9 +263,16 @@ class BookingController(http.Controller):
                                'answers must be an object or array.',
                                http_status=422)
 
-            # Idempotency key from header
+            # Idempotency-Key header is required on POST /bookings
+            # (API_SPEC §1.10); validate before reaching the service.
             idempotency_key = request.httprequest.headers.get(
                 'Idempotency-Key', '').strip() or None
+            if not idempotency_key or len(idempotency_key) > 255 \
+                    or '\x00' in idempotency_key:
+                raise APIError(
+                    'VALIDATION_ERROR',
+                    'Idempotency-Key header is required.',
+                    http_status=422)
 
             BookingService = request.env['appointment.booking.service'].sudo()
             try:
@@ -263,19 +281,21 @@ class BookingController(http.Controller):
                     appointment_date.strip(), start_time.strip(),
                     staff=staff, booking_source=BOOKING_SOURCE_API,
                     customer_notes=customer_notes,
-                    idempotency_context=(
-                        {'key': idempotency_key} if idempotency_key else None),
+                    idempotency_context={'key': idempotency_key},
                     answers=answers,
                 )
             except BookingServiceError as exc:
+                status = 409 if exc.code == 'IDEMPOTENCY_CONFLICT' else \
+                    404 if exc.code == 'BOOKING_NOT_FOUND' else 400
                 return error_response(exc.code, exc.message, request_id,
-                                      status=400)
+                                      status=status)
 
             return success_response(_booking_dto_from_result(result),
                                     request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -326,6 +346,7 @@ class BookingController(http.Controller):
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -349,9 +370,18 @@ class BookingController(http.Controller):
 
             return success_response(_booking_dto_from_record(booking),
                                     request_id, status=200)
+        except BookingServiceError as exc:
+            if exc.code == 'BOOKING_NOT_FOUND':
+                return error_response(exc.code, exc.message, request_id,
+                                      status=404)
+            log_unexpected_exception(exc, request_id)
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -385,13 +415,14 @@ class BookingController(http.Controller):
                     actor_kind='customer')
             except BookingServiceError as exc:
                 return error_response(exc.code, exc.message, request_id,
-                                      status=400)
+                                      status=404 if exc.code == 'BOOKING_NOT_FOUND' else 400)
 
             return success_response(_booking_dto_from_result(result),
                                     request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -421,6 +452,14 @@ class BookingController(http.Controller):
             if not isinstance(start_time, str) or not start_time.strip():
                 raise APIError('VALIDATION_ERROR',
                                'start_time is required.',
+                               http_status=422)
+            try:
+                fields.Date.to_date(appointment_date.strip())
+                datetime.strptime(start_time.strip(), '%H:%M')
+            except (ValueError, TypeError):
+                raise APIError('VALIDATION_ERROR',
+                               'appointment_date and start_time must be a '
+                               'valid date (YYYY-MM-DD) and time (HH:MM).',
                                http_status=422)
 
             staff_id = body.get('staff_id')
@@ -457,14 +496,25 @@ class BookingController(http.Controller):
                     appointment_date.strip(), start_time.strip(),
                     staff=staff_rec, actor_kind='customer')
             except BookingServiceError as exc:
+                status = 409 if exc.code == 'SLOT_UNAVAILABLE' else \
+                    404 if exc.code == 'BOOKING_NOT_FOUND' else 400
                 return error_response(exc.code, exc.message, request_id,
-                                      status=400)
+                                      status=status)
 
             return success_response(_booking_dto_from_result(result),
                                     request_id, status=200)
+        except BookingServiceError as exc:
+            if exc.code == 'BOOKING_NOT_FOUND':
+                return error_response(exc.code, exc.message, request_id,
+                                      status=404)
+            log_unexpected_exception(exc, request_id)
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)

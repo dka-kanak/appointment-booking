@@ -3,6 +3,7 @@
 """Focused tests for the private OTP challenge model."""
 
 from datetime import datetime, timedelta
+import zlib
 
 from odoo.exceptions import AccessError, ValidationError
 from odoo.tests.common import TransactionCase
@@ -23,7 +24,13 @@ class TestAppointmentOtpChallenge(TransactionCase):
         })
         cls.TOKEN = type(cls.Otp)._INTERNAL_TOKEN
 
-    def _create(self, mobile=MOBILE, code='123456', now=T0, **kwargs):
+    def setUp(self):
+        super().setUp()
+        self.mobile = '+91987654%05d' % (
+            zlib.crc32(self._testMethodName.encode()) % 100000)
+
+    def _create(self, mobile=None, code='123456', now=T0, **kwargs):
+        mobile = mobile or self.mobile
         return self.Otp._create_challenge(
             mobile, code, now=now, secret=SECRET, token=self.TOKEN, **kwargs)
 
@@ -37,7 +44,7 @@ class TestAppointmentOtpChallenge(TransactionCase):
         self.assertEqual(first.max_attempts, 5)
         self.assertEqual(first.expires_at, T0 + timedelta(seconds=300))
 
-        second = self._create(now=T0 + timedelta(seconds=1))
+        second = self._create(now=T0 + timedelta(seconds=31))
         first.invalidate_recordset()
         self.assertEqual(first.state, 'superseded')
         self.assertEqual(second.state, 'pending')
@@ -48,15 +55,22 @@ class TestAppointmentOtpChallenge(TransactionCase):
 
     def test_wrong_codes_consume_attempts_and_sixth_is_rejected(self):
         challenge = self._create(now=T0)
-        for attempt in range(5):
+        # Frozen policy: four wrong attempts are 'invalid'; the fifth
+        # wrong attempt locks the challenge immediately.
+        for attempt in range(4):
             self.assertEqual(
                 challenge._check_code(
                     '000000', now=T0 + timedelta(seconds=attempt),
                     secret=SECRET, token=self.TOKEN),
                 self.Otp.CHECK_INVALID)
+        self.assertEqual(
+            challenge._check_code(
+                '000000', now=T0 + timedelta(seconds=4),
+                secret=SECRET, token=self.TOKEN),
+            self.Otp.CHECK_ATTEMPTS)
         challenge.invalidate_recordset()
         self.assertEqual(challenge.attempt_count, 5)
-        self.assertEqual(challenge.state, 'pending')
+        self.assertEqual(challenge.state, 'locked')
 
         self.assertEqual(
             challenge._check_code(
@@ -111,7 +125,7 @@ class TestAppointmentOtpChallenge(TransactionCase):
             self.Otp.CHECK_EXPIRED)
 
     def test_hash_is_bound_to_mobile_and_customer_is_server_resolved(self):
-        first = self._create(mobile=MOBILE, customer=self.customer)
+        first = self._create(mobile=self.mobile, customer=self.customer)
         second = self._create(mobile='+919876543211')
         self.assertEqual(first.customer_id, self.customer)
         self.assertFalse(second.customer_id)
@@ -133,7 +147,7 @@ class TestAppointmentOtpChallenge(TransactionCase):
             self.Otp._create_challenge(
                 MOBILE, '123456', now=T0, secret=SECRET)
         with self.assertRaises(AccessError):
-            self.Otp._invalidate_pending(MOBILE, now=T0)
+            self.Otp._invalidate_pending(self.mobile, now=T0)
         challenge = self._create(now=T0)
         with self.assertRaises(AccessError):
             challenge._check_code('123456', now=T0, secret=SECRET)
@@ -141,6 +155,14 @@ class TestAppointmentOtpChallenge(TransactionCase):
             challenge._write_internal({'state': 'locked'})
 
     def test_expired_challenge_is_deleted_in_bounded_idempotent_batches(self):
+        # Drain pre-existing expired challenges (global pool on the
+        # long-lived E2 database) so batch counts below are scoped to
+        # this test's fixture records.
+        for _attempt in range(50):
+            if self.Otp._cleanup_batch(batch_size=100, now=T0) == 0:
+                break
+        else:
+            self.fail('expired challenge pool did not drain in 50 batches')
         expired = [
             self._create(
                 mobile=f'+91987654320{index}',

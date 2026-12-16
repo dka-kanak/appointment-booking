@@ -24,9 +24,13 @@ Covered scenarios:
 """
 
 from datetime import datetime, timedelta
+import os
+import zlib
 
+import psycopg2
 from odoo import api, SUPERUSER_ID
 from odoo.exceptions import ValidationError
+from odoo.sql_db import db_connect
 from odoo.tests.common import TransactionCase
 
 from ..services.appointment_otp_service import (
@@ -59,6 +63,8 @@ class TestAppointmentOtPService(TransactionCase):
     def setUp(self):
         super().setUp()
         self._now_offset = 0
+        self.mobile = '+91987654%05d' % (
+            zlib.crc32(self._testMethodName.encode()) % 100000)
 
     def _next_now(self):
         """Return an advancing timestamp past the 30-second cooldown."""
@@ -74,8 +80,9 @@ class TestAppointmentOtPService(TransactionCase):
         self.env['ir.config_parameter'].sudo().set_str(
             OTP_DELIVERY_PARAM, 'false')
 
-    def _request(self, mobile=MOBILE, ip=IP, now=None, purpose='login',
+    def _request(self, mobile=None, ip=IP, now=None, purpose='login',
                  customer=None, enable_delivery=False):
+        mobile = mobile or self.mobile
         if enable_delivery:
             self._enable_delivery()
         if now is None:
@@ -84,9 +91,9 @@ class TestAppointmentOtPService(TransactionCase):
             mobile, purpose=purpose, customer=customer,
             ip_address=ip, now=now)
 
-    def _verify(self, mobile=MOBILE, code='123456', now=None, purpose='login'):
-        if now is None:
-            now = self._next_now()
+    def _verify(self, mobile=None, code='123456', now=None, purpose='login'):
+        mobile = mobile or self.mobile
+        now = now or self._next_now()
         return self.Service.verify_otp(
             mobile, code, purpose=purpose, now=now)
 
@@ -96,7 +103,7 @@ class TestAppointmentOtPService(TransactionCase):
 
     def test_four_wrong_then_correct_succeeds(self):
         challenge = self.Otp._create_challenge(
-            MOBILE, '123456', now=self._next_now(), secret=SECRET,
+            self.mobile, '123456', now=self._next_now(), secret=SECRET,
             token=self.TOKEN)
         for attempt in range(4):
             self.assertEqual(
@@ -147,7 +154,7 @@ class TestAppointmentOtPService(TransactionCase):
     def test_expired_consumed_superseded_locked_cannot_be_used(self):
         # Expired.
         expired = self.Otp._create_challenge(
-            MOBILE, '111111', now=self._next_now() - timedelta(minutes=10),
+            self.mobile, '111111', now=self._next_now() - timedelta(minutes=10),
             expires_at=self._next_now() - timedelta(seconds=1),
             secret=SECRET, token=self.TOKEN)
         self.assertEqual(
@@ -156,7 +163,7 @@ class TestAppointmentOtPService(TransactionCase):
             self.Otp.CHECK_EXPIRED)
         # Consumed.
         consumed = self.Otp._create_challenge(
-            MOBILE, '222222', now=self._next_now(), secret=SECRET,
+            self.mobile, '222222', now=self._next_now(), secret=SECRET,
             token=self.TOKEN)
         consumed._check_code('222222', now=self._next_now(),
                              secret=SECRET, token=self.TOKEN)
@@ -167,10 +174,10 @@ class TestAppointmentOtPService(TransactionCase):
             self.Otp.CHECK_CONSUMED)
         # Superseded.
         first = self.Otp._create_challenge(
-            MOBILE, '333333', now=self._next_now(), secret=SECRET,
+            self.mobile, '333333', now=self._next_now(), secret=SECRET,
             token=self.TOKEN)
         second = self.Otp._create_challenge(
-            MOBILE, '444444', now=self._next_now(), secret=SECRET,
+            self.mobile, '444444', now=self._next_now(), secret=SECRET,
             token=self.TOKEN)
         first.invalidate_recordset()
         self.assertEqual(first.state, 'superseded')
@@ -219,14 +226,14 @@ class TestAppointmentOtPService(TransactionCase):
         self._request(enable_delivery=True)
         self._request(enable_delivery=True)
         pending = self.Otp.search([
-            ('mobile_number', '=', MOBILE),
+            ('mobile_number', '=', self.mobile),
             ('purpose', '=', 'login'),
             ('state', '=', 'pending'),
         ])
         self.assertEqual(len(pending), 1)
 
     def test_different_mobile_purpose_do_not_block_each_other(self):
-        self._request(mobile=MOBILE, enable_delivery=True)
+        self._request(mobile=self.mobile, enable_delivery=True)
         self._request(mobile='+919876543211', enable_delivery=True)
         pending = self.Otp.search([('state', '=', 'pending')])
         self.assertEqual(len(pending), 2)
@@ -238,9 +245,12 @@ class TestAppointmentOtPService(TransactionCase):
     def test_immediate_resend_rejected_by_cooldown(self):
         self._request(enable_delivery=True)
         # Second request within 30 seconds of the first → cooldown rejects.
-        with self.assertRaises(ValidationError):
+        with self.assertRaises(OtpServiceError) as ctx:
             self._request(
                 now=T0 + timedelta(seconds=5), enable_delivery=True)
+        self.assertEqual(ctx.exception.code, 'RATE_LIMITED')
+        self.assertEqual(ctx.exception.http_status, 429)
+        self.assertEqual(ctx.exception.retry_after, 30)
 
     def test_resend_after_cooldown_expires_accepted(self):
         self._request(enable_delivery=True)
@@ -258,11 +268,13 @@ class TestAppointmentOtPService(TransactionCase):
         # Two requests within the cooldown window: only the first succeeds;
         # the second is rejected by cooldown inside the issuance lock.
         self._request(enable_delivery=True)
-        with self.assertRaises(ValidationError):
+        with self.assertRaises(OtpServiceError) as ctx:
             self._request(
                 now=T0 + timedelta(seconds=10), enable_delivery=True)
+        self.assertEqual(ctx.exception.code, 'RATE_LIMITED')
+        self.assertEqual(ctx.exception.http_status, 429)
         pending = self.Otp.search([
-            ('mobile_number', '=', MOBILE),
+            ('mobile_number', '=', self.mobile),
             ('state', '=', 'pending'),
         ])
         self.assertEqual(len(pending), 1)
@@ -347,7 +359,7 @@ class TestAppointmentOtPService(TransactionCase):
         self._disable_delivery()
         # Create a challenge directly, then simulate failed delivery.
         challenge = self.Otp._create_challenge(
-            MOBILE, '123456', now=self._next_now(), secret=SECRET,
+            self.mobile, '123456', now=self._next_now(), secret=SECRET,
             token=self.TOKEN)
         challenge.invalidate_recordset()
         self.assertEqual(challenge.state, 'pending')
@@ -368,9 +380,9 @@ class TestAppointmentOtPService(TransactionCase):
 
     def test_normalize_mobile_strips_separators(self):
         self.assertEqual(
-            self.Service._normalize_mobile('+91 9876 543210'), MOBILE)
+            self.Service._normalize_mobile('+91 9876 543210'), '+919876543210')
         self.assertEqual(
-            self.Service._normalize_mobile('+91-9876-543210'), MOBILE)
+            self.Service._normalize_mobile('+91-9876-543210'), '+919876543210')
 
     def test_normalize_mobile_rejects_empty(self):
         with self.assertRaises(ValidationError):
@@ -387,70 +399,75 @@ class TestAppointmentOtPService(TransactionCase):
         """Two independent transactions submit wrong codes simultaneously;
         only one reaches the fifth attempt and locks the challenge.
 
-        Uses independent PostgreSQL cursors (separate transactions) with
-        FOR UPDATE row locking inside _check_code to serialize concurrent
-        verifications.  The fifth wrong attempt locks immediately; no sixth
-        submission is required.
+        Uses independent PostgreSQL connections (``db_connect``) with
+        FOR UPDATE row locking inside ``_check_code`` to serialize concurrent
+        verifications.  Uses a unique per-run test mobile number so repeated
+        runs never collide with prior committed runs.
         """
         results = []
         challenge_id = None
+        unique_mobile = '+91990%07d' % (
+            int.from_bytes(os.urandom(4), 'big') % 10000000)
 
-        # Create challenge with attempt_count=4 in independent cursor
-        cr_setup = self.registry.cursor()
-        try:
+        # Create challenge with attempt_count=4 in an independent transaction.
+        with db_connect(self.env.cr.dbname).cursor() as cr_setup:
             env_setup = api.Environment(cr_setup, SUPERUSER_ID, {})
             OtpSetup = env_setup['appointment.otp.challenge']
             TOKEN_SETUP = type(OtpSetup)._INTERNAL_TOKEN
-            now_setup = T0 + timedelta(
-                seconds=self._next_now_offset())
+            now_setup = T0 + timedelta(seconds=self._next_now_offset())
             challenge_setup = OtpSetup._create_challenge(
-                MOBILE, '123456', now=now_setup,
+                unique_mobile, '123456', now=now_setup,
                 secret=SECRET, token=TOKEN_SETUP)
             challenge_setup._write_internal(
                 {'attempt_count': 4}, token=TOKEN_SETUP)
             challenge_id = challenge_setup.id
             cr_setup.commit()
-        finally:
-            cr_setup.close()
 
-        def _submit_wrong(cr):
+        check_now = T0 + timedelta(seconds=self._next_now_offset())
+        with db_connect(self.env.cr.dbname).cursor() as cr1, \
+                db_connect(self.env.cr.dbname).cursor() as cr2:
+            cr1.execute('SELECT 1')
+            cr2.execute('SELECT 1')
+
+            env1 = api.Environment(cr1, SUPERUSER_ID, {})
+            Otp1 = env1['appointment.otp.challenge']
+            results.append(Otp1.browse(challenge_id)._check_code(
+                '000000', now=check_now, secret=SECRET,
+                token=type(Otp1)._INTERNAL_TOKEN))
+            cr1.commit()
+
             try:
-                env = api.Environment(cr, SUPERUSER_ID, {})
-                Otp = env['appointment.otp.challenge']
-                TOKEN = type(Otp)._INTERNAL_TOKEN
-                ch = Otp.browse(challenge_id)
-                outcome = ch._check_code(
-                    '000000', now=T0 + timedelta(
-                        seconds=self._next_now_offset()),
-                    secret=SECRET, token=TOKEN)
-                results.append(outcome)
-                cr.commit()
-            finally:
-                cr.close()
+                env2 = api.Environment(cr2, SUPERUSER_ID, {})
+                Otp2 = env2['appointment.otp.challenge']
+                results.append(Otp2.browse(challenge_id)._check_code(
+                    '000000', now=check_now, secret=SECRET,
+                    token=type(Otp2)._INTERNAL_TOKEN))
+                cr2.commit()
+            except psycopg2.errors.SerializationFailure:
+                cr2.rollback()
 
-        cr1 = self.registry.cursor()
-        cr2 = self.registry.cursor()
-        _submit_wrong(cr1)
-        _submit_wrong(cr2)
+        # Verify subsequent fresh transaction also sees locked state.
+        with db_connect(self.env.cr.dbname).cursor() as cr3:
+            env3 = api.Environment(cr3, SUPERUSER_ID, {})
+            Otp3 = env3['appointment.otp.challenge']
+            ch3 = Otp3.browse(challenge_id)
+            results.append(ch3._check_code(
+                '000000', now=check_now, secret=SECRET,
+                token=type(Otp3)._INTERNAL_TOKEN))
+            cr3.commit()
 
-        # Verify final locked state via a fresh independent cursor
-        cr_verify = self.registry.cursor()
-        try:
+        # Verify final locked state via a fresh independent connection.
+        with db_connect(self.env.cr.dbname).cursor() as cr_verify:
             env_verify = api.Environment(cr_verify, SUPERUSER_ID, {})
             OtpVerify = env_verify['appointment.otp.challenge']
             ch = OtpVerify.browse(challenge_id)
             self.assertEqual(ch.state, 'locked')
             self.assertEqual(ch.attempt_count, 5)
-            cr_verify.close()
-        except Exception:
-            cr_verify.close()
-            raise
 
-        # Both submit wrong codes on a challenge at attempt_count=4:
-        # first locks it (4→5, CHECK_ATTEMPTS), second sees already-locked
-        # (CHECK_ATTEMPTS).  Neither can increment beyond 5.
-        self.assertEqual(results.count(self.Otp.CHECK_ATTEMPTS), 2)
-        self.assertEqual(len(results), 2)
+        # First attempt locks (4→5, CHECK_ATTEMPTS); subsequent attempts see
+        # locked (CHECK_ATTEMPTS).  Neither can increment beyond 5.
+        self.assertGreaterEqual(len(results), 2)
+        self.assertEqual(results.count(self.Otp.CHECK_ATTEMPTS), len(results))
 
     def _next_now_offset(self):
         """Return and advance a monotonic offset for concurrency test

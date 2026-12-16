@@ -169,8 +169,26 @@ class AppointmentNotification(models.Model):
             vals['scheduled_datetime'] = fields.Datetime.to_datetime(
                 scheduled_datetime)
 
-        notification = super().create(vals)
-        return notification, True
+        # Atomic insert: the unique index on event_key is the final
+        # arbiter. ON CONFLICT DO UPDATE ... RETURNING yields the
+        # winning row's id even when the pre-check search cannot see a
+        # concurrently committed row (e.g. repeatable-read snapshot), so
+        # no UniqueViolation escapes and the transaction stays usable.
+        vals.setdefault('create_uid', self.env.uid)
+        vals.setdefault('write_uid', self.env.uid)
+        vals.setdefault('create_date', now)
+        vals.setdefault('write_date', now)
+        columns = list(vals)
+        sql = (
+            'INSERT INTO appointment_notification (%s) VALUES (%s) '
+            'ON CONFLICT (event_key) DO UPDATE '
+            'SET event_key = EXCLUDED.event_key '
+            'RETURNING id, (xmax = 0) AS inserted'
+            % (', '.join(columns), ', '.join(['%s'] * len(columns))))
+        self.env.cr.execute(sql, [vals[c] for c in columns])
+        row = self.env.cr.fetchone()
+        notification = self.browse(row[0])
+        return notification, bool(row[1])
 
     @api.model
     def _mark_read(self, notification, now=None, token=None):

@@ -13,6 +13,8 @@ Covers:
 """
 
 from datetime import datetime, timedelta
+import os
+from unittest.mock import patch
 
 from odoo import api, SUPERUSER_ID
 from odoo.exceptions import AccessError, ValidationError
@@ -101,6 +103,22 @@ class TestAppointmentSessionService(TransactionCase):
             token=self.SESSION_TOKEN)
         session.invalidate_recordset()
         self.assertEqual(session.expires_at, absolute_before)
+
+    def test_refresh_access_token_service_rotates(self):
+        """Service-level refresh uses the refresh model's own token."""
+        session, session_key, _access = self._start_session(now=T0)
+        refresh_token = self.Refresh._issue_initial(
+            session, session_key, SECRET, now=T0,
+            token=self.REFRESH_TOKEN)
+        with patch.dict(os.environ, {'KNK_ABOOK_AUTH_SECRET': SECRET}):
+            result = self.Service.refresh_access_token(
+                refresh_token, now=T0 + timedelta(seconds=60),
+                token=self.SESSION_TOKEN)
+        self.assertEqual(
+            result['outcome'], self.Refresh.OUTCOME_ROTATED)
+        self.assertTrue(result['access_token'])
+        self.assertTrue(result['refresh_token'])
+        self.assertNotEqual(result['refresh_token'], refresh_token)
 
     def test_refresh_does_not_extend_absolute_expiry(self):
         session, session_key, _access = self._start_session(

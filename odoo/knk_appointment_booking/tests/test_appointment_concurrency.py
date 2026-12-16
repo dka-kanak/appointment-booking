@@ -8,6 +8,7 @@ from uuid import uuid4
 from odoo import SUPERUSER_ID, api, fields
 from odoo.exceptions import ValidationError
 from odoo.sql_db import db_connect
+from odoo.tools import config
 from odoo.tests.common import TransactionCase
 
 
@@ -30,6 +31,18 @@ class TestAppointmentConcurrency(TransactionCase):
     def setUpClass(cls):
         super().setUpClass()
         cls.dbname = cls.env.cr.dbname
+        try:
+            cls._db_host = config['db_host']
+        except (KeyError, TypeError):
+            cls._db_host = '/tmp'
+        try:
+            cls._db_port = config['db_port']
+        except (KeyError, TypeError):
+            cls._db_port = '5432'
+        try:
+            cls._db_user = config['db_user']
+        except (KeyError, TypeError):
+            cls._db_user = 'kanak'
         cls.marker = f"Concurrency {uuid4().hex}"
         with db_connect(cls.dbname).cursor() as cr:
             env = api.Environment(cr, SUPERUSER_ID, {})
@@ -188,7 +201,7 @@ config.parse_config([
     '--addons-path={ADDONS_PATH[0]},{ADDONS_PATH[1]}',
     '--data-dir={DATA_DIR}',
     '--db-filter=^{self.dbname}$', '-d', {self.dbname!r},
-    '--db_host=/tmp', '--db_port=5432', '--db_user=kanak',
+    '--db_host={self._db_host}', '--db_port={self._db_port!s}', '--db_user={self._db_user}',
     '--http-port=8091', '--workers=0',
 ])
 from odoo import SUPERUSER_ID, api
@@ -293,8 +306,8 @@ from datetime import UTC, date, datetime
 from odoo.tools import config
 config.parse_config([
     '--config=/dev/null', '--addons-path={ADDONS_PATH[0]},{ADDONS_PATH[1]}',
-    '--data-dir={DATA_DIR}', '--db_host=/tmp', '--db_port=5432',
-    '--db_user=kanak', '--http-port=8091', '--workers=0',
+    '--data-dir={DATA_DIR}', '--db_host={self._db_host}', '--db_port={self._db_port!s}',
+    '--db_user={self._db_user}', '--http-port=8091', '--workers=0',
 ])
 from odoo import SUPERUSER_ID, api
 from odoo.exceptions import ValidationError

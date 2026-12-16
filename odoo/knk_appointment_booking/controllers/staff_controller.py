@@ -25,6 +25,7 @@ from odoo.http import request
 from .api_base import (APIError, error_response, generate_request_id,
                        paginate_params, reject_unsupported_params,
                        success_response)
+from .api_base import log_unexpected_exception
 
 
 def _staff_item(staff):
@@ -97,7 +98,8 @@ class StaffController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)
@@ -125,7 +127,8 @@ class StaffController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)

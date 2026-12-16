@@ -1,8 +1,12 @@
 # Part of Odoo. See LICENSE file for full copyright and licensing details.
 
+import logging
+
 from pytz import UnknownTimeZoneError, timezone as pytz_timezone, utc
 
 from odoo import SUPERUSER_ID, api, fields, models, _
+
+_logger = logging.getLogger(__name__)
 from odoo.exceptions import AccessError, ValidationError
 
 
@@ -565,6 +569,13 @@ class AppointmentBooking(models.Model):
         result = Availability.validate_slot(
             business, service, local_date, start_time, staff=staff, now=now)
         if not result.get('available'):
+            # Safe diagnostic: machine reason + business/service ids only
+            # (no customer, token or contact details).
+            _logger.warning(
+                'Slot validation rejected: reason=%s business_id=%s '
+                'service_id=%s local_date=%s start_time=%s',
+                result.get('reason'), business.id, service.id,
+                local_date, start_time)
             raise ValidationError(_(
                 "The requested appointment slot is no longer available."))
 
@@ -622,6 +633,13 @@ class AppointmentBooking(models.Model):
             business, service, local_date, start_time, staff=staff,
             exclude_booking=self, now=now)
         if not result.get('available'):
+            # Safe diagnostic: machine reason + business/service ids only
+            # (no customer, token or contact details).
+            _logger.warning(
+                'Slot validation rejected: reason=%s business_id=%s '
+                'service_id=%s local_date=%s start_time=%s',
+                result.get('reason'), business.id, service.id,
+                local_date, start_time)
             raise ValidationError(_(
                 "The requested appointment slot is no longer available."))
         selected_staff = result['staff']

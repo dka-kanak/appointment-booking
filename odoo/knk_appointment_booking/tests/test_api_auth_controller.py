@@ -8,7 +8,7 @@ envelopes, request-ID propagation, bearer-token authentication and OTP
 security behaviour.
 """
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 import os
 
 from odoo import api, SUPERUSER_ID
@@ -41,12 +41,23 @@ class TestAuthController(HttpCase):
             'name': 'Controller Test Customer',
             'phone': MOBILE,
         })
-        cls.T0 = datetime(2027, 1, 1, 12, 0, 0)
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None)
 
     def setUp(self):
         super().setUp()
         # Configure the auth secret via process-wide environment so it is
-        # visible to the HTTP server's separate transaction.
+        # visible to the HTTP server's separate transaction. Restore the
+        # previous value afterwards so it cannot leak into other test
+        # classes (keyring precedence depends on it).
+        _prev_secret = os.environ.get('KNK_ABOOK_AUTH_SECRET')
+
+        def _restore_secret(_prev=_prev_secret):
+            if _prev is None:
+                os.environ.pop('KNK_ABOOK_AUTH_SECRET', None)
+            else:
+                os.environ['KNK_ABOOK_AUTH_SECRET'] = _prev
+
+        self.addCleanup(_restore_secret)
         os.environ['KNK_ABOOK_AUTH_SECRET'] = TEST_SECRET
         # Configure the auth secret and enable mock OTP delivery on the
         # isolated E2 test database.  Use a separate cursor that we can
@@ -66,6 +77,23 @@ class TestAuthController(HttpCase):
             cr.commit()
         finally:
             cr.close()
+        # HTTP tests share committed DB state across methods: backdate any
+        # previously committed OTP challenge for the shared mobile so the
+        # 30-second resend cooldown cannot leak between tests.
+        cr2 = self.registry.cursor()
+        try:
+            env2 = api.Environment(cr2, SUPERUSER_ID, {})
+            OtpModel = env2['appointment.otp.challenge']
+            challenges = OtpModel.search([
+                ('mobile_number', '=', MOBILE),
+            ])
+            if challenges:
+                challenges._write_internal({
+                    'last_sent_at': datetime.now() - timedelta(seconds=120),
+                }, token=OtpModel._INTERNAL_TOKEN)
+            cr2.commit()
+        finally:
+            cr2.close()
 
     # ------------------------------------------------------------------
     # Helpers
@@ -103,10 +131,27 @@ class TestAuthController(HttpCase):
             secret = secret or get_legacy_v1_secret(env=self.env)
             refresh_token = build_refresh_token(secret, session_key, generation)
         self.RefreshModel._create_generation(
-            session, generation, hash_token(refresh_token), now, kid=kid,
-            token=self.RT)
+            session, generation, hash_token(refresh_token), now, kid=kid)
         session.invalidate_recordset()
         return session, session_key, refresh_token
+
+    def _seed_otp_challenge(self, mobile, code=OTP_CODE):
+        """Commit a known-code OTP challenge for HTTP verify tests.
+
+        Production issuance generates a random code, so HTTP verify tests
+        cannot rely on requesting an OTP and then submitting a hardcoded
+        code. Seed the challenge directly (committed, same secret the HTTP
+        transaction resolves) instead.
+        """
+        cr = self.registry.cursor()
+        try:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            Otp = env['appointment.otp.challenge']
+            Otp._create_challenge(
+                mobile, code, secret=TEST_SECRET, token=Otp._INTERNAL_TOKEN)
+            cr.commit()
+        finally:
+            cr.close()
 
     # ------------------------------------------------------------------
     # API foundation
@@ -171,7 +216,7 @@ class TestAuthController(HttpCase):
     # ------------------------------------------------------------------
 
     def test_verify_otp_success_returns_tokens(self):
-        self._post('/api/v1/auth/request-otp', {'mobile_number': MOBILE})
+        self._seed_otp_challenge(MOBILE)
         resp = self._post('/api/v1/auth/verify-otp', {
             'mobile_number': MOBILE, 'otp': OTP_CODE, 'name': 'New Customer',
         })
@@ -186,9 +231,20 @@ class TestAuthController(HttpCase):
         self.assertIn('customer', data)
         self.assertEqual(data['customer']['name'], 'New Customer')
         self.assertEqual(data['customer']['mobile_number'], MOBILE)
+        # A session row must exist for the verified customer.
+        self.assertEqual(
+            self.SessionModel.sudo().search_count([
+                ('customer_id', '=', data['customer']['id']),
+            ]), 1)
         self.assertNotIn('phone_e164', str(body))
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
+
+    def test_verify_otp_missing_mobile_number(self):
+        resp = self._post('/api/v1/auth/verify-otp', {'otp': OTP_CODE})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'],
+                         'INVALID_MOBILE_NUMBER')
 
     def test_verify_otp_wrong_code(self):
         self._post('/api/v1/auth/request-otp', {'mobile_number': MOBILE})
@@ -200,8 +256,7 @@ class TestAuthController(HttpCase):
         self.assertEqual(body['error']['code'], 'OTP_INVALID')
 
     def test_verify_otp_missing_name_for_new_customer(self):
-        self._post('/api/v1/auth/request-otp',
-                   {'mobile_number': '+911111111111'})
+        self._seed_otp_challenge('+911111111111')
         resp = self._post('/api/v1/auth/verify-otp', {
             'mobile_number': '+911111111111', 'otp': OTP_CODE,
         })
@@ -233,16 +288,82 @@ class TestAuthController(HttpCase):
         session, session_key, refresh_token = \
             self._create_session_with_refresh()
         # Rotate once to advance to generation 2 and create a grace window.
-        self.SessionService.refresh_access_token(
+        rotated = self.SessionService.refresh_access_token(
             refresh_token, token=self.TOKEN)
+        expected_successor = rotated['refresh_token']
+        self.assertTrue(expected_successor)
+        self.assertNotEqual(expected_successor, refresh_token)
         session.invalidate_recordset()
         # Replay generation 1 within the 60-second grace window.
         resp = self._post('/api/v1/auth/refresh', None,
                           headers=self._bearer(refresh_token))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        # Grace replay returns the same successor token.
-        self.assertEqual(body['data']['refresh_token'], refresh_token)
+        # Grace replay returns the same generation-2 successor token.
+        self.assertEqual(body['data']['refresh_token'], expected_successor)
+
+    def test_refresh_v1_keyring_grace_lifecycle_and_security(self):
+        """End-to-end production keyring-mode (use_keyring=True) v1 grace test.
+
+        Verifies:
+        1. Initial v1 refresh rotates gen 1 -> gen 2.
+        2. Replay inside 60s grace returns the same gen-2 successor without
+           extending session idle/absolute expiry or last_used_at.
+        3. Invalid signature does NOT trigger lineage revocation.
+        4. Replay outside 60s grace revokes lineage (HTTP 403 REPLAY_DETECTED).
+        """
+        t_start = self.T0 - timedelta(seconds=20)
+        session, session_key, token1 = self._create_session_with_refresh(
+            now=t_start)
+        RefreshModel = self.RefreshModel
+
+        # 1. Initial v1 refresh via keyring path (secret=None).
+        rot = self.SessionService.refresh_access_token(
+            token1, now=t_start + timedelta(seconds=5), token=self.TOKEN)
+        self.assertEqual(rot['outcome'], RefreshModel.OUTCOME_ROTATED)
+        token2 = rot['refresh_token']
+        self.assertTrue(token2.startswith('v1.'))
+        self.assertNotEqual(token2, token1)
+
+        session.invalidate_recordset()
+        last_used_after_rot = session.last_used_at
+        idle_after_rot = session.idle_expires_at
+        abs_after_rot = session.expires_at
+
+        # 2. Grace replay via keyring path within 60s returns same gen-2 token
+        #    and never extends session expiry.
+        grace = self.SessionService.refresh_access_token(
+            token1, now=t_start + timedelta(seconds=15), token=self.TOKEN)
+        self.assertEqual(grace['outcome'], RefreshModel.OUTCOME_GRACE)
+        self.assertEqual(grace['refresh_token'], token2)
+        session.invalidate_recordset()
+        self.assertEqual(session.last_used_at, last_used_after_rot)
+        self.assertEqual(session.idle_expires_at, idle_after_rot)
+        self.assertEqual(session.expires_at, abs_after_rot)
+
+        # Also verify via HTTP endpoint inside live grace window (grace_until = t_start + 65s > T0).
+        grace_http = self._post('/api/v1/auth/refresh', None,
+                                headers=self._bearer(token1))
+        self.assertEqual(grace_http.status_code, 200)
+        self.assertEqual(grace_http.json()['data']['refresh_token'], token2)
+
+        # 3. Invalid signature must return 401 and NOT revoke lineage.
+        bad_token = build_refresh_token('z' * 48, session_key, 1)
+        bad_resp = self._post('/api/v1/auth/refresh', None,
+                              headers=self._bearer(bad_token))
+        self.assertEqual(bad_resp.status_code, 401)
+        self.assertEqual(bad_resp.json()['error']['code'],
+                         'INVALID_REFRESH_TOKEN')
+        session.invalidate_recordset()
+        self.assertEqual(session.state, 'active')
+
+        # 4. Replay outside 60s grace revokes the lineage.
+        expired_grace = self.SessionService.refresh_access_token(
+            token1, now=t_start + timedelta(seconds=66), token=self.TOKEN)
+        self.assertEqual(expired_grace['outcome'], RefreshModel.OUTCOME_REUSED)
+        session.invalidate_recordset()
+        self.assertEqual(session.state, 'revoked')
+        self.assertEqual(session.revoke_reason, 'refresh_reuse')
 
     def test_refresh_expired_token(self):
         session, _session_key, refresh_token = \
@@ -385,6 +506,31 @@ class TestAuthController(HttpCase):
         self.customer.invalidate_recordset()
         self.assertEqual(self.customer.phone, MOBILE)
 
+    def test_customers_me_update_rejects_customer_id_field(self):
+        session, _session_key, _refresh_token = \
+            self._create_session_with_refresh()
+        access_token = self.SessionService.issue_access_token(
+            session, ttl_seconds=1800, now=self.T0,
+            token=self.TOKEN, touch=True)
+        resp = self._put('/api/v1/customers/me',
+                         {'id': 999999},
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'INVALID_REQUEST')
+
+    def test_customers_me_update_rejects_mobile_number_field(self):
+        session, _session_key, _refresh_token = \
+            self._create_session_with_refresh()
+        access_token = self.SessionService.issue_access_token(
+            session, ttl_seconds=1800, now=self.T0,
+            token=self.TOKEN, touch=True)
+        resp = self._put('/api/v1/customers/me',
+                         {'mobile_number': '+910000000000'},
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.customer.invalidate_recordset()
+        self.assertEqual(self.customer.phone, MOBILE)
+
     def test_customers_me_client_customer_id_ignored(self):
         """A client-supplied customer ID must never override the
         authenticated session's customer."""
@@ -411,53 +557,76 @@ class TestAuthController(HttpCase):
         """The public user must not read authentication sessions through
         ordinary ORM permissions.  The model raises AccessError on any
         direct ORM access."""
-        public_env = api.Environment(
-            self.registry, self.ref('base.user_public'), {})
-        with self.assertRaises(AccessError):
-            public_env['appointment.auth.session'].search([])
+        with self.registry.cursor() as cr:
+            public_env = api.Environment(
+                cr, self.ref('base.public_user'), {})
+            with cr.savepoint():
+                with self.assertRaises(AccessError):
+                    public_env['appointment.auth.session'].search([])
 
     def test_public_user_cannot_read_refresh_token(self):
         """The public user must not read refresh-token generations through
         ordinary ORM permissions."""
-        public_env = api.Environment(
-            self.registry, self.ref('base.user_public'), {})
-        with self.assertRaises(AccessError):
-            public_env['appointment.refresh.token'].search([])
+        with self.registry.cursor() as cr:
+            public_env = api.Environment(
+                cr, self.ref('base.public_user'), {})
+            with cr.savepoint():
+                with self.assertRaises(AccessError):
+                    public_env['appointment.refresh.token'].search([])
 
     def test_public_user_cannot_create_otp_challenge(self):
         """The public user must not create OTP challenges through ordinary
         ORM permissions.  OTP issuance goes through the service layer."""
-        public_env = api.Environment(
-            self.registry, self.ref('base.user_public'), {})
-        with self.assertRaises(AccessError):
-            public_env['appointment.otp.challenge'].create({
-                'mobile_number': MOBILE,
-                'purpose': 'login',
-                'code_hash': 'x' * 64,
-                'state': 'pending',
-            })
+        with self.registry.cursor() as cr:
+            public_env = api.Environment(
+                cr, self.ref('base.public_user'), {})
+            with cr.savepoint():
+                with self.assertRaises(AccessError):
+                    public_env['appointment.otp.challenge'].create({
+                    'mobile_number': MOBILE,
+                    'purpose': 'login',
+                    'code_hash': 'x' * 64,
+                    'state': 'pending',
+                })
+
+    def _commit_session_for_acl(self):
+        """Create one committed session visible to independent cursors."""
+        cr_setup = self.registry.cursor()
+        try:
+            env_setup = api.Environment(cr_setup, SUPERUSER_ID, {})
+            session, _key, _tok = env_setup[
+                'appointment.session.service'].create_session(
+                self.customer,
+                token=env_setup['appointment.auth.session']._INTERNAL_TOKEN)
+            session_id = session.id
+            cr_setup.commit()
+            return session_id
+        finally:
+            cr_setup.close()
 
     def test_public_user_cannot_write_auth_session(self):
         """The public user must not write authentication sessions through
         ordinary ORM permissions."""
-        public_env = api.Environment(
-            self.registry, self.ref('base.user_public'), {})
-        session = self.env['appointment.auth.session'].search([], limit=1)
-        if session:
-            with self.assertRaises(AccessError):
-                public_env['appointment.auth.session'].browse(
-                    session.id).write({'state': 'revoked'})
+        session_id = self._commit_session_for_acl()
+        with self.registry.cursor() as cr:
+            public_env = api.Environment(
+                cr, self.ref('base.public_user'), {})
+            with cr.savepoint():
+                with self.assertRaises(AccessError):
+                    public_env['appointment.auth.session'].browse(
+                        session_id).write({'state': 'revoked'})
 
     def test_public_user_cannot_unlink_auth_session(self):
         """The public user must not delete authentication sessions through
         ordinary ORM permissions.  Sessions are retained as audit evidence."""
-        public_env = api.Environment(
-            self.registry, self.ref('base.user_public'), {})
-        session = self.env['appointment.auth.session'].search([], limit=1)
-        if session:
-            with self.assertRaises(AccessError):
-                public_env['appointment.auth.session'].browse(
-                    session.id).unlink()
+        session_id = self._commit_session_for_acl()
+        with self.registry.cursor() as cr:
+            public_env = api.Environment(
+                cr, self.ref('base.public_user'), {})
+            with cr.savepoint():
+                with self.assertRaises(AccessError):
+                    public_env['appointment.auth.session'].browse(
+                        session_id).unlink()
 
     # ------------------------------------------------------------------
     # Customer isolation
@@ -482,13 +651,16 @@ class TestAuthController(HttpCase):
             session, ttl_seconds=1800, now=self.T0,
             token=self.TOKEN, touch=True)
 
-        # Try to use Customer A's token to access Customer B's session data
-        # through the refresh endpoint — Customer B's refresh token should
-        # not be valid under Customer A's session context.
+        # Customer B's refresh token is valid only for Customer B's session;
+        # an opaque access token is rejected on /api/v1/auth/refresh with 401.
+        resp_bad = self._post('/api/v1/auth/refresh', None,
+                              headers=self._bearer(other_access_token))
+        self.assertEqual(resp_bad.status_code, 401)
+        self.assertEqual(resp_bad.json()['error']['code'],
+                         'INVALID_REFRESH_TOKEN')
+
         resp = self._post('/api/v1/auth/refresh', None,
-                          headers=self._bearer(other_access_token))
-        # The other customer's refresh token is valid for their own session,
-        # but Customer A cannot derive any information about it.
+                          headers=self._bearer(_other_token))
         self.assertEqual(resp.status_code, 200)
         # Verify Customer A's own profile is still Customer A's, not B's.
         resp = self._get('/api/v1/customers/me',

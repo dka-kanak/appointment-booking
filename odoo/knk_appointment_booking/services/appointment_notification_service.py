@@ -146,38 +146,43 @@ class AppointmentNotificationService(models.AbstractModel):
             provider_message_id=provider_message_id, now=now, token=TOKEN)
 
     @api.model
-    def claim_pending_delivery(self, now=None, token=None):
-        """Atomically claim one pending delivery for processing.
+    def claim_pending_delivery(self, now=None, token=None, delivery_id=None,
+                               worker_id=None, lease_seconds=None):
+        """Atomically claim one pending or stale-lease delivery.
 
-        Uses row locks so concurrent workers never claim the same delivery.
-        Returns the delivery record or empty recordset.
+        Uses ``FOR UPDATE SKIP LOCKED`` so concurrent workers never claim the
+        same delivery.  Returns the delivery record or empty recordset.
         """
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        return Delivery._claim_pending_delivery(now=now, token=TOKEN)
+        return Delivery._claim_pending_delivery(
+            now=now, token=TOKEN, delivery_id=delivery_id,
+            worker_id=worker_id, lease_seconds=lease_seconds)
 
     @api.model
     def mark_delivery_sent(self, delivery, provider_message_id, now=None,
-                           token=None):
+                           token=None, expected_owner=None):
         """Mark one delivery as successfully sent."""
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
         return Delivery._mark_sent(
-            delivery, provider_message_id, now=now, token=TOKEN)
+            delivery, provider_message_id, now=now, token=TOKEN,
+            expected_owner=expected_owner)
 
     @api.model
     def mark_delivery_failed(self, delivery, error_code, error_message,
-                             now=None, token=None):
+                             now=None, token=None, expected_owner=None):
         """Mark one delivery attempt as failed.
 
         Returns ``True`` when retries remain, ``False`` when terminally
-        failed.
+        failed or ownership/state guard failed.
         """
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
         return Delivery._mark_failed(
-            delivery, error_code, error_message, now=now, token=TOKEN)
+            delivery, error_code, error_message, now=now, token=TOKEN,
+            expected_owner=expected_owner)
 
     @api.model
     def sanitize_provider_error(self, error):

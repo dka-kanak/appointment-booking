@@ -318,4 +318,8 @@ Semantics: active key issues new v2 tokens (only when issuance is enabled); prev
 
 Deployment: dual v1/v2 verification with v2 issuance disabled; keyring configured separately; v2 issuance enabled only on explicit approval; rollback is not safe after v2 tokens are issued. No production keys are generated or activated; v2 issuance remains disabled by default. Full details: API_SPECIFICATION.md §8.7.
 
+## WP2-E-4-K — Consolidated backend defect remediation (implemented, pending E2 verification)
+
+Source/test corrections from the WP2-E-4-I audit (43F/150E of 626; baseline `BASELINE UNKNOWN`) were implemented on 2026-12-16: controller diagnostic logging, single strict reminder-offset parser (`get_str`/`get_int`, finite-positive-unique-descending) with identical settings constraint, cron XML-ID/index fixes, `_create_generation` hash argument, booking-service phantom-token removal, business/service DTO field corrections, AES-GCM key-length validation with controlled `DeviceTokenError` → HTTP 500, error-envelope `meta` (API_SPEC §1.5), and Stage 2/3 test-infrastructure/runtime-parser corrections. Static verification only (compile/XML/`git diff --check`); **no database-backed tests have been run for this change set** — E2 upgrade/test verification requires separate explicit approval with fresh pre/post backups. Do not record WP2-E-4-K as test-passed until a runner confirms it.
+
 *End of plan. No implementation starts until Stage 1 approval.*

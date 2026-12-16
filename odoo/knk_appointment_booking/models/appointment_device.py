@@ -55,11 +55,11 @@ def _device_encryption_key():
         raise DeviceTokenError(
             'Device token encryption is not configured: '
             'KNK_ABOOK_DEVICE_TOKEN_SECRET is missing.')
-    key = raw.strip()
-    if len(key.encode('utf-8')) < DEVICE_TOKEN_MIN_KEY_BYTES:
+    key_bytes = raw.strip().encode('utf-8')
+    if len(key_bytes) not in (16, 24, 32):
         raise DeviceTokenError(
-            'Device token encryption key is too weak.')
-    return key.encode('utf-8')
+            'Device token encryption key has an invalid length.')
+    return key_bytes
 
 
 def encrypt_device_token(raw_token):

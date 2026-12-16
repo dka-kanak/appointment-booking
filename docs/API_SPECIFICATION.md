@@ -54,13 +54,14 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 
 ```json
 {
-  "error": { "code": "SLOT_UNAVAILABLE", "message": "This time slot is no longer available.", "details": {}, "request_id": "<opaque-request-id>" }
+  "error": { "code": "SLOT_UNAVAILABLE", "message": "This time slot is no longer available.", "details": {}, "request_id": "<opaque-request-id>" },
+  "meta": { "request_id": "<opaque-request-id>" }
 }
 ```
 
 - `error.code` is a stable machine-readable string; clients key logic off it, never off `error.message`.
 - `error.details` (optional): `{ "fields": { "<field>": "<reason>" } }`.
-- `error.request_id` mirrors `meta.request_id` and the `X-Request-ID` HTTP header.
+- `error.request_id`, `meta.request_id`, and the `X-Request-ID` HTTP header all carry the same opaque request ID.
 - No `success: false` wrapper; no stack traces, SQL, or internal exception details.
 
 ### 1.6 HTTP status codes and stable error codes
@@ -83,6 +84,7 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 | 422 | `PAYMENT_REQUIRED` | Booking needs payment before confirmation (PRD §6) |
 | 422 | `PAYMENT_NOT_VERIFIABLE` | Server-side provider verification failed (§7) |
 | 429 | `RATE_LIMITED` | Rate limit exceeded; `Retry-After` header set |
+| 503 | `AUTH_NOT_CONFIGURED` | Authentication secret/keyring not configured on the deployment (fail closed; no secret material exposed) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error; never expose stack traces/SQL |
 
 **Existence-hiding rule (applies everywhere, incl. §§5, 8):** if the caller is authenticated but the target belongs to another customer or another business, return `404` (`NOT_FOUND`/`BOOKING_NOT_FOUND`) — indistinguishable from missing. Return `403` only when the resource is the caller's own (or public) and the *action* is not permitted. Policy blocks on the caller's own booking (cancellation deadline, reschedule rules) use their specific `422` codes (§§5.8–5.9), not `403`. `409 SLOT_UNAVAILABLE` is reserved for booking-create/reschedule races (§§5.4, 5.9); availability *queries* never return `409` (§5.3).
@@ -453,6 +455,7 @@ Notification **business logic is platform-independent** (PRD §8.2, clarified St
 
 `platform` ∈ `ios` (Phase 1) — `android` accepted only when Mobile Rollout Phase 2 ships (**PROPOSAL:** reject unknown platforms with `422` until then).
 - **Response (201):** `{ "data": { "device_id": 7, "platform": "ios" }, "meta": { "request_id": "<opaque-request-id>" } }`.
+- **Errors:** `401 INVALID_ACCESS_TOKEN`, `409 DEVICE_TOKEN_CONFLICT` (token already registered to another customer; ownership is never transferred), `422 VALIDATION_ERROR`, `500 INTERNAL_ERROR` (encryption not configured — fail closed, §6.6).
 - **Business rules:** One token per device record; re-registering the same token for the same customer updates the record (no duplicates). Token stored server-side only for delivery; never logged in plaintext (§8).
 
 ### 6.2 `PUT /devices/{device_id}` — Update device token / metadata

@@ -19,7 +19,8 @@ Security properties:
 * a token hash is globally unique and belongs to only one customer.
 """
 
-from odoo import api, fields, models
+from odoo import _, api, fields, models
+from odoo.exceptions import ValidationError
 
 from ..models.appointment_device import (
     DEVICE_TOKEN_ENV, encrypt_device_token, hash_device_token,
@@ -59,10 +60,19 @@ class AppointmentDeviceService(models.AbstractModel):
         # Validate the encryption key is available before accepting a token.
         _device_encryption_key()
 
-        device, created = Device._create_device(
-            customer, platform, raw_token,
-            device_name=device_name, app_version=app_version,
-            now=now, token=TOKEN)
+        try:
+            device, created = Device._create_device(
+                customer, platform, raw_token,
+                device_name=device_name, app_version=app_version,
+                now=now, token=TOKEN)
+        except ValidationError as exc:
+            if 'already registered to another customer' in str(exc):
+                raise DeviceServiceError(
+                    'DEVICE_TOKEN_CONFLICT',
+                    _('This device is already registered to another customer.'),
+                    http_status=409,
+                ) from exc
+            raise
         return device, created, raw_token
 
     # ------------------------------------------------------------------
@@ -184,7 +194,8 @@ class AppointmentDeviceService(models.AbstractModel):
 class DeviceServiceError(Exception):
     """Stable domain error for device operations."""
 
-    def __init__(self, code, message):
+    def __init__(self, code, message, http_status=None):
         super().__init__(message)
         self.code = code
         self.message = message
+        self.http_status = http_status

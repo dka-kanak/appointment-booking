@@ -374,12 +374,13 @@ def get_legacy_v1_secret(env=None, keyring=None):
 def secret_for_kid(kid, env=None, keyring=None):
     """Return the key material for one kid, or ``None`` when unavailable.
 
-    ``kid=None`` resolves the legacy v1 secret.  Disabled or unknown kids
-    resolve to ``None`` so verification fails closed.
+    ``kid`` unset (``None``, Odoo Char ``False``, or ``''``) resolves the
+    legacy v1 secret.  Disabled or unknown non-empty kids resolve to ``None``
+    so verification fails closed.
     """
     if keyring is None:
         keyring = load_keyring()
-    if kid is None:
+    if kid is None or kid is False or kid == '':
         return get_legacy_v1_secret(env=env, keyring=keyring)
     if kid in get_disabled_kids():
         return None

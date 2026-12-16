@@ -193,7 +193,8 @@ class TestAppointmentKeyring(TransactionCase):
     def test_legacy_fallback_when_keyring_empty(self):
         self.env['ir.config_parameter'].sudo().set_str(
             AUTH_SECRET_PARAM, LEGACY_SECRET)
-        with patch.dict('os.environ', {}, clear=False):
+        with patch.dict('os.environ', {'KNK_ABOOK_AUTH_SECRET': ''},
+                         clear=False):
             secret = get_legacy_v1_secret(env=self.env)
         self.assertIn(secret, (LEGACY_SECRET, LEGACY_SECRET.encode('utf-8')))
 

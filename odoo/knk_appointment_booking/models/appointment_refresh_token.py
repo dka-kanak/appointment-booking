@@ -154,7 +154,7 @@ class AppointmentRefreshToken(models.Model):
             'token_hash': token_hash,
             'issued_at': issued_at,
         }
-        if kid is not None:
+        if kid:
             values['kid'] = kid
         return super().create(values)
 
@@ -334,7 +334,7 @@ class AppointmentRefreshToken(models.Model):
             return None
         if secret is None:
             return None
-        if row.kid is None:
+        if not row.kid:
             return build_refresh_token(secret, session_key, row.generation)
         return build_refresh_token_v2(
             secret, row.kid, session_key, row.generation)

@@ -132,9 +132,15 @@ class AppointmentOtPService(models.AbstractModel):
         the next run.
         """
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        created_at = fields.Datetime.to_datetime(challenge.created_at) \
+            if challenge.created_at else now
+        # expires_at must stay > created_at (DB constraint) yet be already
+        # due for cleanup: use now when it is strictly after creation.
+        expires_at = now if now > created_at else \
+            created_at + timedelta(seconds=1)
         challenge._write_internal({
             'state': 'locked',
-            'expires_at': now,
+            'expires_at': expires_at,
         }, token=token)
 
     @api.model
@@ -173,6 +179,12 @@ class AppointmentOtPService(models.AbstractModel):
                     'RATE_LIMITED',
                     _('Too many requests. Please try again later.'),
                     http_status=429,
+                ) from exc
+            if 'Please wait before requesting another OTP' in str(exc):
+                raise OtpServiceError(
+                    'RATE_LIMITED',
+                    _('Please wait before requesting another OTP.'),
+                    http_status=429, retry_after=Otp.COOLDOWN_SECONDS,
                 ) from exc
             raise
 

@@ -5,7 +5,7 @@
 Provides:
 
 * Consistent success envelope ``{data, meta}``.
-* Consistent error envelope ``{error: {code, message, details, request_id}}``.
+* Consistent error envelope ``{error: {code, message, details, request_id}, meta}``.
 * Request ID generation and propagation to body, meta and
   ``X-Request-ID`` response header.
 * Bearer access-token resolution through ``appointment.session.service``.
@@ -19,11 +19,16 @@ Never log credentials, OTPs, raw access tokens, refresh tokens or signing
 secrets.
 """
 
+import logging
 import secrets
 
 from odoo import http
 from odoo.http import request
 from odoo.exceptions import AccessError, ValidationError
+
+from ..services.auth_security import AuthKeyringError, AuthSecurityError
+
+_logger = logging.getLogger(__name__)
 
 
 class APIError(Exception):
@@ -37,6 +42,19 @@ class APIError(Exception):
         self.http_status = http_status
         self.details = details or {}
         self.retry_after = retry_after
+
+
+def log_unexpected_exception(exc=None, request_id=None, context=None):
+    """Log an unexpected exception with traceback and request ID.
+
+    Safe to call from an ``except`` block: ``logger.exception`` captures the
+    active traceback. Exception type/message text is never interpolated into
+    the log message by this helper, and callers must never pass tokens,
+    secrets, OTPs or credentials as arguments.
+    """
+    _logger.exception(
+        'Unhandled API exception request_id=%s context=%s',
+        request_id, context or 'api')
 
 
 def generate_request_id():
@@ -54,13 +72,13 @@ def success_response(data, request_id, status=200, extra_headers=None):
 
 def error_response(code, message, request_id, status=400, details=None,
                    retry_after=None, extra_headers=None):
-    """Build an ``{error: {code, message, details, request_id}}`` response."""
+    """Build ``{error: {code, message, details, request_id}, meta}``."""
     body = {'error': {
         'code': code,
         'message': message,
         'details': details or {},
         'request_id': request_id,
-    }}
+    }, 'meta': {'request_id': request_id}}
     headers = dict(extra_headers or {})
     headers['X-Request-ID'] = request_id
     if retry_after:
@@ -181,8 +199,24 @@ def map_service_error(exc, request_id):
                               status=exc.http_status,
                               details=exc.details,
                               retry_after=exc.retry_after)
+    if isinstance(exc, (AuthSecurityError, AuthKeyringError)):
+        # Missing/weak auth configuration: fail closed as a deployment
+        # problem (503), never as customer error. No internals exposed.
+        log_unexpected_exception(exc, request_id, 'auth_not_configured')
+        return error_response('AUTH_NOT_CONFIGURED',
+                              'Authentication is not configured.',
+                              request_id, status=503)
     if isinstance(exc, (AccessError, ValidationError)):
         return error_response('INVALID_REQUEST', str(exc), request_id,
                               status=400)
+    # Domain service errors (OtpServiceError, BookingServiceError,
+    # DeviceServiceError, ...) carry a stable code/message contract.
+    code = getattr(exc, 'code', None)
+    message = getattr(exc, 'message', None)
+    if code and message:
+        status = getattr(exc, 'http_status', None) or 400
+        return error_response(code, message, request_id, status=status,
+                              retry_after=getattr(exc, 'retry_after', None))
+    log_unexpected_exception(exc, request_id, 'map_service_error')
     return error_response('INTERNAL_ERROR', 'An unexpected error occurred.',
                           request_id, status=500)

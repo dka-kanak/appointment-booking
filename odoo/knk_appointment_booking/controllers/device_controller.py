@@ -20,11 +20,15 @@ hash, ciphertext or encryption metadata is ever returned or logged.
 from odoo import http
 from odoo.http import request
 
+from ..models.appointment_device import DeviceTokenError
+
 from ..services.appointment_device_service import (
     AppointmentDeviceService, DeviceServiceError)
 from .api_base import (APIError, error_response, generate_request_id,
                        map_service_error, parse_json_body,
-                       require_access_token, success_response)
+                       reject_unsupported_params, require_access_token,
+                       success_response)
+from .api_base import log_unexpected_exception
 
 # Phase 1 accepts iOS only; Android is reserved for Phase 2.
 ALLOWED_PLATFORMS = {'ios'}
@@ -111,9 +115,18 @@ class DeviceController(http.Controller):
                 'platform': device.platform,
                 'registered': created,
             }, request_id, status=201 if created else 200)
+        except DeviceServiceError as exc:
+            return map_service_error(exc, request_id)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except DeviceTokenError as exc:
+            log_unexpected_exception(
+                exc, request_id, 'device_token_configuration')
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id, 'device_controller')
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -181,7 +194,14 @@ class DeviceController(http.Controller):
                                     status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except DeviceTokenError as exc:
+            log_unexpected_exception(
+                exc, request_id, 'device_token_configuration')
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id, 'device_controller')
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -216,7 +236,14 @@ class DeviceController(http.Controller):
             return success_response({}, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except DeviceTokenError as exc:
+            log_unexpected_exception(
+                exc, request_id, 'device_token_configuration')
+            return map_service_error(
+                APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
+                         http_status=500), request_id)
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id, 'device_controller')
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)

@@ -19,9 +19,10 @@ Security properties:
 """
 
 import logging
-from datetime import timedelta
+import math
+from datetime import datetime, timedelta
 
-from odoo import api, fields, models
+from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 
 from ..models.appointment_device import (
@@ -35,6 +36,8 @@ _logger = logging.getLogger(__name__)
 class AppointmentNotificationDeliveryService(models.AbstractModel):
     _name = 'appointment.notification.delivery.service'
     _description = 'Appointment Notification Delivery Service'
+
+    DEFAULT_DELIVERY_BATCH_SIZE = 20
 
     @api.model
     def _notification_model(self):
@@ -54,17 +57,17 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
 
     @api.model
     def _get_delivery_max_attempts(self):
-        return int(self.env['ir.config_parameter'].sudo().get_param(
+        return int(self.env['ir.config_parameter'].sudo().get_int(
             'knk_appointment_booking.delivery_max_attempts', default=5))
 
     @api.model
     def _get_delivery_max_backoff(self):
-        return int(self.env['ir.config_parameter'].sudo().get_param(
+        return int(self.env['ir.config_parameter'].sudo().get_int(
             'knk_appointment_booking.delivery_max_backoff_seconds', default=3600))
 
     @api.model
     def _get_reminder_offsets(self):
-        raw = self.env['ir.config_parameter'].sudo().get_param(
+        raw = self.env['ir.config_parameter'].sudo().get_str(
             'knk_appointment_booking.reminder_offset_hours', default='24,2,0.5')
         parts = raw.split(',')
         offsets = []
@@ -78,6 +81,9 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             except ValueError:
                 raise ValidationError(
                     _('Reminder offset "%s" is not a valid number.') % stripped)
+            if not math.isfinite(val):
+                raise ValidationError(
+                    _('Reminder offset "%s" must be a finite number.') % stripped)
             if val <= 0:
                 raise ValidationError(
                     _('Reminder offset "%s" must be positive.') % stripped)
@@ -107,39 +113,45 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
     # ------------------------------------------------------------------
 
     @api.model
-    def claim_pending_delivery(self, now=None, token=None):
-        """Atomically claim one pending delivery for processing.
+    def claim_pending_delivery(self, now=None, token=None, delivery_id=None,
+                               worker_id=None, lease_seconds=None):
+        """Atomically claim one pending or stale-lease delivery.
 
-        Uses row locks so concurrent workers never claim the same delivery.
+        Uses ``FOR UPDATE SKIP LOCKED`` and transitions the claimed row to
+        ``processing`` with persisted lease ownership.
         Returns the delivery record or empty recordset.
         """
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        return Delivery._claim_pending_delivery(now=now, token=TOKEN)
+        return Delivery._claim_pending_delivery(
+            now=now, token=TOKEN, delivery_id=delivery_id,
+            worker_id=worker_id, lease_seconds=lease_seconds)
 
     @api.model
     def mark_delivery_sent(self, delivery, provider_message_id, now=None,
-                           token=None):
+                           token=None, expected_owner=None):
         """Mark one delivery as successfully sent."""
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         return Delivery._mark_sent(
-            delivery, provider_message_id, now=now, token=TOKEN)
+            delivery, provider_message_id, now=now, token=TOKEN,
+            expected_owner=expected_owner)
 
     @api.model
     def mark_delivery_failed(self, delivery, error_code, error_message,
-                             now=None, token=None):
+                             now=None, token=None, expected_owner=None):
         """Mark one delivery attempt as failed.
 
         Returns ``True`` when retries remain, ``False`` when terminally
-        failed.
+        failed or ownership/state guard failed.
         """
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
         return Delivery._mark_failed(
-            delivery, error_code, error_message, now=now, token=TOKEN)
+            delivery, error_code, error_message, now=now, token=TOKEN,
+            expected_owner=expected_owner)
 
     @api.model
     def sanitize_provider_error(self, error):
@@ -152,6 +164,17 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
     # ------------------------------------------------------------------
 
     @api.model
+    def _evaluate_push_delivery(self, device_active, device_token_hash,
+                                provider_message_id=None):
+        """Pure mock-transport evaluation without holding DB locks."""
+        if not device_active:
+            return False, None
+        if not device_token_hash or device_token_hash.startswith('00'):
+            return False, None
+        pm_id = provider_message_id or 'mock-%s' % device_token_hash[:12]
+        return True, pm_id
+
+    @api.model
     def mock_send_push(self, device, title, body,
                        provider_message_id=None, now=None, token=None):
         """Mock APNs push send for testing.  No live provider is called.
@@ -160,17 +183,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         when the device token hash starts with ``00`` (simulating an invalid
         token) to exercise the invalid-token deactivation path.
         """
-        Device = self._device_model()
-        TOKEN = Device._INTERNAL_TOKEN
         device.ensure_one()
-        now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        if not device.active:
-            return False, None
-        # Simulate invalid token: device_token_hash starting with '00'
-        if device.device_token_hash.startswith('00'):
-            return False, None
-        pm_id = provider_message_id or 'mock-%s' % device.device_token_hash[:12]
-        return True, pm_id
+        return self._evaluate_push_delivery(
+            device.active, device.device_token_hash,
+            provider_message_id=provider_message_id)
 
     # ------------------------------------------------------------------
     # Booking event integration (transactional outbox)
@@ -201,11 +217,11 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('booking_created', booking.id),
             now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
         # Push delivery record (pending; processed by outbox worker)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'push', provider='apns',
             provider_message_id=None, now=now, token=TOKEN)
         return notification
@@ -227,10 +243,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('booking_confirmed', booking.id),
             now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'push', provider='apns',
             provider_message_id=None, now=now, token=TOKEN)
         return notification
@@ -254,10 +270,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('rescheduled', booking.id),
             now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'push', provider='apns',
             provider_message_id=None, now=now, token=TOKEN)
         return notification
@@ -279,10 +295,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('cancelled', booking.id),
             now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'push', provider='apns',
             provider_message_id=None, now=now, token=TOKEN)
         return notification
@@ -304,10 +320,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('booking_rejected', booking.id),
             now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
-        self.create_delivery(
+        self._create_delivery(
             notification, 'push', provider='apns',
             provider_message_id=None, now=now, token=TOKEN)
         return notification
@@ -315,27 +331,6 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
     # ------------------------------------------------------------------
     # Reminder processing
     # ------------------------------------------------------------------
-
-    @api.model
-    def _get_reminder_offsets(self):
-        raw = self.env['ir.config_parameter'].sudo().get_param(
-            'knk_appointment_booking.reminder_offset_hours', default='24,2,0.5')
-        parts = [p.strip() for p in raw.split(',') if p.strip()]
-        offsets = []
-        for p in parts:
-            try:
-                offsets.append(float(p))
-            except ValueError:
-                raise ValidationError(
-                    _('Reminder offset "%s" is not a valid number.') % p)
-        if not offsets:
-            raise ValidationError(_('Reminder offsets must not be empty.'))
-        if len(offsets) != len(set(offsets)):
-            raise ValidationError(_('Reminder offsets must be unique.'))
-        if offsets != sorted(offsets, reverse=True):
-            raise ValidationError(
-                _('Reminder offsets must be in descending order.'))
-        return offsets
 
     @api.model
     def process_reminders(self, now=None, token=None):
@@ -365,11 +360,12 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         for booking in bookings:
             if not booking.appointment_date:
                 continue
-            # Only remind for future appointments.
-            appt_dt = fields.Datetime.to_datetime(
-                fields.Datetime.to_string(
-                    booking.appointment_date) + ' ' +
-                str(booking.start_datetime).split(' ')[1])
+            # Only remind for future appointments. ``start_datetime``
+            # is stored as a UTC instant; reminder offsets are elapsed
+            # hours before that instant, and ``now`` is UTC-naive (the
+            # cron passes fields.Datetime.now()). The business-local
+            # appointment_date is display/check data only.
+            appt_dt = fields.Datetime.to_datetime(booking.start_datetime)
             if appt_dt <= now:
                 continue
             for offset_hours in offsets:
@@ -395,28 +391,27 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         return created
 
     @api.model
-    def process_due_deliveries(self, now=None, token=None):
-        """Claim and process one pending delivery.
+    def _process_one_in_current_tx(self, now, worker_id=None,
+                                   lease_seconds=None):
+        """Claim and finalize one delivery within the caller's transaction.
 
-        Returns the delivery record processed, or empty recordset.  This is
-        designed to be called repeatedly by a bounded cron worker.
-
-        Uses the mock transport for push delivery.  Invalid tokens
-        deactivate the affected device; transient failures are retried;
-        permanent failures are terminal.
+        Used inside single-transaction tests where fixtures are uncommitted
+        on ``self.env.cr``.  Still exercises ``_claim_pending_delivery``
+        (``processing`` + lease) and ``expected_owner`` verification.
         """
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
-        now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        delivery = Delivery._claim_pending_delivery(now=now, token=TOKEN)
+        Device = self._device_model()
+        delivery = Delivery._claim_pending_delivery(
+            now=now, token=TOKEN, worker_id=worker_id,
+            lease_seconds=lease_seconds)
         if not delivery:
-            return self.env['appointment.notification.delivery']
+            return False
 
+        owner = delivery.claimed_by
         notification = delivery.notification_id
         device = None
         if delivery.channel == 'push':
-            # Find an active device for the notification's customer.
-            Device = self._device_model()
             device = Device.search([
                 ('customer_id', '=', notification.customer_id.id),
                 ('active', '=', True),
@@ -430,38 +425,168 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
                     provider_message_id=delivery.provider_message_id,
                     now=now, token=TOKEN)
                 if sent:
-                    self.mark_delivery_sent(
-                        delivery, pm_id, now=now, token=TOKEN)
-                    if not notification.sent_at:
+                    applied = self.mark_delivery_sent(
+                        delivery, pm_id, now=now, token=TOKEN,
+                        expected_owner=owner)
+                    if applied and not notification.sent_at:
                         notification._write_internal({
                             'sent_at': now,
-                        }, token=TOKEN)
-                    return delivery
+                        }, token=notification._INTERNAL_TOKEN)
                 else:
-                    # Invalid token: deactivate device, mark delivery failed.
-                    if device.device_token_hash.startswith('00'):
+                    applied, _retries = Delivery._mark_failed_with_status(
+                        delivery, 'invalid_token', _('Invalid push token.'),
+                        now=now, token=TOKEN, expected_owner=owner)
+                    if applied and device.device_token_hash.startswith('00'):
                         device._write_internal({
                             'active': False,
                             'revoked_at': now,
                             'revoke_reason': 'invalid_token',
-                        }, token=TOKEN)
-                    self.mark_delivery_failed(
-                        delivery, 'invalid_token',
-                        _('Invalid push token.'),
-                        now=now, token=TOKEN)
-                    return delivery
+                        }, token=Device._INTERNAL_TOKEN)
             else:
-                # In-app delivery: mark sent immediately.
-                self.mark_delivery_sent(
-                    delivery, 'in-app-%s' % delivery.id, now=now, token=TOKEN)
-                if not notification.sent_at:
+                applied = self.mark_delivery_sent(
+                    delivery, 'in-app-%s' % delivery.id, now=now, token=TOKEN,
+                    expected_owner=owner)
+                if applied and not notification.sent_at:
                     notification._write_internal({
                         'sent_at': now,
-                    }, token=TOKEN)
-                return delivery
+                    }, token=notification._INTERNAL_TOKEN)
         except Exception:
-            # Any unexpected error: mark failed with sanitized error.
             code, message = self.sanitize_provider_error(None)
-            self.mark_delivery_failed(
-                delivery, code, message, now=now, token=TOKEN)
-            return delivery
+            Delivery._mark_failed_with_status(
+                delivery, code, message, now=now, token=TOKEN,
+                expected_owner=owner)
+        return delivery.id
+
+    @api.model
+    def _process_one_detached(self, now, worker_id=None, lease_seconds=None):
+        """Two-phase claim -> transport -> finalize across detached cursors.
+
+        Phase 1 claims and commits the ``processing`` lease so no DB row lock
+        is held during provider I/O.  Phase 2 executes transport outside any
+        DB transaction.  Phase 3 opens a fresh cursor and finalizes only if
+        ``claimed_by`` still matches ``owner``.
+        """
+        registry = self.env.registry
+        uid = self.env.uid
+
+        # Phase 1: Claim and commit lease.
+        payload = None
+        with registry.cursor() as cr_claim:
+            env_claim = api.Environment(cr_claim, uid, {})
+            Delivery = env_claim['appointment.notification.delivery']
+            Device = env_claim['appointment.device']
+            delivery = Delivery._claim_pending_delivery(
+                now=now, token=Delivery._INTERNAL_TOKEN,
+                worker_id=worker_id, lease_seconds=lease_seconds)
+            if not delivery:
+                return False
+            notification = delivery.notification_id
+            device_id = None
+            device_active = False
+            device_hash = None
+            if delivery.channel == 'push':
+                device = Device.search([
+                    ('customer_id', '=', notification.customer_id.id),
+                    ('active', '=', True),
+                    ('platform', '=', 'ios'),
+                ], limit=1)
+                if device:
+                    device_id = device.id
+                    device_active = bool(device.active)
+                    device_hash = device.device_token_hash
+            payload = {
+                'delivery_id': delivery.id,
+                'owner': delivery.claimed_by,
+                'channel': delivery.channel,
+                'provider_message_id': delivery.provider_message_id,
+                'notification_id': notification.id,
+                'device_id': device_id,
+                'device_active': device_active,
+                'device_hash': device_hash,
+            }
+            cr_claim.commit()
+
+        # Phase 2: Transport outside any DB lock/transaction.
+        try:
+            if payload['channel'] == 'push' and payload['device_id']:
+                sent, pm_id = self._evaluate_push_delivery(
+                    payload['device_active'], payload['device_hash'],
+                    provider_message_id=payload['provider_message_id'])
+                outcome = ('sent', pm_id) if sent else (
+                    'failed', 'invalid_token', _('Invalid push token.'))
+            else:
+                outcome = ('sent', 'in-app-%s' % payload['delivery_id'])
+        except Exception:
+            code, message = self.sanitize_provider_error(None)
+            outcome = ('failed', code, message)
+
+        # Phase 3: Finalize in a fresh cursor with ownership verification.
+        with registry.cursor() as cr_fin:
+            env_fin = api.Environment(cr_fin, uid, {})
+            Delivery = env_fin['appointment.notification.delivery']
+            Notification = env_fin['appointment.notification']
+            Device = env_fin['appointment.device']
+            delivery = Delivery.browse(payload['delivery_id'])
+            notification = Notification.browse(payload['notification_id'])
+            if outcome[0] == 'sent':
+                applied = Delivery._mark_sent(
+                    delivery, outcome[1], now=now,
+                    token=Delivery._INTERNAL_TOKEN,
+                    expected_owner=payload['owner'])
+                if applied and notification.exists() and not notification.sent_at:
+                    notification._write_internal({
+                        'sent_at': now,
+                    }, token=Notification._INTERNAL_TOKEN)
+            else:
+                applied, _retries = Delivery._mark_failed_with_status(
+                    delivery, outcome[1], outcome[2], now=now,
+                    token=Delivery._INTERNAL_TOKEN,
+                    expected_owner=payload['owner'])
+                if applied and payload['device_id'] and (
+                        payload['device_hash'] or '').startswith('00'):
+                    device = Device.browse(payload['device_id'])
+                    if device.exists():
+                        device._write_internal({
+                            'active': False,
+                            'revoked_at': now,
+                            'revoke_reason': 'invalid_token',
+                        }, token=Device._INTERNAL_TOKEN)
+            cr_fin.commit()
+
+        return payload['delivery_id']
+
+    @api.model
+    def process_due_deliveries(self, now=None, token=None, batch_size=None,
+                               worker_id=None, lease_seconds=None,
+                               use_independent_tx=None):
+        """Claim and process a bounded batch of due pending/expired deliveries.
+
+        Uses two-phase detached transactions outside test mode (or when
+        ``use_independent_tx=True``) so DB locks are never held across
+        transport calls.  Inside uncommitted test transactions
+        (``in_test_mode()`` with ``use_independent_tx`` unset), runs in the
+        caller's transaction while still enforcing ``processing`` leases and
+        ``expected_owner`` finalization guards.
+        """
+        Delivery = self._delivery_model()
+        now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        limit = max(1, min(int(
+            self.DEFAULT_DELIVERY_BATCH_SIZE
+            if batch_size is None else batch_size), 100))
+        detached = (
+            (not self.env.registry.in_test_mode())
+            if use_independent_tx is None else bool(use_independent_tx)
+        )
+
+        processed_ids = []
+        for _ in range(limit):
+            if detached:
+                did = self._process_one_detached(
+                    now, worker_id=worker_id, lease_seconds=lease_seconds)
+            else:
+                did = self._process_one_in_current_tx(
+                    now, worker_id=worker_id, lease_seconds=lease_seconds)
+            if not did:
+                break
+            processed_ids.append(did)
+        return Delivery.browse(processed_ids)

@@ -9,6 +9,7 @@ by the corresponding service models.
 """
 
 import logging
+import math
 from odoo import api, fields, models, _
 from odoo.exceptions import ValidationError
 
@@ -66,8 +67,10 @@ class ResConfigSettings(models.TransientModel):
     @api.constrains('reminder_offset_hours')
     def _check_reminder_offsets(self):
         for record in self:
-            if not record.reminder_offset_hours:
-                continue
+            if not record.reminder_offset_hours or \
+                    not record.reminder_offset_hours.strip():
+                raise ValidationError(
+                    _('Reminder offsets must not be empty.'))
             parts = [p.strip() for p in record.reminder_offset_hours.split(',')]
             if not parts or any(not p for p in parts):
                 raise ValidationError(
@@ -79,6 +82,9 @@ class ResConfigSettings(models.TransientModel):
                 except ValueError:
                     raise ValidationError(
                         _('Reminder offset "%s" is not a valid number.') % p)
+                if not math.isfinite(val):
+                    raise ValidationError(
+                        _('Reminder offsets must be finite (got %s).') % p)
                 if val <= 0:
                     raise ValidationError(
                         _('Reminder offsets must be positive (got %s).') % p)
@@ -140,27 +146,22 @@ class ResConfigSettings(models.TransientModel):
         avoids unnecessary writes.
         """
         IrCron = self.env['ir.cron'].sudo()
-        IrModelData = self.env['ir.model.data']
 
         cron_specs = [
-            ('appointment_booking', 'ir_cron_process_notification_reminders',
+            ('knk_appointment_booking.ir_cron_process_notification_reminders',
              'reminder_cron_interval_minutes'),
-            ('appointment_booking', 'ir_cron_process_notification_deliveries',
+            ('knk_appointment_booking.ir_cron_process_notification_deliveries',
              'delivery_cron_interval_minutes'),
         ]
 
-        for module, xml_id, field_name in cron_specs:
-            try:
-                record = IrModelData._xmlid_lookup(
-                    '%s.%s' % (module, xml_id))[1][1]
-            except ValueError:
-                # Cron record does not exist; log a warning rather than
-                # failing the settings save.
+        for xml_id, field_name in cron_specs:
+            cron = self.env.ref(xml_id, raise_if_not_found=False)
+            if not cron:
                 _logger.warning(
-                    'Cannot update cron interval for %s.%s: XML id '
-                    'not found.', module, xml_id)
+                    'Cannot update cron interval for %s: XML id not found.',
+                    xml_id)
                 continue
-            cron = IrCron.browse(record)
+            cron = IrCron.browse(cron.id)
             field_value = getattr(self, field_name)
             if field_value is None:
                 continue

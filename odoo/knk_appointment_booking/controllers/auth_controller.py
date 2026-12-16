@@ -30,9 +30,12 @@ from ..services.auth_security import (
     build_refresh_token, build_refresh_token_v2, get_active_key,
     get_legacy_v1_secret, hash_token, is_v2_issuance_enabled)
 from ..services.appointment_otp_service import OtpServiceError
+from ..services.auth_security import AuthKeyringError, AuthSecurityError
 from .api_base import (APIError, error_response, generate_request_id,
                        map_service_error, parse_json_body,
-                       require_access_token, success_response)
+                       require_access_token, resolve_refresh_token,
+                       success_response)
+from .api_base import log_unexpected_exception
 
 # Access token lifetime: frozen at 30 minutes (1800 seconds), distinct from
 # the 30-day session idle timeout.  Overridden explicitly on every issuance so
@@ -71,11 +74,14 @@ class AuthController(http.Controller):
                     ip_address=ip_address)
             except OtpServiceError as exc:
                 return map_service_error(exc, request_id)
+            except (AuthSecurityError, AuthKeyringError) as exc:
+                return map_service_error(exc, request_id)
             return success_response(
                 {'expires_in_seconds': 300}, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -106,6 +112,8 @@ class AuthController(http.Controller):
                     mobile_number, code, purpose='login')
             except OtpServiceError as exc:
                 return map_service_error(exc, request_id)
+            except (AuthSecurityError, AuthKeyringError) as exc:
+                return map_service_error(exc, request_id)
 
             # Resolve the customer server-side from the verified challenge.
             # A client-supplied customer ID is never accepted as identity.
@@ -118,10 +126,13 @@ class AuthController(http.Controller):
                                    http_status=422)
                 customer = request.env['res.partner'].sudo().create({
                     'name': name.strip(),
-                    'mobile': mobile_number.strip(),
+                    'phone': challenge.mobile_number,
                 })
 
-            SessionService = request.env['appointment.session.service']
+            # Narrow elevation: only the trusted session-creation calls
+            # below run as sudo; identity still comes from the verified
+            # OTP challenge above, never from request data.
+            SessionService = request.env['appointment.session.service'].sudo()
             SessionModel = request.env['appointment.auth.session']
             TOKEN = SessionModel._INTERNAL_TOKEN
             now = fields.Datetime.now()
@@ -135,7 +146,6 @@ class AuthController(http.Controller):
 
             # Build the initial refresh-token generation row (generation 1).
             Refresh = request.env['appointment.refresh.token'].sudo()
-            RT = Refresh._INTERNAL_TOKEN
             if is_v2_issuance_enabled():
                 active = get_active_key()
                 if active is not None:
@@ -154,8 +164,7 @@ class AuthController(http.Controller):
                     secret, session_key, 1)
                 kid = None
             Refresh._create_generation(
-                session, 1, hash_token(refresh_token), now, kid=kid,
-                token=RT)
+                session, 1, hash_token(refresh_token), now, kid=kid)
 
             return success_response({
                 'access_token': access_token,
@@ -171,6 +180,7 @@ class AuthController(http.Controller):
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -221,6 +231,7 @@ class AuthController(http.Controller):
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -242,6 +253,7 @@ class AuthController(http.Controller):
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -265,6 +277,7 @@ class AuthController(http.Controller):
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -283,12 +296,13 @@ class AuthController(http.Controller):
             return success_response({
                 'id': customer.id,
                 'name': customer.name,
-                'mobile_number': customer.mobile or False,
+                'mobile_number': customer.phone or False,
                 'email': customer.email or False,
             }, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -305,6 +319,13 @@ class AuthController(http.Controller):
             session = require_access_token(request_id)
             customer = session.customer_id
             body = parse_json_body()
+            extra_fields = set(body) - UPDATABLE_PROFILE_FIELDS
+            if extra_fields:
+                raise APIError(
+                    'INVALID_REQUEST',
+                    'Unsupported field(s): %s.'
+                    % ', '.join(sorted(extra_fields)),
+                    http_status=422)
             updates = {}
             for field in UPDATABLE_PROFILE_FIELDS:
                 if field in body:
@@ -336,12 +357,13 @@ class AuthController(http.Controller):
             return success_response({
                 'id': customer.id,
                 'name': customer.name,
-                'mobile_number': customer.mobile or False,
+                'mobile_number': customer.phone or False,
                 'email': customer.email or False,
             }, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)

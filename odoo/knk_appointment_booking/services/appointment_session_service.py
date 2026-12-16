@@ -123,7 +123,7 @@ class AppointmentSessionService(models.AbstractModel):
         session.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         ttl_seconds = ttl_seconds or SESSION_IDLE_TIMEOUT_SECONDS
-        return Session._issue_access_token(
+        return session._issue_access_token(
             ttl_seconds, now=now, token=TOKEN, touch=touch)
 
     @api.model
@@ -159,7 +159,7 @@ class AppointmentSessionService(models.AbstractModel):
         TOKEN = Session._INTERNAL_TOKEN
         session.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        return Session._mark_used(now=now, token=TOKEN)
+        return session._mark_used(now=now, token=TOKEN)
 
     # ------------------------------------------------------------------
     # Revocation
@@ -219,7 +219,7 @@ class AppointmentSessionService(models.AbstractModel):
         TOKEN = Session._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         outcome, session, successor = Refresh._consume_refresh(
-            refresh_token, now=now, token=TOKEN)
+            refresh_token, now=now, token=Refresh._INTERNAL_TOKEN)
         if outcome in (Refresh.OUTCOME_ROTATED, Refresh.OUTCOME_GRACE):
             access_token = session._issue_access_token(
                 SESSION_IDLE_TIMEOUT_SECONDS, now=now, token=TOKEN,

@@ -23,6 +23,7 @@ from odoo.http import request
 from .api_base import (APIError, error_response, generate_request_id,
                        paginate_params, reject_unsupported_params,
                        success_response)
+from .api_base import log_unexpected_exception
 
 
 def _business_list_item(business):
@@ -77,7 +78,7 @@ def _business_detail(business):
         'confirmation_mode': business.confirmation_mode or 'manual',
         'booking_instructions': business.booking_instructions or False,
         'cancellation_policy': business.cancellation_policy or False,
-        'rescheduling_policy': business.rescheduling_policy or False,
+        'rescheduling_policy': business.reschedule_policy or False,
         'terms_and_conditions': business.terms_and_conditions or False,
         'privacy_policy': business.privacy_policy or False,
     }
@@ -136,7 +137,8 @@ class BusinessController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)
@@ -164,7 +166,8 @@ class BusinessController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)

@@ -208,9 +208,15 @@ class TestAppointmentStaff(TransactionCase):
 
     def test_admin_access_all_staff(self):
         admin = self.env.ref('base.user_admin')
+        # The E2 database is long-lived and may hold staff from earlier
+        # runs: admin must see this fixture's staff (superset assert),
+        # not exactly this fixture's set.
+        visible_ids = set(self.Staff.with_user(admin).search([]).ids)
+        self.assertTrue(
+            {self.staff_1.id, self.staff_2.id}.issubset(visible_ids))
         self.assertEqual(
-            set(self.Staff.with_user(admin).search([]).ids),
-            {self.staff_1.id, self.staff_2.id})
+            self.staff_1.with_user(admin).read(['name'])[0]['id'],
+            self.staff_1.id)
 
     # --- schedule (resource.calendar reuse) -------------------------------
     def test_staff_working_schedule_with_breaks(self):

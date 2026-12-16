@@ -20,7 +20,7 @@ T0 = datetime(2026, 12, 15, 10, 0, 0)
 MOBILE = '+919876543210'
 DEVICE_TOKEN = 'aaaa' * 32  # 128-char fake push token
 DEVICE_TOKEN_2 = 'bbbb' * 32
-TEST_ENCRYPTION_SECRET = 's' * 48  # 48 chars >= 32 bytes
+TEST_ENCRYPTION_SECRET = 's' * 32  # exactly 32 bytes (AES-256-GCM)
 
 
 class TestDeviceController(HttpCase):

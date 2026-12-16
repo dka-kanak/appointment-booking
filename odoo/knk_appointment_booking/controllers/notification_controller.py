@@ -27,6 +27,7 @@ from .api_base import (APIError, error_response, generate_request_id,
                        map_service_error, paginate_params,
                        parse_json_body, reject_unsupported_params,
                        require_access_token, success_response)
+from .api_base import log_unexpected_exception
 
 # Notification list: default limit 20, maximum 100, offset-based.
 NOTIFICATION_LIST_PARAMS = {'unread_only', 'limit', 'offset'}
@@ -110,7 +111,8 @@ class NotificationController(http.Controller):
             }, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -142,7 +144,8 @@ class NotificationController(http.Controller):
                                     request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -175,7 +178,8 @@ class NotificationController(http.Controller):
                                     request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)
@@ -204,7 +208,8 @@ class NotificationController(http.Controller):
             }, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
                          http_status=500), request_id)

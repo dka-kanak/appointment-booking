@@ -63,7 +63,12 @@ class TestAppointmentAuthSession(TransactionCase):
         found = self.Session._authenticate_access_token(
             access_token, now=T0 + timedelta(seconds=2), token=self.TOKEN)
         self.assertEqual(found.id, session.id)
-        self.assertEqual(found.last_used_at, T0 + timedelta(seconds=2))
+        # Frozen 5-minute activity throttle: no write within 300 seconds.
+        self.assertEqual(found.last_used_at, T0)
+        found.invalidate_recordset()
+        found = self.Session._authenticate_access_token(
+            access_token, now=T0 + timedelta(seconds=301), token=self.TOKEN)
+        self.assertEqual(found.last_used_at, T0 + timedelta(seconds=301))
 
         self.assertFalse(self.Session._authenticate_access_token(
             'not-a-token', now=T0 + timedelta(seconds=3), token=self.TOKEN))

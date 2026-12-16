@@ -31,9 +31,12 @@ class TestPublicReadController(HttpCase):
             cls.env, login='wp2e2_manager',
             groups='knk_appointment_booking.group_appointment_manager')
 
-        cls.now_utc = datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)
-        cls.today = date(2026, 12, 15)
-        cls.test_date = date(2026, 12, 16)  # Wednesday
+        cls.now_utc = datetime.now(UTC)
+        cls.today = cls.now_utc.astimezone(ZoneInfo('Asia/Kolkata')).date()
+        _test_date = cls.today + timedelta(days=1)
+        while _test_date.weekday() >= 5:
+            _test_date += timedelta(days=1)
+        cls.test_date = _test_date
 
         # Active business with Kolkata timezone
         cls.business = cls.Business.create({
@@ -419,15 +422,15 @@ class TestPublicReadController(HttpCase):
 
     def test_availability_slots(self):
         resp = self._get(
-            '/api/v1/availability/slots?business_id=%d&service_id=%d&date=2026-12-16'
-            % (self.business.id, self.service.id))
+            '/api/v1/availability/slots?business_id=%d&service_id=%d&date=%s'
+            % (self.business.id, self.service.id, self.test_date.isoformat()))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         data = body['data']
         self.assertIn('timezone', data)
         self.assertIn('date', data)
         self.assertIn('slots', data)
-        self.assertEqual(data['date'], '2026-12-16')
+        self.assertEqual(data['date'], self.test_date.isoformat())
 
     def test_availability_slots_requires_params(self):
         resp = self._get('/api/v1/availability/slots')
@@ -437,7 +440,7 @@ class TestPublicReadController(HttpCase):
         resp = self._post('/api/v1/availability/validate', {
             'business_id': self.business.id,
             'service_id': self.service.id,
-            'date': '2026-12-16',
+            'date': self.test_date.isoformat(),
             'start_time': '09:00',
         })
         self.assertEqual(resp.status_code, 200)
@@ -454,7 +457,7 @@ class TestPublicReadController(HttpCase):
         resp = self._post('/api/v1/availability/validate', {
             'business_id': self.business.id,
             'service_id': self.service.id,
-            'date': '2026-12-16',
+            'date': self.test_date.isoformat(),
             'start_time': '25:00',
         })
         self.assertEqual(resp.status_code, 422)
@@ -465,7 +468,7 @@ class TestPublicReadController(HttpCase):
         resp = self._post('/api/v1/availability/validate', {
             'business_id': self.business.id,
             'service_id': self.service.id,
-            'date': '2026-12-16',
+            'date': self.test_date.isoformat(),
             'start_time': '09:00',
             'extra_field': 'x',
         })

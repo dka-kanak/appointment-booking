@@ -9,6 +9,7 @@ isolation, idempotency, and booking lifecycle behaviour.
 """
 
 from datetime import UTC, date, datetime, time, timedelta
+from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from odoo.tests.common import HttpCase, new_test_user
@@ -30,8 +31,15 @@ class TestBookingController(HttpCase):
         cls.Partner = cls.env['res.partner']
         cls.Calendar = cls.env['resource.calendar']
         cls.TOKEN = cls.SessionModel._INTERNAL_TOKEN
-        cls.T0 = datetime(2026, 12, 15, 10, 0, 0, tzinfo=UTC)
-        cls.TEST_DATE = date(2026, 12, 16)  # Wednesday
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+        # Dynamic future weekday in the business timezone (Asia/Kolkata),
+        # ~7 days ahead: inside horizon/calendar, never in the past.
+        _today_ist = datetime.now(UTC).astimezone(
+            ZoneInfo('Asia/Kolkata')).date()
+        _test_date = _today_ist + timedelta(days=7)
+        while _test_date.weekday() >= 5:
+            _test_date += timedelta(days=1)
+        cls.TEST_DATE = _test_date
         cls.TEST_START = '10:00'
 
         cls.manager = new_test_user(
@@ -120,6 +128,11 @@ class TestBookingController(HttpCase):
         h = {'Content-Type': 'application/json'}
         if headers:
             h.update(headers)
+        # POST /bookings requires Idempotency-Key (API_SPEC §1.10); send a
+        # fresh key per request unless the test sets one explicitly
+        # (replay/conflict/missing-key tests control it themselves).
+        if path == '/api/v1/bookings' and 'Idempotency-Key' not in h:
+            h['Idempotency-Key'] = 'test-%s' % uuid4().hex
         return self.url_open(path, json=body, headers=h, method='POST')
 
     def _get(self, path, headers=None):
@@ -158,13 +171,17 @@ class TestBookingController(HttpCase):
         self.assertEqual(data['staff_id'], self.staff.id)
         self.assertEqual(data['status'], 'pending_confirmation')
         self.assertEqual(data['payment_status'], 'unpaid')
-        self.assertEqual(data['appointment_date'], '2026-12-16')
-        self.assertEqual(data['currency'], 'INR')
+        self.assertEqual(data['appointment_date'], self.TEST_DATE.isoformat())
+        self.assertEqual(data['currency'], (self.service.currency_id or self.business.currency_id).name)
         self.assertEqual(data['total_amount'], '500.00')
         self.assertIsInstance(data['duration'], int)
         self.assertEqual(data['cancellation_reason'], False)
-        self.assertIn('Z', data['start_datetime'])
-        self.assertIn('Z', data['end_datetime'])
+        self.assertEqual(
+            data['start_datetime'],
+            '%sT04:30:00Z' % self.TEST_DATE.isoformat())
+        self.assertEqual(
+            data['end_datetime'],
+            '%sT05:00:00Z' % self.TEST_DATE.isoformat())
 
     def test_create_booking_missing_fields(self):
         _session, access_token = self._create_access_token()
@@ -267,6 +284,23 @@ class TestBookingController(HttpCase):
         body = resp.json()
         self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
+    def test_create_booking_missing_idempotency_key(self):
+        _session, access_token = self._create_access_token()
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers={**self._bearer(access_token),
+                                   'Idempotency-Key': ''})
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+
+    def test_create_booking_malformed_idempotency_key(self):
+        _session, access_token = self._create_access_token()
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers={**self._bearer(access_token),
+                                   'Idempotency-Key': 'x' * 300})
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+
     def test_create_booking_missing_auth(self):
         resp = self._post('/api/v1/bookings', self._make_booking_payload())
         self.assertEqual(resp.status_code, 401)
@@ -308,7 +342,7 @@ class TestBookingController(HttpCase):
         self.assertEqual(resp1.status_code, 200)
 
         resp2 = self._post('/api/v1/bookings', payload2, headers=headers)
-        self.assertEqual(resp2.status_code, 400)
+        self.assertEqual(resp2.status_code, 409)
         body = resp2.json()
         self.assertEqual(body['error']['code'], 'IDEMPOTENCY_CONFLICT')
 
@@ -355,13 +389,16 @@ class TestBookingController(HttpCase):
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
+        created_booking_id = resp.json()['data']['booking_id']
 
         resp = self._get('/api/v1/bookings', headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         items = body['data']['items']
         self.assertEqual(len(items), 1)
-        self.assertEqual(items[0]['id'], items[0]['booking_id'])
+        self.assertIn('booking_id', items[0])
+        self.assertNotIn('id', items[0])
+        self.assertEqual(items[0]['booking_id'], created_booking_id)
 
     def test_list_bookings_no_cross_customer_leakage(self):
         _session_a, access_token_a = self._create_access_token()
@@ -437,7 +474,7 @@ class TestBookingController(HttpCase):
         data = resp.json()['data']
         self.assertEqual(data['booking_id'], booking_id)
         self.assertEqual(data['status'], 'pending_confirmation')
-        self.assertEqual(data['currency'], 'INR')
+        self.assertEqual(data['currency'], (self.service.currency_id or self.business.currency_id).name)
         self.assertEqual(data['total_amount'], '500.00')
         self.assertNotIn('customer_id', data)  # Internal field not exposed
 
@@ -590,7 +627,7 @@ class TestBookingController(HttpCase):
             headers=self._bearer(access_token))
         self.assertEqual(reschedule_resp.status_code, 200)
         data = reschedule_resp.json()['data']
-        self.assertEqual(data['start_datetime'], '2026-12-16T14:00:00Z')
+        self.assertEqual(data['start_datetime'], '%sT08:30:00Z' % self.TEST_DATE.isoformat())
 
     def test_reschedule_pending_confirmation_booking(self):
         _session, access_token = self._create_access_token()
@@ -614,8 +651,10 @@ class TestBookingController(HttpCase):
             'service_id': self.service.id,
             'staff_id': self.staff.id,
             'customer_id': self.customer.id,
-            'start_datetime': datetime(2026, 12, 16, 10, 0, 0),
-            'end_datetime': datetime(2026, 12, 16, 10, 30, 0),
+            'start_datetime': datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10),
+            'end_datetime': datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10, minutes=30),
             'booking_status': 'draft',
             'payment_status': 'unpaid',
             'booking_timezone': 'Asia/Kolkata',
@@ -654,13 +693,13 @@ class TestBookingController(HttpCase):
             {'appointment_date': self.TEST_DATE.isoformat(),
              'start_time': '20:00'},
             headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 409)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'SLOT_UNAVAILABLE')
 
     def test_reschedule_missing_auth(self):
         resp = self._post('/api/v1/bookings/1/reschedule',
-                          {'appointment_date': '2026-12-16', 'start_time': '10:00'})
+                          {'appointment_date': self.TEST_DATE.isoformat(), 'start_time': '10:00'})
         self.assertEqual(resp.status_code, 401)
 
     def test_reschedule_another_customer_404(self):

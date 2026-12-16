@@ -25,6 +25,7 @@ from odoo.http import request
 from .api_base import (APIError, error_response, generate_request_id,
                        paginate_params, reject_unsupported_params,
                        success_response)
+from .api_base import log_unexpected_exception
 
 
 def _service_item(service):
@@ -62,8 +63,8 @@ def _service_detail(service):
         'buffer_after_minutes': service.buffer_after or 0,
         'slot_interval_minutes': service.slot_interval or 0,
         'advance_payment_type': service.advance_payment_type or 'none',
-        'booking_instructions': service.booking_instructions or False,
-        'cancellation_policy': service.cancellation_policy or False,
+        'booking_instructions': service.business_id.booking_instructions or False,
+        'cancellation_policy': service.business_id.cancellation_policy or False,
         'location': service.location or False,
     })
     return item
@@ -145,7 +146,8 @@ class ServiceController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)
@@ -184,7 +186,8 @@ class ServiceController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)
@@ -218,7 +221,8 @@ class ServiceController(http.Controller):
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
                                   details=exc.details)
-        except Exception:  # pragma: no cover - safety net
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
             return error_response('INTERNAL_ERROR',
                                   'An unexpected error occurred.',
                                   request_id, status=500)

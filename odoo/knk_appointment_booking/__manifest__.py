@@ -1,6 +1,6 @@
 {
     "name": "Appointment & Booking Management",
-    "version": "20.0.1.0.1",
+    "version": "20.0.1.0.2",
     "author": "Kanak",
     "category": "Services/Appointment",
     "summary": "Appointment and booking management backend for Odoo 20 (foundation)",

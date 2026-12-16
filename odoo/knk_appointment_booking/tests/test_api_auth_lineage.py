@@ -243,7 +243,8 @@ class TestAppointmentAuthLineage(TransactionCase):
             cr_c.close()
 
         # Verify lineage survived intact in a fresh cursor.
-        env_check = api.Environment(self.registry.cursor(), SUPERUSER_ID, {})
+        cr_check = self.registry.cursor()
+        env_check = api.Environment(cr_check, SUPERUSER_ID, {})
         try:
             SessionCheck = env_check['appointment.auth.session']
             session_check = SessionCheck.browse(session_id_holder['id'])

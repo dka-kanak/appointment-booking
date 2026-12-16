@@ -11,8 +11,16 @@ rolls back a successful booking.  Delivery state transitions are atomic and
 use row locks so concurrent workers never claim the same pending delivery.
 """
 
+import os
+import secrets
+from datetime import timedelta
+
 from odoo import api, fields, models, _
 from odoo.exceptions import AccessError, ValidationError
+
+
+VALID_CHANNELS = {'in_app', 'push', 'email'}
+VALID_PROVIDERS = {'apns', 'fcm', 'smtp'}
 
 
 class AppointmentNotificationDelivery(models.Model):
@@ -22,10 +30,11 @@ class AppointmentNotificationDelivery(models.Model):
     _rec_name = None
 
     _INTERNAL_TOKEN = object()
+    DEFAULT_CLAIM_LEASE_SECONDS = 300
 
-    _delivery_key_uniq = models.UniqueIndex(
-        '(notification_id, channel, provider_message_id)',
-        "The same delivery must not be recorded twice for one channel.")
+    _notification_channel_uniq = models.UniqueIndex(
+        '(notification_id, channel)',
+        "At most one delivery record may exist per notification and channel.")
 
     notification_id = fields.Many2one(
         'appointment.notification', required=True, index=True,
@@ -43,17 +52,28 @@ class AppointmentNotificationDelivery(models.Model):
         help="External provider, if any. In-app deliveries have no provider.")
     delivery_state = fields.Selection(
         [('pending', 'Pending'),
+         ('processing', 'Processing'),
          ('sent', 'Sent'),
          ('failed', 'Failed'),
          ('delivered', 'Delivered')],
         required=True, default='pending', index=True, copy=False,
         help="Delivery state. Terminal states never downgrade.")
+    claimed_by = fields.Char(
+        size=128, index=True, copy=False, groups='base.group_system',
+        help="Worker identifier holding the active processing lease.")
+    claimed_at = fields.Datetime(
+        copy=False,
+        help="UTC timestamp when the current processing lease was acquired.")
+    claim_expires_at = fields.Datetime(
+        index=True, copy=False,
+        help="UTC timestamp when the active processing lease expires for "
+             "stale-claim recovery.")
     attempt_count = fields.Integer(
         required=True, default=0, copy=False,
         help="Number of delivery attempts made.")
     @api.model
     def _default_max_attempts(self):
-        return int(self.env['ir.config_parameter'].sudo().get_param(
+        return int(self.env['ir.config_parameter'].sudo().get_int(
             'knk_appointment_booking.delivery_max_attempts', default=5))
 
     max_attempts = fields.Integer(
@@ -108,25 +128,29 @@ class AppointmentNotificationDelivery(models.Model):
     def _create_delivery(self, notification, channel, provider=None,
                          provider_message_id=None, now=None, token=None,
                          max_attempts=None):
-        """Create one pending delivery record.
+        """Create one pending delivery record with outbox deduplication.
 
-        Returns the delivery record.  Duplicate delivery records for the same
-        (notification, channel, provider_message_id) are not created: an
-        existing pending record is returned instead.
+        At most one logical delivery record exists per
+        ``(notification, channel)``.  Replaying an event while pending,
+        processing, sent, or failed returns the existing record without
+        creating duplicates.
         """
         self._check_internal(token)
         if getattr(notification, '_name', None) != 'appointment.notification' \
                 or len(notification) != 1 or not notification.exists():
             raise ValidationError(_('The notification is invalid.'))
+        if channel not in VALID_CHANNELS:
+            raise ValidationError(_('Invalid delivery channel.'))
+        if provider and provider not in VALID_PROVIDERS:
+            raise ValidationError(_('Invalid delivery provider.'))
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
 
         if max_attempts is None:
             max_attempts = self._default_max_attempts()
 
-        # Serialize duplicate delivery creation.
+        # Serialize duplicate delivery creation per (notification, channel).
         import hashlib
-        dedup_key = '%s|%s|%s' % (
-            notification.id, channel, provider_message_id or '')
+        dedup_key = '%s|%s' % (notification.id, channel)
         digest = hashlib.sha256(
             f'notification.delivery|{dedup_key}'.encode('utf-8')).digest()
         lock_key = int.from_bytes(digest[:8], 'big', signed=True)
@@ -136,95 +160,240 @@ class AppointmentNotificationDelivery(models.Model):
         existing = self.search([
             ('notification_id', '=', notification.id),
             ('channel', '=', channel),
-            ('provider_message_id', '=', provider_message_id or False),
-            ('delivery_state', '=', 'pending'),
         ], limit=1)
         if existing:
             return existing
 
-        return super().create({
+        vals = {
             'notification_id': notification.id,
             'channel': channel,
-            'provider': provider or False,
-            'provider_message_id': provider_message_id or False,
             'delivery_state': 'pending',
             'attempt_count': 0,
             'max_attempts': max_attempts,
             'next_retry_at': now,
             'created_at': now,
             'updated_at': now,
-        })
+            'create_uid': self.env.uid,
+            'write_uid': self.env.uid,
+            'create_date': now,
+            'write_date': now,
+        }
+        if provider:
+            vals['provider'] = provider
+        if provider_message_id:
+            vals['provider_message_id'] = provider_message_id
+
+        columns = list(vals)
+        sql = (
+            'INSERT INTO appointment_notification_delivery (%s) VALUES (%s) '
+            'ON CONFLICT (notification_id, channel) DO UPDATE '
+            'SET notification_id = EXCLUDED.notification_id '
+            'RETURNING id'
+            % (', '.join(columns), ', '.join(['%s'] * len(columns))))
+        self.env.cr.execute(sql, [vals[c] for c in columns])
+        row = self.env.cr.fetchone()
+        delivery = self.browse(row[0])
+        delivery.invalidate_recordset()
+        return delivery
 
     @api.model
-    def _claim_pending_delivery(self, now=None, token=None):
-        """Atomically claim one pending delivery for processing.
+    def _new_worker_id(self):
+        return 'worker-%d-%s' % (os.getpid(), secrets.token_hex(8))
 
-        Uses ``SELECT ... FOR UPDATE NOWAIT`` so concurrent workers never
-        claim the same delivery.  Returns the delivery record or an empty
-        recordset when nothing is claimable.
+    @api.model
+    def _claim_pending_delivery(self, now=None, token=None, delivery_id=None,
+                                worker_id=None, lease_seconds=None):
+        """Atomically claim one pending or expired-lease delivery.
+
+        Uses ``FOR UPDATE SKIP LOCKED`` inside a single atomic ``UPDATE`` CTE
+        so concurrent workers skip locked rows instead of failing with
+        ``LockNotAvailable``, transition the claimed row to ``processing``,
+        and persist lease ownership (``claimed_by``, ``claimed_at``,
+        ``claim_expires_at``).
         """
         self._check_internal(token)
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        lease_secs = int(
+            self.DEFAULT_CLAIM_LEASE_SECONDS
+            if lease_seconds is None else lease_seconds)
+        if lease_secs < 1:
+            raise ValidationError(
+                _('Claim lease duration must be positive.'))
+        owner = worker_id.strip() if isinstance(worker_id, str) else ''
+        if not owner:
+            owner = self._new_worker_id()
+        expires_at = now + timedelta(seconds=lease_secs)
+
+        self.env.flush_all()
         self.env.cr.execute(
             '''
-            SELECT id FROM appointment_notification_delivery
-            WHERE delivery_state = 'pending'
-              AND next_retry_at <= %s
-            ORDER BY next_retry_at ASC, id ASC
-            LIMIT 1
-            FOR UPDATE NOWAIT
-            ''', [now])
+            WITH candidate AS (
+                SELECT id
+                FROM appointment_notification_delivery
+                WHERE (
+                    (delivery_state = 'pending' AND next_retry_at <= %s)
+                    OR
+                    (delivery_state = 'processing'
+                     AND claim_expires_at IS NOT NULL
+                     AND claim_expires_at <= %s)
+                )
+                  AND (%s IS NULL OR id = %s)
+                ORDER BY
+                    CASE
+                        WHEN delivery_state = 'pending' THEN next_retry_at
+                        ELSE claim_expires_at
+                    END ASC,
+                    id ASC
+                LIMIT 1
+                FOR UPDATE SKIP LOCKED
+            )
+            UPDATE appointment_notification_delivery d
+            SET delivery_state = 'processing',
+                claimed_by = %s,
+                claimed_at = %s,
+                claim_expires_at = %s,
+                updated_at = %s,
+                write_uid = %s,
+                write_date = %s
+            FROM candidate
+            WHERE d.id = candidate.id
+            RETURNING d.id
+            ''',
+            [now, now, delivery_id, delivery_id,
+             owner, now, expires_at, now, self.env.uid, now])
         row = self.env.cr.fetchone()
         if not row:
             return self.browse()
-        return self.browse(row[0])
+        delivery = self.browse(row[0])
+        delivery.invalidate_recordset()
+        return delivery
 
     @api.model
     def _mark_sent(self, delivery, provider_message_id, now=None,
-                   token=None):
-        """Mark one delivery as successfully sent."""
+                   token=None, expected_owner=None):
+        """Atomically mark one delivery as successfully sent.
+
+        When ``expected_owner`` is supplied, the transition succeeds only if
+        the delivery is currently ``processing`` and owned by
+        ``expected_owner``.  When ``expected_owner`` is omitted, only an
+        unclaimed ``pending`` delivery may transition.  Terminal or
+        reassigned rows are never overwritten and return ``False``.
+        """
         self._check_internal(token)
         delivery.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        delivery.flush_recordset()
+        self.env.cr.execute(
+            '''
+            SELECT delivery_state, claimed_by, attempt_count
+            FROM appointment_notification_delivery
+            WHERE id = %s
+            FOR UPDATE
+            ''', [delivery.id])
+        row = self.env.cr.fetchone()
+        if not row:
+            return False
+        state, current_owner, attempt_count = row
+        if expected_owner is not None:
+            if state != 'processing' or current_owner != expected_owner:
+                return False
+        elif state != 'pending':
+            return False
+
+        delivery.invalidate_recordset()
         delivery._write_internal({
             'delivery_state': 'sent',
             'provider_message_id': provider_message_id,
             'sent_at': now,
             'last_attempt_at': now,
-            'attempt_count': delivery.attempt_count + 1,
+            'attempt_count': attempt_count + 1,
             'error_code': False,
             'error_message': False,
+            'claimed_by': False,
+            'claimed_at': False,
+            'claim_expires_at': False,
             'updated_at': now,
         }, token=token)
+        return True
 
     @api.model
-    def _mark_failed(self, delivery, error_code, error_message,
-                     now=None, token=None):
-        """Mark one delivery attempt as failed.
+    def _mark_failed_with_status(self, delivery, error_code, error_message,
+                                 now=None, token=None, expected_owner=None):
+        """Atomically record one failed delivery attempt.
 
-        Returns ``True`` when retries remain, ``False`` when the delivery is
-        terminally failed.
+        Returns ``(applied, retries_remain)`` so callers know both whether
+        the state/ownership guard matched (``applied``) and whether the
+        delivery remains retryable (``retries_remain``).
         """
         self._check_internal(token)
         delivery.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        new_count = delivery.attempt_count + 1
-        if new_count >= delivery.max_attempts:
+        delivery.flush_recordset()
+        self.env.cr.execute(
+            '''
+            SELECT delivery_state, claimed_by, attempt_count, max_attempts
+            FROM appointment_notification_delivery
+            WHERE id = %s
+            FOR UPDATE
+            ''', [delivery.id])
+        row = self.env.cr.fetchone()
+        if not row:
+            return False, False
+        state, current_owner, attempt_count, max_attempts = row
+        if expected_owner is not None:
+            if state != 'processing' or current_owner != expected_owner:
+                return False, False
+        elif state != 'pending':
+            return False, False
+
+        delivery.invalidate_recordset()
+        new_count = attempt_count + 1
+        if new_count >= max_attempts:
             delivery._write_internal({
                 'delivery_state': 'failed',
                 'error_code': error_code or 'provider_error',
                 'error_message': error_message or _('Delivery failed.'),
                 'last_attempt_at': now,
                 'attempt_count': new_count,
+                'claimed_by': False,
+                'claimed_at': False,
+                'claim_expires_at': False,
                 'updated_at': now,
             }, token=token)
-            return False
-        # Transient failure: schedule retry with exponential backoff.
-        max_backoff = int(self.env['ir.config_parameter'].sudo().get_param(
+            return True, False
+        # Transient failure: schedule retry with exponential backoff and
+        # release processing lease back to pending.
+        max_backoff = int(self.env['ir.config_parameter'].sudo().get_int(
             'knk_appointment_booking.delivery_max_backoff_seconds',
             default=3600))
         retry_delay = timedelta(
             seconds=min(60 * (2 ** (new_count - 1)), max_backoff))
+        delivery._write_internal({
+            'delivery_state': 'pending',
+            'attempt_count': new_count,
+            'error_code': error_code or 'provider_error',
+            'error_message': error_message or _('Delivery failed.'),
+            'last_attempt_at': now,
+            'next_retry_at': now + retry_delay,
+            'claimed_by': False,
+            'claimed_at': False,
+            'claim_expires_at': False,
+            'updated_at': now,
+        }, token=token)
+        return True, True
+
+    @api.model
+    def _mark_failed(self, delivery, error_code, error_message,
+                     now=None, token=None, expected_owner=None):
+        """Mark one delivery attempt as failed.
+
+        Returns ``True`` when retries remain, ``False`` when the delivery is
+        terminally failed or when the state/ownership guard rejects the write.
+        """
+        _applied, retries_remain = self._mark_failed_with_status(
+            delivery, error_code, error_message, now=now, token=token,
+            expected_owner=expected_owner)
+        return retries_remain
 
     def _sanitize_provider_error(self, error):
         """Return a safe (code, message) tuple from a provider error.
