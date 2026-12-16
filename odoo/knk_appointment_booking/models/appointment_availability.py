@@ -288,14 +288,16 @@ class AppointmentAvailability(models.AbstractModel):
     def _status_blocks(status, hold_expires_at, now_naive):
         """Whether a booking status occupies its staff slot (fail closed).
 
-        ``pending_confirmation`` with an expired hold is released; a pending
-        booking without a hold blocks until a manager acts. Payment status is
-        never consulted here (booking status + hold expiry are authoritative).
+        ``pending_confirmation`` and ``pending_payment`` with an expired hold
+        are released; a pending booking without a hold blocks until a manager
+        acts. Payment status is never consulted here (booking status + hold
+        expiry are authoritative). ``pending_payment`` blocks availability
+        while its hold is valid and stops blocking at expiry (PRD §9.6).
         """
         if status in NON_BLOCKING_BOOKING_STATUSES:
             return False
-        if status == 'pending_confirmation' and hold_expires_at \
-                and hold_expires_at <= now_naive:
+        if status in ('pending_confirmation', 'pending_payment') \
+                and hold_expires_at and hold_expires_at <= now_naive:
             return False
         return True
 

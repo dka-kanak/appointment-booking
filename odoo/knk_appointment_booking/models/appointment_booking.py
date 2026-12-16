@@ -32,11 +32,13 @@ class AppointmentBooking(models.Model):
     cannot change the historical snapshots, the financial snapshots or
     the booking/payment statuses through the ORM. No-op writes are
     accepted; real changes raise ``AccessError``. System Administrators
-    keep unrestricted access, and trusted server code can bypass the
-    guard through the private ``_write_internal`` hook (leading
-    underscore methods are not exposed over RPC). This stage does not
-    implement status transitions or payment integration; those will
-    call the private hook from dedicated server-side services.
+    likewise cannot change ``payment_status`` through generic ORM paths
+    (PRD §9.3): only a future dedicated, controlled payment transition
+    may modify it. Trusted server code can bypass other guards through
+    the private ``_write_internal`` hook (leading underscore methods are
+    not exposed over RPC). This stage does not implement status
+    transitions or payment integration; those will call the private hook
+    from dedicated server-side services.
 
     Deletion policy (Step 9B, extending Step 8B): Appointment Managers
     cannot unlink bookings; System Administrators retain unrestricted
@@ -84,6 +86,7 @@ class AppointmentBooking(models.Model):
         'customer_email', 'duration', 'service_price', 'discount',
         'tax_amount', 'total_amount', 'currency_id', 'booking_timezone',
         'appointment_date', 'booking_status', 'payment_status',
+        'payment_option', 'paid_confirmed_by_id', 'paid_confirmed_at',
         'buffer_before_snapshot', 'buffer_after_snapshot',
     })
     _SCHEDULING_WRITE_FIELDS = frozenset({
@@ -108,6 +111,7 @@ class AppointmentBooking(models.Model):
     booking_status = fields.Selection(
         [('draft', 'Draft'),
          ('pending_confirmation', 'Pending Confirmation'),
+         ('pending_payment', 'Pending Payment'),
          ('confirmed', 'Confirmed'),
          ('checked_in', 'Checked In'),
          ('in_progress', 'In Progress'),
@@ -119,7 +123,10 @@ class AppointmentBooking(models.Model):
         readonly=True, tracking=True, index=True,
         help="Appointment lifecycle state (PRD §4.7). Controlled "
              "transitions are implemented by the later booking service; "
-             "the field is not freely editable.")
+             "the field is not freely editable. ``pending_payment`` is "
+             "reserved for online bookings awaiting Razorpay payment "
+             "(PRD §9.6); cancellation/rescheduling policy for it remains "
+             "deferred to Group E.")
     booking_source = fields.Selection(
         [('ios', 'iOS'),
          ('android', 'Android'),
@@ -212,6 +219,24 @@ class AppointmentBooking(models.Model):
         readonly=True, tracking=True, index=True,
         help="Payment lifecycle (PRD §9), intentionally separate from "
              "the booking lifecycle. Payment integration is deferred.")
+    # Customer-facing payment option snapshot (PRD §9, Group B). Exactly two
+    # active values: `online` and `pay_at_business`. Null for zero-payable
+    # bookings and for legacy/historical records whose option is unknown.
+    payment_option = fields.Selection(
+        [('online', 'Online Payment (Razorpay)'),
+         ('pay_at_business', 'Pay at Business')],
+        string='Payment Option', default=None,
+        help="Customer-facing payment option snapshot. Exactly `online` or "
+             "`pay_at_business`; NULL for zero-payable bookings. Not a third "
+             "option code.")
+    # Mark as Paid audit fields (PRD §9.3, future dedicated transition).
+    # Set server-side only by the controlled Mark as Paid transition.
+    paid_confirmed_by_id = fields.Many2one(
+        'res.users', string='Paid Confirmed By', readonly=True, copy=False,
+        help="User who confirmed the booking as paid (Mark as Paid).")
+    paid_confirmed_at = fields.Datetime(
+        string='Paid Confirmed At', readonly=True, copy=False,
+        help="When the booking was confirmed as paid (Mark as Paid).")
 
     # --- Notes and cancellation ---------------------------------------
     customer_notes = fields.Text(
@@ -227,7 +252,7 @@ class AppointmentBooking(models.Model):
              "stage. The PRD does not enumerate its values yet.")
     hold_expires_at = fields.Datetime(
         readonly=True, index=True,
-        help="End of the pending-payment hold. The five-minute hold "
+        help="End of the pending-payment hold. The 10-minute hold "
              "policy and its expiry are enforced by the later booking "
              "stage (approved decision D2).")
     idempotency_key = fields.Char(
@@ -283,6 +308,17 @@ class AppointmentBooking(models.Model):
                     raise ValidationError(_(
                         "Blocking bookings must be created through the "
                         "atomic reservation flow."))
+                # Generic creation cannot set a caller-selected payment
+                # status (PRD §9.3). Payment status always starts as
+                # 'unpaid' regardless of who creates the booking.
+                vals.pop('payment_status', None)
+                # Generic creation cannot inject a caller-selected payment
+                # option either (PRD §9.3). payment_option is a
+                # server-controlled booking snapshot; it starts as NULL
+                # and is set only by the future dedicated payment creation
+                # flow (Group E online payment) or the Mark as Paid
+                # transition (Group C Pay at Business).
+                vals.pop('payment_option', None)
 
         # Cross-business hardening: a non-administrator may only create
         # bookings for a business they can write (i.e. manage). The
@@ -364,10 +400,12 @@ class AppointmentBooking(models.Model):
                     vals['customer_phone'] = customer.phone
                     vals['customer_email'] = customer.email
                 # Initial lifecycle states are server-controlled: ordinary
-                # users always create draft/unpaid bookings. Later stages
-                # move them through the private ``_write_internal`` hook.
+                # users always create draft/unpaid bookings with no payment
+                # option. Later stages move them through the private
+                # ``_write_internal`` hook or a dedicated payment transition.
                 vals['booking_status'] = 'draft'
                 vals['payment_status'] = 'unpaid'
+                vals['payment_option'] = None
                 if vals.get('start_datetime'):
                     vals['appointment_date'] = self._date_in_timezone(
                         vals['start_datetime'],
@@ -433,6 +471,16 @@ class AppointmentBooking(models.Model):
                 "Availability-affecting fields can only be changed through "
                 "validated atomic booking flows: %(fields)s.",
                 fields=", ".join(availability_changes)))
+        # Payment status and the Mark as Paid audit fields are protected
+        # even for System Administrators (PRD §9.3). Only a future
+        # dedicated, controlled payment transition may change them.
+        payment_status_change = self._protected_write_changes(
+            vals, {'payment_status', 'paid_confirmed_by_id',
+                   'paid_confirmed_at'})
+        if payment_status_change:
+            raise AccessError(_(
+                "Payment status and Mark as Paid audit fields must use a "
+                "dedicated controlled payment transition."))
         if not is_admin:
             changed = self._protected_write_changes(vals)
             if changed:
@@ -467,6 +515,16 @@ class AppointmentBooking(models.Model):
                 "Availability-affecting fields can only be changed through "
                 "validated atomic booking flows: %(fields)s.",
                 fields=", ".join(availability_changes)))
+        # Payment status and the Mark as Paid audit fields are protected
+        # even for System Administrators (PRD §9.3). Only a future
+        # dedicated, controlled payment transition may change them.
+        payment_status_change = self._protected_write_changes(
+            vals, {'payment_status', 'paid_confirmed_by_id',
+                   'paid_confirmed_at'})
+        if payment_status_change:
+            raise AccessError(_(
+                "Payment status and Mark as Paid audit fields must use a "
+                "dedicated controlled payment transition."))
         return super().write(vals)
 
     def _check_booking_write_invariants(self, vals):

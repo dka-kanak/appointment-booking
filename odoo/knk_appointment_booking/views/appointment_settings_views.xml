@@ -20,6 +20,9 @@
                             <group string="Processing Intervals">
                                 <field name="delivery_cron_interval_minutes"/>
                             </group>
+                            <group string="Payment Hold (PRD §9.6)">
+                                <field name="payment_hold_minutes"/>
+                            </group>
                         </group>
                     </div>
                 </form>

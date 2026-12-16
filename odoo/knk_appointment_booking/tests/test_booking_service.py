@@ -273,6 +273,9 @@ class TestAppointmentBookingService(TransactionCase):
         self.booking.with_user(self.manager).write(
             {'customer_notes': 'Please call'})
         self.assertEqual(self.booking.customer_notes, 'Please call')
-        self.booking.with_user(self.env.ref('base.user_admin')).write(
-            {'payment_status': 'pending'})
-        self.assertEqual(self.booking.payment_status, 'pending')
+        # Admin cannot change payment_status through generic write either
+        # (PRD §9.3).
+        with self.assertRaises(AccessError):
+            self.booking.with_user(self.env.ref('base.user_admin')).write(
+                {'payment_status': 'pending'})
+        self.assertEqual(self.booking.payment_status, 'unpaid')

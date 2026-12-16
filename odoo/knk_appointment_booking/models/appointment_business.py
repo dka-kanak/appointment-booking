@@ -124,6 +124,21 @@ class AppointmentBusiness(models.Model):
     privacy_policy = fields.Text()
     active = fields.Boolean(default=True)
 
+    # --- Payment configuration (PRD §9, Group B) -----------------------
+    # Pay at Business is enabled by default; Online Payment is disabled by
+    # default until Razorpay configuration and Test Mode verification.
+    # Configuration is per-business and isolated; no shared platform
+    # merchant account. No Razorpay credentials or secrets are stored
+    # here in Group B (provider integration belongs to Group D/E).
+    payment_pay_at_business_enabled = fields.Boolean(
+        string='Pay at Business Enabled', default=True,
+        help='Customers may book with pay-at-business (no online payment).')
+    payment_online_enabled = fields.Boolean(
+        string='Online Payment (Razorpay) Enabled', default=False,
+        help='Customers may pay 100% online through Razorpay. Disabled by '
+             'default until Razorpay configuration and Test Mode '
+             'verification are complete.')
+
     @api.constrains('state_id', 'country_id')
     def _check_state_country(self):
         for business in self:

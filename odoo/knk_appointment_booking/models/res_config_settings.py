@@ -62,6 +62,17 @@ class ResConfigSettings(models.TransientModel):
     )
 
     # ------------------------------------------------------------------
+    # Payment hold (PRD §9.6, Group B)
+    # ------------------------------------------------------------------
+    payment_hold_minutes = fields.Integer(
+        string='Payment Hold Duration (minutes)',
+        config_parameter='knk_appointment_booking.payment_hold_minutes',
+        default=10,
+        help="Default hold duration for online (pending_payment) bookings. "
+             "The hold stops blocking availability at expiry without changing "
+             "the booking status. Configurable default 10 minutes (PRD §9.6).")
+
+    # ------------------------------------------------------------------
     # Validation
     # ------------------------------------------------------------------
     @api.constrains('reminder_offset_hours')
@@ -130,6 +141,15 @@ class ResConfigSettings(models.TransientModel):
                 raise ValidationError(
                     _('Delivery cron interval must be between 1 and 60 '
                       'minutes.'))
+
+    @api.constrains('payment_hold_minutes')
+    def _check_payment_hold_minutes(self):
+        for record in self:
+            value = record.payment_hold_minutes
+            if value is not None and (value < 1 or value > 10080):
+                raise ValidationError(
+                    _('Payment hold duration must be between 1 and 10080 '
+                      'minutes (7 days).'))
 
     # ------------------------------------------------------------------
     # Cron synchronization

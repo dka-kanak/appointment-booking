@@ -203,7 +203,6 @@ class TestAppointmentBooking(TransactionCase):
             'service_price': 600.0,
             'discount': 10.0,
             'tax_amount': 5.0,
-            'payment_status': 'paid',
         })
         self.assertEqual(booking.service_name, 'Admin Snapshot')
         self.assertEqual(booking.duration, 90)
@@ -211,11 +210,33 @@ class TestAppointmentBooking(TransactionCase):
         self.assertEqual(booking.total_amount, 595.0)
         self.assertEqual(booking.booking_timezone, 'Asia/Kolkata')
         self.assertEqual(booking.booking_status, 'draft')
-        self.assertEqual(booking.payment_status, 'paid')
+        self.assertEqual(booking.payment_status, 'unpaid')
         with self.assertRaises(AccessError):
             booking.with_user(self.admin).write({'booking_status': 'confirmed'})
         with self.assertRaises(AccessError):
             booking.with_user(self.admin).write({'booking_timezone': 'UTC'})
+
+    def test_admin_cannot_change_payment_status_through_generic_write(self):
+        # Payment status is protected even for System Administrators
+        # (PRD §9.3). Only a future dedicated, controlled payment transition
+        # may change it.
+        booking = self.Booking.create(self._booking_vals(
+            start='2026-12-15 20:00:00', end='2026-12-15 20:45:00'))
+        for value in ('paid', 'pending', 'failed'):
+            with self.assertRaises(AccessError, msg=value):
+                booking.with_user(self.admin).write(
+                    {'payment_status': value})
+        self.assertEqual(booking.payment_status, 'unpaid')
+
+    def test_admin_cannot_change_payment_status_through_write_internal(self):
+        # _write_internal also cannot bypass payment-status protection
+        # (PRD §9.3).
+        booking = self.Booking.create(self._booking_vals(
+            start='2026-12-15 20:00:00', end='2026-12-15 20:45:00'))
+        with self.assertRaises(AccessError):
+            booking.with_user(self.admin)._write_internal(
+                {'payment_status': 'paid'})
+        self.assertEqual(booking.payment_status, 'unpaid')
 
     def test_internal_write_hook_cannot_bypass_reservation_invariants(self):
         booking = self.Booking.create(self._booking_vals(
@@ -226,10 +247,11 @@ class TestAppointmentBooking(TransactionCase):
                 'payment_status': 'paid',
             })
         self.assertEqual(booking.booking_status, 'draft')
-        booking.with_user(self.manager_1)._write_internal({
-            'payment_status': 'paid',
-        })
-        self.assertEqual(booking.payment_status, 'paid')
+        with self.assertRaises(AccessError):
+            booking.with_user(self.manager_1)._write_internal({
+                'payment_status': 'paid',
+            })
+        self.assertEqual(booking.payment_status, 'unpaid')
 
     def test_manager_cannot_forge_snapshots_on_create(self):
         other_currency = self._other_currency()
@@ -530,3 +552,143 @@ class TestAppointmentBooking(TransactionCase):
             start='2026-12-15 19:00:00', end='2026-12-15 19:45:00'))
         booking.with_user(self.admin).unlink()
         self.assertFalse(self.Booking.search([('id', '=', booking.id)]))
+
+    # --- Group B: payment configuration -----------------------------------
+    def test_business_payment_defaults(self):
+        # Pay at Business enabled by default; Online Payment disabled by
+        # default (PRD §9.5, Group B).
+        self.assertTrue(self.business_1.payment_pay_at_business_enabled)
+        self.assertFalse(self.business_1.payment_online_enabled)
+
+    def test_booking_payment_option_defaults_to_null(self):
+        # New bookings have NULL payment_option until an option is selected.
+        booking = self.Booking.create(self._booking_vals(
+            start='2026-12-15 10:00:00', end='2026-12-15 10:45:00'))
+        self.assertFalse(booking.payment_option)
+
+    def test_booking_payment_option_is_protected_after_creation(self):
+        # payment_option is a snapshot and cannot be changed through write.
+        booking = self.Booking.create(self._booking_vals(
+            start='2026-12-15 10:00:00', end='2026-12-15 10:45:00'))
+        with self.assertRaises(AccessError):
+            booking.with_user(self.manager_1).write(
+                {'payment_option': 'online'})
+        self.assertFalse(booking.payment_option)
+
+    # --- Group B: pending_payment hold expiry -----------------------------
+    def test_pending_payment_blocks_availability_while_hold_valid(self):
+        from odoo.fields import Datetime
+        now_naive = Datetime.to_datetime(Datetime.now())
+        future_hold = Datetime.to_string(now_naive + __import__('datetime').timedelta(minutes=10))
+        # pending_payment with a valid hold blocks availability.
+        self.assertTrue(
+            self.env['appointment.availability']._status_blocks(
+                'pending_payment', future_hold, now_naive))
+
+    def test_pending_payment_expired_hold_releases_availability(self):
+        from odoo.fields import Datetime
+        now_naive = Datetime.to_datetime(Datetime.now())
+        past_hold = Datetime.to_string(now_naive - __import__('datetime').timedelta(minutes=10))
+        # pending_payment with an expired hold does not block availability.
+        self.assertFalse(
+            self.env['appointment.availability']._status_blocks(
+                'pending_payment', past_hold, now_naive))
+
+    def test_pending_confirmation_hold_expiry_unchanged(self):
+        from odoo.fields import Datetime
+        now_naive = Datetime.to_datetime(Datetime.now())
+        past_hold = Datetime.to_string(now_naive - __import__('datetime').timedelta(minutes=10))
+        # Existing pending_confirmation expiry behavior is preserved.
+        self.assertFalse(
+            self.env['appointment.availability']._status_blocks(
+                'pending_confirmation', past_hold, now_naive))
+
+    # --- Group B: payment hold setting ------------------------------------
+    def test_payment_hold_minutes_default_is_ten(self):
+        # Default payment hold is 10 minutes (PRD §9.6).
+        settings = self.env['res.config.settings'].create({})
+        self.assertEqual(settings.payment_hold_minutes, 10)
+
+    def test_payment_hold_minutes_validation(self):
+        # Payment hold must be between 1 and 10080 minutes.
+        settings = self.env['res.config.settings'].create({})
+        with self.assertRaises(__import__('odoo.exceptions', fromlist=['ValidationError']).ValidationError):
+            settings.payment_hold_minutes = 0
+            settings._check_payment_hold_minutes()
+        with self.assertRaises(__import__('odoo.exceptions', fromlist=['ValidationError']).ValidationError):
+            settings.payment_hold_minutes = 10081
+            settings._check_payment_hold_minutes()
+
+    # --- Group B: booking status validation ---------------------------------
+    def test_pending_payment_is_valid_booking_status(self):
+        # pending_payment is a recognized booking status (PRD §9.6).
+        selection = self.Booking._fields['booking_status'].selection
+        status_values = [value for value, _label in selection]
+        self.assertIn('pending_payment', status_values)
+
+    def test_admin_create_cannot_inject_payment_option(self):
+        # payment_option is a server-controlled snapshot; generic admin
+        # ORM creation cannot inject it (PRD §9.3). Generic creation
+        # defaults to NULL; the future dedicated payment creation flow
+        # (Group E) sets it through a controlled transition.
+        booking = self.Booking.with_user(self.admin).create(
+            self._booking_vals(
+                start='2026-12-15 11:00:00',
+                end='2026-12-15 11:45:00',
+                payment_option='online',
+            ))
+        self.assertFalse(booking.payment_option)
+
+    def test_paid_confirmed_fields_protected_from_write(self):
+        # paid_confirmed_by_id and paid_confirmed_at are Mark as Paid
+        # audit fields; generic write and _write_internal cannot change
+        # them, even for System Administrators (PRD §9.3).
+        booking = self.Booking.create(self._booking_vals(
+            start='2026-12-15 12:00:00', end='2026-12-15 12:45:00'))
+        for field_name in ('paid_confirmed_by_id', 'paid_confirmed_at'):
+            # Manager write rejected.
+            with self.assertRaises(AccessError, msg=field_name):
+                booking.with_user(self.manager_1).write(
+                    {field_name: self.manager_1.id
+                     if field_name == 'paid_confirmed_by_id'
+                     else '2026-12-15 13:00:00'})
+            # Admin write rejected.
+            with self.assertRaises(AccessError, msg=field_name):
+                booking.with_user(self.admin).write(
+                    {field_name: self.manager_1.id
+                     if field_name == 'paid_confirmed_by_id'
+                     else '2026-12-15 13:00:00'})
+            # Manager _write_internal rejected.
+            with self.assertRaises(AccessError, msg=field_name):
+                booking.with_user(self.manager_1)._write_internal(
+                    {field_name: self.manager_1.id
+                     if field_name == 'paid_confirmed_by_id'
+                     else '2026-12-15 13:00:00'})
+        self.assertFalse(booking.paid_confirmed_by_id)
+        self.assertFalse(booking.paid_confirmed_at)
+
+    def test_businesses_have_independent_payment_configuration(self):
+        # Each business has independent payment configuration; no shared
+        # platform setting (PRD §9.5, Group B).
+        self.business_2.write({
+            'payment_pay_at_business_enabled': False,
+            'payment_online_enabled': True,
+        })
+        self.business_1.invalidate_recordset(
+            ['payment_pay_at_business_enabled', 'payment_online_enabled'])
+        self.business_2.invalidate_recordset(
+            ['payment_pay_at_business_enabled', 'payment_online_enabled'])
+        # business_1 keeps defaults; business_2 has overridden values.
+        self.assertTrue(self.business_1.payment_pay_at_business_enabled)
+        self.assertFalse(self.business_1.payment_online_enabled)
+        self.assertFalse(self.business_2.payment_pay_at_business_enabled)
+        self.assertTrue(self.business_2.payment_online_enabled)
+
+    def test_pending_payment_null_hold_blocks_availability(self):
+        # pending_payment with NULL hold_expires_at blocks availability
+        # (fail-closed) until a hold is set (PRD §9.6).
+        now_naive = __import__('odoo.fields', fromlist=['Datetime']).Datetime.to_datetime(
+            __import__('odoo.fields', fromlist=['Datetime']).Datetime.now())
+        self.assertTrue(
+            self.env['appointment.availability']._status_blocks(
+                'pending_payment', None, now_naive))
