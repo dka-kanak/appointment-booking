@@ -684,6 +684,23 @@ class TestAppointmentBooking(TransactionCase):
         self.assertFalse(self.business_2.payment_pay_at_business_enabled)
         self.assertTrue(self.business_2.payment_online_enabled)
 
+    def test_generic_write_cannot_cancel_pending_payment_even_for_admin(self):
+        booking = self.Booking.create(self._booking_vals(
+            start='2026-12-15 23:00:00', end='2026-12-15 23:45:00'))
+        self.env.cr.execute(
+            "UPDATE appointment_booking SET booking_status = 'pending_payment', "
+            "payment_status = 'pending' WHERE id = %s", [booking.id])
+        booking.invalidate_recordset()
+        for user in (self.admin, self.manager_1):
+            with self.assertRaises(AccessError, msg=user.login):
+                booking.with_user(user).write({
+                    'booking_status': 'cancelled',
+                    'cancellation_reason': 'Generic write',
+                })
+            booking.invalidate_recordset()
+            self.assertEqual(booking.booking_status, 'pending_payment')
+            self.assertEqual(booking.payment_status, 'pending')
+
     def test_pending_payment_null_hold_blocks_availability(self):
         # pending_payment with NULL hold_expires_at blocks availability
         # (fail-closed) until a hold is set (PRD §9.6).

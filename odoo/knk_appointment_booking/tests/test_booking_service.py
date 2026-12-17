@@ -164,12 +164,14 @@ class TestAppointmentBookingService(TransactionCase):
     def test_reschedule_and_cancel_status_matrices_fail_closed(self):
         resched_expected = {
             'confirmed': 'customer', 'pending_confirmation': 'customer',
+            'pending_payment': None,
             'draft': 'internal', 'checked_in': None, 'in_progress': None,
             'completed': None, 'cancelled': None, 'rejected': None,
             'no_show': None, 'future_unknown': None,
         }
         cancel_expected = {
             'pending_confirmation': 'customer', 'confirmed': 'customer',
+            'pending_payment': 'customer',
             'draft': 'internal', 'checked_in': None, 'in_progress': None,
             'completed': None, 'cancelled': 'repeat', 'rejected': None,
             'no_show': None, 'future_unknown': None,
@@ -229,6 +231,49 @@ class TestAppointmentBookingService(TransactionCase):
         self.assertEqual(result['status'], 'cancelled')
         self.assertFalse(self.booking.hold_expires_at)
         self.assertEqual(self.booking.payment_status, before_payment)
+
+    def test_pending_payment_cancellation_clears_hold_and_preserves_payment(self):
+        for hold in ('2027-01-01 00:00:00', '2026-01-01 00:00:00'):
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET booking_status = 'pending_payment', "
+                "payment_status = 'pending', payment_option = 'online', "
+                "hold_expires_at = %s, cancellation_reason = NULL WHERE id = %s",
+                [hold, self.booking.id])
+            self.booking.invalidate_recordset()
+            result = self.ServiceLayer._cancel_booking(
+                self.customer, self.booking, 'Plans changed')
+            self.assertEqual(result['status'], 'cancelled')
+            self.assertFalse(self.booking.hold_expires_at)
+            self.assertEqual(self.booking.payment_status, 'pending')
+            self.assertEqual(self.booking.payment_option, 'online')
+            self.booking.invalidate_recordset()
+            self.assertEqual(self.booking.booking_status, 'cancelled')
+
+    def test_pending_payment_cancel_repeat_is_idempotent(self):
+        self.env.cr.execute(
+            "UPDATE appointment_booking SET booking_status = 'pending_payment', "
+            "payment_status = 'pending', payment_option = 'online', "
+            "hold_expires_at = '2027-01-01 00:00:00' WHERE id = %s",
+            [self.booking.id])
+        self.booking.invalidate_recordset()
+        first = self.ServiceLayer._cancel_booking(
+            self.customer, self.booking, 'Schedule conflict')
+        second = self.ServiceLayer._cancel_booking(
+            self.customer, self.booking, '')
+        self.assertEqual(second['booking_id'], first['booking_id'])
+        self.assertEqual(second['status'], 'cancelled')
+        self.assertEqual(second['cancellation_reason'], 'Schedule conflict')
+        self.assertEqual(self.booking.payment_status, 'pending')
+
+    def test_reschedule_pending_payment_is_rejected(self):
+        self.env.cr.execute(
+            "UPDATE appointment_booking SET booking_status = 'pending_payment' "
+            "WHERE id = %s", [self.booking.id])
+        self.booking.invalidate_recordset()
+        with self.assertRaises(BookingServiceError) as error:
+            self.ServiceLayer._reschedule_booking(
+                self.customer, self.booking, date(2027, 1, 11), '11:00')
+        self.assertEqual(error.exception.code, 'RESCHEDULE_NOT_ALLOWED')
 
     def test_cancellation_uses_the_staff_serialization_lock(self):
         self.env.cr.execute(

@@ -13,6 +13,7 @@ from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from odoo import fields
 from odoo.addons.knk_appointment_booking.services.booking_service import (
     BookingServiceError,
 )
@@ -144,6 +145,35 @@ class TestBookingController(HttpCase):
         if headers:
             h.update(headers)
         return self.url_open(path, headers=h, method='GET')
+
+    def _create_booking_in_state(self, status, hold_expires_at=None,
+                                 payment_status='unpaid',
+                                 payment_option=None):
+        booking = self.Booking.create({
+            'business_id': self.business.id,
+            'service_id': self.service.id,
+            'staff_id': self.staff.id,
+            'customer_id': self.customer.id,
+            'start_datetime': datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10),
+            'end_datetime': datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10, minutes=30),
+            'booking_timezone': 'Asia/Kolkata',
+            'appointment_date': self.TEST_DATE,
+            'buffer_before_snapshot': 0,
+            'buffer_after_snapshot': 0,
+        })
+        # Test fixture bypasses protected lifecycle via SQL, mirroring the
+        # existing Group B/mark-as-paid test convention.
+        self.env.cr.execute(
+            "UPDATE appointment_booking SET booking_status = %s, "
+            "hold_expires_at = %s, payment_status = %s, payment_option = %s "
+            "WHERE id = %s",
+            [status,
+             fields.Datetime.to_string(hold_expires_at) if hold_expires_at else None,
+             payment_status, payment_option, booking.id])
+        booking.invalidate_recordset()
+        return booking
 
     def _make_booking_payload(self, **overrides):
         payload = {
@@ -875,6 +905,141 @@ class TestBookingController(HttpCase):
                     headers=self._bearer(access_token))
             self.assertEqual(resp.status_code, expected_status)
             self.assertEqual(resp.json()['error']['code'], expected_code)
+
+    # ------------------------------------------------------------------
+    # D2 — cancel pending_payment + eligibility flags (WP2-E-5-G-1c)
+    # ------------------------------------------------------------------
+
+    def test_cancel_pending_payment_active_hold(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'Schedule conflict'},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'cancelled')
+        self.assertEqual(data['cancellation_reason'], 'Schedule conflict')
+        self.assertEqual(data['hold_expires_at'], None)
+        self.assertEqual(data['hold_active'], False)
+        self.assertEqual(data['payment_status'], 'pending')
+        self.assertEqual(data['payment_option'], 'online')
+        self.assertEqual(data['cancellation_eligible'], False)
+        self.assertEqual(data['reschedule_eligible'], False)
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'cancelled')
+        self.assertFalse(booking.hold_expires_at)
+        self.assertEqual(booking.payment_status, 'pending')
+        notification = self.env['appointment.notification'].search([
+            ('event_key', '=', 'cancelled|%d' % booking.id),
+        ])
+        self.assertEqual(len(notification), 1)
+
+    def test_cancel_pending_payment_expired_hold(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'No longer needed'},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'cancelled')
+        self.assertEqual(data['hold_expires_at'], None)
+        self.assertEqual(data['payment_status'], 'pending')
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'cancelled')
+        self.assertFalse(booking.hold_expires_at)
+        self.assertEqual(booking.payment_status, 'pending')
+
+    def test_cancel_pending_payment_missing_reason(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel', {},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'pending_payment')
+
+    def test_cancel_pending_payment_repeat_idempotent(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        first = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'First reason'},
+            headers=self._bearer(access_token))
+        self.assertEqual(first.status_code, 200)
+        second = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'Second reason'},
+            headers=self._bearer(access_token))
+        self.assertEqual(second.status_code, 200)
+        data = second.json()['data']
+        self.assertEqual(data['status'], 'cancelled')
+        self.assertEqual(data['cancellation_reason'], 'First reason')
+        self.assertEqual(data['payment_status'], 'pending')
+        booking.invalidate_recordset()
+        self.assertFalse(booking.hold_expires_at)
+        self.assertEqual(booking.payment_status, 'pending')
+        notifications = self.env['appointment.notification'].search([
+            ('event_key', '=', 'cancelled|%d' % booking.id),
+        ])
+        self.assertEqual(len(notifications), 1)
+
+    def test_cancel_pending_payment_other_customer_404(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session_b, token_b = self._create_access_token(
+            customer=self.customer_b)
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'Not mine'},
+            headers=self._bearer(token_b))
+        self.assertEqual(resp.status_code, 404)
+        self.assertEqual(resp.json()['error']['code'], 'BOOKING_NOT_FOUND')
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'pending_payment')
+
+    def test_eligibility_flags_per_status(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        cases = [
+            ('confirmed', None, True, True),
+            ('pending_payment', hold, True, False),
+            ('completed', None, False, False),
+            ('cancelled', None, False, False),
+        ]
+        _session, access_token = self._create_access_token()
+        for status, hold_expires_at, can_cancel, can_reschedule in cases:
+            with self.subTest(status=status):
+                booking = self._create_booking_in_state(
+                    status, hold_expires_at=hold_expires_at,
+                    payment_status='pending' if status == 'pending_payment' else 'unpaid',
+                    payment_option='online' if status == 'pending_payment' else None)
+                resp = self._get(
+                    f'/api/v1/bookings/{booking.id}',
+                    headers=self._bearer(access_token))
+                self.assertEqual(resp.status_code, 200)
+                data = resp.json()['data']
+                self.assertEqual(data['status'], status)
+                self.assertEqual(data['cancellation_eligible'], can_cancel)
+                self.assertEqual(data['reschedule_eligible'], can_reschedule)
 
     # ------------------------------------------------------------------
     # API contract

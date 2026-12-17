@@ -32,6 +32,7 @@ class AppointmentBookingService(models.AbstractModel):
     _RESCHEDULE_POLICY = {
         'confirmed': 'customer',
         'pending_confirmation': 'customer',
+        'pending_payment': None,
         'draft': 'internal',
         'checked_in': None,
         'in_progress': None,
@@ -43,6 +44,7 @@ class AppointmentBookingService(models.AbstractModel):
     _CANCEL_POLICY = {
         'pending_confirmation': 'customer',
         'confirmed': 'customer',
+        'pending_payment': 'customer',
         'draft': 'internal',
         'checked_in': None,
         'in_progress': None,
@@ -548,10 +550,10 @@ class AppointmentBookingService(models.AbstractModel):
             'booking_status': 'cancelled',
             'cancellation_reason': reason.strip(),
         }
-        # A cancelled status already stops occupying availability; clearing an
-        # active pending hold removes stale hold metadata without changing the
-        # separate payment status or attempting a refund.
-        if privileged.booking_status == 'pending_confirmation' and privileged.hold_expires_at:
+        # A cancelled status already stops occupying availability; clearing a
+        # pending hold (active or expired) removes stale hold metadata without
+        # changing the separate payment status or attempting a refund.
+        if privileged.hold_expires_at:
             values['hold_expires_at'] = False
         privileged._write_lifecycle(
             values, token=privileged._LIFECYCLE_WRITE_TOKEN)

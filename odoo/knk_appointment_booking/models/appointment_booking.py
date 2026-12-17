@@ -612,7 +612,8 @@ class AppointmentBooking(models.Model):
                 "A lifecycle operation cannot change unrelated booking fields."))
         if vals.get('booking_status') != 'cancelled' \
                 or self.booking_status not in {
-                    'draft', 'pending_confirmation', 'confirmed'}:
+                    'draft', 'pending_confirmation', 'confirmed',
+                    'pending_payment'}:
             raise AccessError(_(
                 "The lifecycle operation does not allow this status transition."))
         if not isinstance(vals.get('cancellation_reason'), str) \

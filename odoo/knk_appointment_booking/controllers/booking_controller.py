@@ -39,6 +39,10 @@ ACCESS_TOKEN_TTL_SECONDS = 1800
 # Documented booking status groups for the list endpoint
 STATUS_GROUP_UPCOMING = ('confirmed', 'pending_confirmation')
 
+# Customer action eligibility by booking status (PRD §7.1/§7.2, D2/D3)
+CANCELLABLE_STATUSES = ('confirmed', 'pending_confirmation', 'pending_payment')
+RESCHEDULABLE_STATUSES = ('confirmed', 'pending_confirmation')
+
 # Allowed booking create body fields
 BOOKING_CREATE_FIELDS = {
     'business_id', 'service_id', 'staff_id', 'appointment_date',
@@ -141,8 +145,8 @@ def _booking_dto_from_record(booking):
         'end_datetime_utc': _utc_z(booking.end_datetime),
         'hold_active': hold_active,
         'hold_expires_at': _utc_z(hold_expires_at),
-        'cancellation_eligible': status != 'cancelled',
-        'reschedule_eligible': status not in ('pending_payment', 'cancelled'),
+        'cancellation_eligible': status in CANCELLABLE_STATUSES,
+        'reschedule_eligible': status in RESCHEDULABLE_STATUSES,
         'cancellation_reason': booking.cancellation_reason or None,
         'rescheduled_from_id': None,
         'created_at': _utc_z(booking.create_date),
@@ -187,8 +191,8 @@ def _booking_dto_from_result(result):
         'end_datetime_utc': _utc_z(result['end_datetime']),
         'hold_active': hold_active,
         'hold_expires_at': _utc_z(hold_expires_at),
-        'cancellation_eligible': status != 'cancelled',
-        'reschedule_eligible': status not in ('pending_payment', 'cancelled'),
+        'cancellation_eligible': status in CANCELLABLE_STATUSES,
+        'reschedule_eligible': status in RESCHEDULABLE_STATUSES,
         'cancellation_reason': result.get('cancellation_reason') or None,
         'rescheduled_from_id': None,
         'created_at': _utc_z(result.get('create_date')),
