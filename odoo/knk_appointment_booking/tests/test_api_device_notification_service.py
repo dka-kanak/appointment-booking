@@ -309,28 +309,39 @@ class TestNotificationService(TransactionCase):
         cr2 = self.registry.cursor()
         try:
             env1 = api.Environment(cr1, SUPERUSER_ID, {})
+            customer1 = env1['res.partner'].create({
+                'name': 'Notification Concurrency Customer',
+            })
+            customer1_id = customer1.id
+            cr1.commit()
             Svc1 = env1['appointment.notification.service']
             N1 = env1['appointment.notification']
             n1a, c1a = Svc1.create_notification(
-                self.customer, 'reminder', 'T', 'B',
+                customer1, 'reminder', 'T', 'B',
                 event_key='reminder|conc|1', token=N1._INTERNAL_TOKEN)
+            n1a_id = n1a.id
+            c1a_value = c1a
             cr1.commit()
         finally:
             cr1.close()
         try:
             env2 = api.Environment(cr2, SUPERUSER_ID, {})
+            customer2 = env2['res.partner'].browse(customer1_id)
             Svc2 = env2['appointment.notification.service']
             N2 = env2['appointment.notification']
             # Second transaction must see the committed row.
             n2a, c2a = Svc2.create_notification(
-                self.customer, 'reminder', 'T', 'B',
+                customer2, 'reminder', 'T', 'B',
                 event_key='reminder|conc|1', token=N2._INTERNAL_TOKEN)
             cr2.commit()
         finally:
             cr2.close()
-        self.assertEqual(n1a.id, n2a.id)
+        self.assertEqual(n1a_id, n2a.id)
         self.assertFalse(c2a)
-        count = self.Notification.search_count([('event_key', '=', 'reminder|conc|1')])
+        with db_connect(self.env.cr.dbname).cursor() as count_cr:
+            count_env = api.Environment(count_cr, SUPERUSER_ID, {})
+            count = count_env['appointment.notification'].search_count(
+                [('event_key', '=', 'reminder|conc|1')])
         self.assertEqual(count, 1)
 
     def test_customer_isolation(self):

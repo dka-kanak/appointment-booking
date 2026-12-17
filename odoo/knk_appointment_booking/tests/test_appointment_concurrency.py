@@ -36,9 +36,10 @@ class TestAppointmentConcurrency(TransactionCase):
         except (KeyError, TypeError):
             cls._db_host = '/tmp'
         try:
-            cls._db_port = config['db_port']
+            db_port = config['db_port']
         except (KeyError, TypeError):
-            cls._db_port = '5432'
+            db_port = None
+        cls._db_port = db_port or '5432'
         try:
             cls._db_user = config['db_user']
         except (KeyError, TypeError):

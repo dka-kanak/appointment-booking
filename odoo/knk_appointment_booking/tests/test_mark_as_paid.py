@@ -416,8 +416,9 @@ class TestMarkAsPaid(TransactionCase):
         self.assertFalse(admin_booking.paid_confirmed_by_id)
         self.assertFalse(admin_booking.paid_confirmed_at)
         start, end = self._next_slot()
+        base = {k: v for k, v in vals.items() if k != 'name'}
         manager_vals = dict(
-            vals, start_datetime=start, end_datetime=end)
+            base, start_datetime=start, end_datetime=end)
         manager_booking = self.Booking.with_user(
             self.manager_1).create(manager_vals)
         self.assertEqual(manager_booking.payment_status, 'unpaid')

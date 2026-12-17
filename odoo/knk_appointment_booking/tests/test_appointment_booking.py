@@ -579,7 +579,7 @@ class TestAppointmentBooking(TransactionCase):
     def test_pending_payment_blocks_availability_while_hold_valid(self):
         from odoo.fields import Datetime
         now_naive = Datetime.to_datetime(Datetime.now())
-        future_hold = Datetime.to_string(now_naive + __import__('datetime').timedelta(minutes=10))
+        future_hold = now_naive + __import__('datetime').timedelta(minutes=10)
         # pending_payment with a valid hold blocks availability.
         self.assertTrue(
             self.env['appointment.availability']._status_blocks(
@@ -588,7 +588,7 @@ class TestAppointmentBooking(TransactionCase):
     def test_pending_payment_expired_hold_releases_availability(self):
         from odoo.fields import Datetime
         now_naive = Datetime.to_datetime(Datetime.now())
-        past_hold = Datetime.to_string(now_naive - __import__('datetime').timedelta(minutes=10))
+        past_hold = now_naive - __import__('datetime').timedelta(minutes=10)
         # pending_payment with an expired hold does not block availability.
         self.assertFalse(
             self.env['appointment.availability']._status_blocks(
@@ -597,7 +597,7 @@ class TestAppointmentBooking(TransactionCase):
     def test_pending_confirmation_hold_expiry_unchanged(self):
         from odoo.fields import Datetime
         now_naive = Datetime.to_datetime(Datetime.now())
-        past_hold = Datetime.to_string(now_naive - __import__('datetime').timedelta(minutes=10))
+        past_hold = now_naive - __import__('datetime').timedelta(minutes=10)
         # Existing pending_confirmation expiry behavior is preserved.
         self.assertFalse(
             self.env['appointment.availability']._status_blocks(
