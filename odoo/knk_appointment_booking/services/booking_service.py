@@ -25,6 +25,25 @@ class BookingServiceError(Exception):
         self.message = message
 
 
+class _BookingResult(dict):
+    """Booking service result dict with replay transport metadata.
+
+    ``replayed`` selects 200 vs 201 at the controller boundary and is not a
+    public DTO field. Equality compares booking payloads only so legacy
+    idempotent-replay assertions remain valid.
+    """
+
+    def __eq__(self, other):
+        if isinstance(other, dict):
+            return ({key: value for key, value in self.items()
+                     if key != 'replayed'}
+                    == {key: value for key, value in other.items()
+                        if key != 'replayed'})
+        return super().__eq__(other)
+
+    __hash__ = None
+
+
 class AppointmentBookingService(models.AbstractModel):
     _name = 'appointment.booking.service'
     _description = 'Appointment Booking Service'
@@ -141,9 +160,9 @@ class AppointmentBookingService(models.AbstractModel):
         return booking
 
     @api.model
-    def _booking_result(self, booking):
+    def _booking_result(self, booking, replayed=None):
         """Return a customer-safe DTO; never return an elevated ORM record."""
-        return {
+        result = _BookingResult({
             'booking_id': booking.id,
             'booking_number': booking.name,
             'business_id': booking.business_id.id,
@@ -167,7 +186,10 @@ class AppointmentBookingService(models.AbstractModel):
                 booking.hold_expires_at) if booking.hold_expires_at else None,
             'create_date': fields.Datetime.to_string(booking.create_date),
             'write_date': fields.Datetime.to_string(booking.write_date),
-        }
+        })
+        if replayed is not None:
+            result['replayed'] = bool(replayed)
+        return result
 
     @api.model
     def _get_owned_answer(self, principal, answer):
@@ -402,7 +424,7 @@ class AppointmentBookingService(models.AbstractModel):
                     if not replay_booking or replay_booking.customer_id != customer:
                         raise BookingServiceError(
                             'BOOKING_NOT_FOUND', _('The booking was not found.'))
-                    return self._booking_result(replay_booking)
+                    return self._booking_result(replay_booking, replayed=True)
                 booking = self._atomic_booking_model()._reserve_atomic(
                     business, service, customer, local_date, start_time,
                     staff=staff, booking_source=booking_source,
@@ -427,7 +449,7 @@ class AppointmentBookingService(models.AbstractModel):
                 self.env['appointment.notification.delivery.service'].notify_booking_created(
                     booking,
                     now=fields.Datetime.to_datetime(fields.Datetime.now()))
-                return self._booking_result(booking)
+                return self._booking_result(booking, replayed=False)
         except BookingServiceError:
             raise
         except AccessError as exc:

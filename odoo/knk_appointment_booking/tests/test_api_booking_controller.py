@@ -193,7 +193,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         body = resp.json()
         self.assertIn('data', body)
         self.assertIn('meta', body)
@@ -361,7 +361,7 @@ class TestBookingController(HttpCase):
 
         # First request creates the booking
         resp1 = self._post('/api/v1/bookings', payload, headers=headers)
-        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp1.status_code, 201)
         booking_id_1 = resp1.json()['data']['booking_id']
 
         # Same key + same payload returns the same booking
@@ -385,7 +385,7 @@ class TestBookingController(HttpCase):
         headers['Idempotency-Key'] = 'test-key-2'
 
         resp1 = self._post('/api/v1/bookings', payload1, headers=headers)
-        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp1.status_code, 201)
 
         resp2 = self._post('/api/v1/bookings', payload2, headers=headers)
         self.assertEqual(resp2.status_code, 409)
@@ -411,7 +411,7 @@ class TestBookingController(HttpCase):
         headers['Idempotency-Key'] = 'test-key-3'
 
         resp1 = self._post('/api/v1/bookings', payload, headers=headers)
-        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp1.status_code, 201)
 
         resp2 = self._post('/api/v1/bookings', payload, headers=headers)
         self.assertEqual(resp2.status_code, 200)
@@ -434,7 +434,7 @@ class TestBookingController(HttpCase):
         # Create a booking first
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         created_booking_id = resp.json()['data']['booking_id']
 
         resp = self._get('/api/v1/bookings', headers=self._bearer(access_token))
@@ -454,7 +454,7 @@ class TestBookingController(HttpCase):
         # Customer A creates a booking
         resp_a = self._post('/api/v1/bookings', self._make_booking_payload(),
                             headers=self._bearer(access_token_a))
-        self.assertEqual(resp_a.status_code, 200)
+        self.assertEqual(resp_a.status_code, 201)
 
         # Customer B lists their bookings - should not see A's
         resp_b = self._get('/api/v1/bookings', headers=self._bearer(access_token_b))
@@ -490,7 +490,7 @@ class TestBookingController(HttpCase):
         # Create a confirmed booking
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
 
         resp = self._get(
             '/api/v1/bookings?status_group=upcoming',
@@ -511,7 +511,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         resp = self._get(f'/api/v1/bookings/{booking_id}',
@@ -531,7 +531,7 @@ class TestBookingController(HttpCase):
 
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token_a))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # Customer B tries to access Customer A's booking
@@ -561,7 +561,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # Confirm the booking first (service creates as pending_confirmation
@@ -579,7 +579,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         cancel_resp = self._post(
@@ -594,7 +594,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         cancel_resp = self._post(
@@ -609,7 +609,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # First cancellation
@@ -634,7 +634,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # Cancel once
@@ -662,7 +662,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # Reschedule to a different time on the same day
@@ -679,7 +679,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         reschedule_resp = self._post(
@@ -723,7 +723,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # Try to reschedule to the same slot (already occupied by this booking
@@ -755,7 +755,7 @@ class TestBookingController(HttpCase):
 
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token_a))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         # Customer B tries to reschedule Customer A's booking
@@ -772,7 +772,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
-        self.assertEqual(create_resp.status_code, 200)
+        self.assertEqual(create_resp.status_code, 201)
         booking_id = create_resp.json()['data']['booking_id']
 
         resp = self._post(
@@ -793,7 +793,7 @@ class TestBookingController(HttpCase):
         _session_a, token_a = self._create_access_token()
         resp1 = self._post('/api/v1/bookings', self._make_booking_payload(),
                            headers=self._bearer(token_a))
-        self.assertEqual(resp1.status_code, 200)
+        self.assertEqual(resp1.status_code, 201)
         _session_b, token_b = self._create_access_token(
             customer=self.customer_b)
         resp2 = self._post('/api/v1/bookings', self._make_booking_payload(),
@@ -1042,6 +1042,93 @@ class TestBookingController(HttpCase):
                 self.assertEqual(data['reschedule_eligible'], can_reschedule)
 
     # ------------------------------------------------------------------
+    # WP2-E-5-G-1d — 201/200, body allow-list, list filters
+    # ------------------------------------------------------------------
+
+    def test_create_booking_returns_201_new_and_200_replay(self):
+        _session, access_token = self._create_access_token()
+        payload = self._make_booking_payload()
+        headers = dict(self._bearer(access_token))
+        headers['Idempotency-Key'] = 'g1d-new-replay'
+        first = self._post('/api/v1/bookings', payload, headers=headers)
+        self.assertEqual(first.status_code, 201)
+        self.assertNotIn('replayed', first.json()['data'])
+        replay = self._post('/api/v1/bookings', payload, headers=headers)
+        self.assertEqual(replay.status_code, 200)
+        self.assertNotIn('replayed', replay.json()['data'])
+        self.assertEqual(
+            first.json()['data']['booking_id'],
+            replay.json()['data']['booking_id'])
+
+    def test_create_booking_rejects_unknown_and_client_fields(self):
+        _session, access_token = self._create_access_token()
+        payload = self._make_booking_payload(
+            unknown_field='x',
+            customer_id=self.customer_b.id,
+            price=1,
+            payment_status='paid',
+            status='completed')
+        resp = self._post('/api/v1/bookings', payload,
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        error = resp.json()['error']
+        self.assertEqual(error['code'], 'VALIDATION_ERROR')
+        self.assertEqual(
+            set(error['details']['fields']),
+            {'unknown_field', 'customer_id', 'price',
+             'payment_status', 'status'})
+
+    def test_cancel_rejects_unknown_body_fields(self):
+        booking = self._create_booking_in_state('confirmed')
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'Plans changed', 'unknown_field': 'x',
+             'customer_id': self.customer_b.id},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        error = resp.json()['error']
+        self.assertEqual(error['code'], 'VALIDATION_ERROR')
+        self.assertEqual(
+            set(error['details']['fields']),
+            {'unknown_field', 'customer_id'})
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'confirmed')
+
+    def test_reschedule_rejects_unknown_body_fields(self):
+        booking = self._create_booking_in_state('confirmed')
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/reschedule',
+            {'appointment_date': self.TEST_DATE.isoformat(),
+             'start_time': '11:00',
+             'unknown_field': 'x',
+             'status': 'cancelled',
+             'price': 0},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        error = resp.json()['error']
+        self.assertEqual(error['code'], 'VALIDATION_ERROR')
+        self.assertEqual(
+            set(error['details']['fields']),
+            {'unknown_field', 'status', 'price'})
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'confirmed')
+
+    def test_list_bookings_status_filter(self):
+        confirmed = self._create_booking_in_state('confirmed')
+        cancelled = self._create_booking_in_state('cancelled')
+        _session, access_token = self._create_access_token()
+        resp = self._get('/api/v1/bookings?status=cancelled',
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()['data']['items']
+        self.assertEqual([item['booking_id'] for item in items],
+                         [cancelled.id])
+        self.assertNotIn(confirmed.id,
+                         [item['booking_id'] for item in items])
+
+    # ------------------------------------------------------------------
     # API contract
     # ------------------------------------------------------------------
 
@@ -1049,7 +1136,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         body = resp.json()
         self.assertIn('meta', body)
         self.assertIn('request_id', body['meta'])
@@ -1060,7 +1147,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         text = resp.text
         self.assertNotIn('customer_id', text)
         self.assertNotIn('access_token_hash', text)
@@ -1070,7 +1157,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         data = resp.json()['data']
         # Decimal string
         self.assertEqual(data['total_amount'], '500.00')
@@ -1109,7 +1196,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         data = resp.json()['data']
         self.assertEqual(set(data.keys()), expected_keys)
 
@@ -1118,7 +1205,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         data = resp.json()['data']
         self.assertEqual(data['date'], self.TEST_DATE.isoformat())
         # 10:00 Asia/Kolkata = 04:30 UTC
@@ -1134,7 +1221,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         booking_id = resp.json()['data']['booking_id']
         resp = self._get(f'/api/v1/bookings/{booking_id}',
                          headers=self._bearer(access_token))
@@ -1149,7 +1236,7 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         text = resp.text
         private_fields = [
             'customer_id', 'internal_notes', 'access_token_hash',

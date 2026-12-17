@@ -58,10 +58,22 @@ BOOKING_RESCHEDULE_FIELDS = {
 }
 
 # Allowed booking list query params
-BOOKING_LIST_PARAMS = {'status_group', 'limit', 'offset'}
+BOOKING_LIST_PARAMS = {'status_group', 'status', 'limit', 'offset'}
 
 # Booking source for API-created bookings
 BOOKING_SOURCE_API = 'website'
+
+
+def _reject_unknown_body_fields(body, allowed):
+    """Reject request body fields outside the endpoint's allow-list."""
+    unknown = sorted(set(body) - set(allowed))
+    if unknown:
+        raise APIError(
+            'VALIDATION_ERROR',
+            'Unknown field(s): %s.' % ', '.join(unknown),
+            http_status=422,
+            details={'fields': {name: 'Unknown field.' for name in unknown}},
+        )
 
 
 def _utc_z(dt):
@@ -254,6 +266,7 @@ class BookingController(http.Controller):
         try:
             reject_unsupported_params(kwargs, {})
             body = parse_json_body()
+            _reject_unknown_body_fields(body, BOOKING_CREATE_FIELDS)
 
             # Resolve authenticated customer from bearer token
             session = require_access_token(request_id)
@@ -364,8 +377,9 @@ class BookingController(http.Controller):
                 return error_response(exc.code, exc.message, request_id,
                                       status=status)
 
+            status_code = 200 if result.get('replayed') else 201
             return success_response(_booking_dto_from_result(result),
-                                    request_id, status=200)
+                                    request_id, status=status_code)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
@@ -390,10 +404,13 @@ class BookingController(http.Controller):
             limit, offset = paginate_params(
                 kwargs.get('limit'), kwargs.get('offset'))
             status_group = kwargs.get('status_group')
+            status = kwargs.get('status')
 
             Booking = request.env['appointment.booking'].sudo()
             domain = [('customer_id', '=', customer.id)]
 
+            if status:
+                domain = domain + [('booking_status', '=', status)]
             if status_group == 'upcoming':
                 now_utc = fields.Datetime.now()
                 domain = domain + [
@@ -472,6 +489,7 @@ class BookingController(http.Controller):
         try:
             reject_unsupported_params(kwargs, {})
             body = parse_json_body()
+            _reject_unknown_body_fields(body, BOOKING_CANCEL_FIELDS)
 
             session = require_access_token(request_id)
             customer = session.customer_id
@@ -526,6 +544,7 @@ class BookingController(http.Controller):
         try:
             reject_unsupported_params(kwargs, {})
             body = parse_json_body()
+            _reject_unknown_body_fields(body, BOOKING_RESCHEDULE_FIELDS)
 
             session = require_access_token(request_id)
             customer = session.customer_id

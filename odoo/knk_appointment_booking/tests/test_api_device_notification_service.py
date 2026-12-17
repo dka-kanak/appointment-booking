@@ -1012,7 +1012,7 @@ class TestTransactionalOutbox(HttpCase):
                      'Idempotency-Key': uuid4().hex},
             method='POST',
         )
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         body = resp.json()
         booking_id = body['data']['booking_id']
         # Notification created.
@@ -1082,7 +1082,7 @@ class TestTransactionalOutbox(HttpCase):
                      'Idempotency-Key': uuid4().hex},
             method='POST',
         )
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         booking_id = resp.json()['data']['booking_id']
         # Cancel it.
         cancel_resp = self.url_open(
@@ -1453,7 +1453,7 @@ class TestPaymentSeparation(HttpCase):
                      'Idempotency-Key': uuid4().hex},
             method='POST',
         )
-        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.status_code, 201)
         data = resp.json()['data']
         self.assertEqual(data['payment_status'], 'unpaid')
         # Booking creation must not initiate a payment transaction.

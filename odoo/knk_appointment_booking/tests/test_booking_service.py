@@ -95,6 +95,21 @@ class TestAppointmentBookingService(TransactionCase):
         self.assertEqual(args[:3], (self.business, self.service, self.customer))
         self.assertEqual(kwargs['staff'], self.staff)
 
+    def test_create_result_marks_replayed_flag(self):
+        with patch.object(type(self.Booking), '_reserve_atomic',
+                          return_value=self.booking):
+            first = self.ServiceLayer._create_booking(
+                self.customer, self.business, self.service,
+                date(2027, 1, 10), '11:00', staff=self.staff,
+                idempotency_context='replayed-flag-key')
+            replay = self.ServiceLayer._create_booking(
+                self.customer, self.business, self.service,
+                date(2027, 1, 10), '11:00', staff=self.staff,
+                idempotency_context='replayed-flag-key')
+        self.assertIs(first['replayed'], False)
+        self.assertIs(replay['replayed'], True)
+        self.assertEqual(first['booking_id'], replay['booking_id'])
+
     def test_create_rejects_cross_business_service(self):
         with self.assertRaises(BookingServiceError) as error:
             self.ServiceLayer._create_booking(
