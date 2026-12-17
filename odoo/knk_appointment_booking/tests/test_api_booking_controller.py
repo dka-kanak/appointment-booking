@@ -9,9 +9,13 @@ isolation, idempotency, and booking lifecycle behaviour.
 """
 
 from datetime import UTC, date, datetime, time, timedelta
+from unittest.mock import patch
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from odoo.addons.knk_appointment_booking.services.booking_service import (
+    BookingServiceError,
+)
 from odoo.tests.common import HttpCase, new_test_user
 
 
@@ -569,7 +573,7 @@ class TestBookingController(HttpCase):
             headers=self._bearer(access_token))
         self.assertEqual(cancel_resp.status_code, 422)
         body = cancel_resp.json()
-        self.assertEqual(body['error']['code'], 'CANCELLATION_REASON_REQUIRED')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     def test_cancel_repeated_idempotent(self):
         _session, access_token = self._create_access_token()
@@ -681,7 +685,7 @@ class TestBookingController(HttpCase):
             {'appointment_date': self.TEST_DATE.isoformat(),
              'start_time': '11:00'},
             headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 400)
+        self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'RESCHEDULE_NOT_ALLOWED')
 
@@ -750,6 +754,127 @@ class TestBookingController(HttpCase):
         data = resp.json()['data']
         self.assertEqual(data['business_id'], self.business.id)
         self.assertEqual(data['service_id'], self.service.id)
+
+    # ------------------------------------------------------------------
+    # HTTP status / error-code mapping (WP2-E-5-G-1b)
+    # ------------------------------------------------------------------
+
+    def test_create_booking_slot_unavailable_returns_409(self):
+        _session_a, token_a = self._create_access_token()
+        resp1 = self._post('/api/v1/bookings', self._make_booking_payload(),
+                           headers=self._bearer(token_a))
+        self.assertEqual(resp1.status_code, 200)
+        _session_b, token_b = self._create_access_token(
+            customer=self.customer_b)
+        resp2 = self._post('/api/v1/bookings', self._make_booking_payload(),
+                           headers=self._bearer(token_b))
+        self.assertEqual(resp2.status_code, 409)
+        self.assertEqual(resp2.json()['error']['code'], 'SLOT_UNAVAILABLE')
+
+    def test_create_booking_service_validation_error_returns_422(self):
+        _session, access_token = self._create_access_token()
+        payload = self._make_booking_payload(
+            answers=[{'question_id': 999999, 'value': 'x'}])
+        resp = self._post('/api/v1/bookings', payload,
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+
+    def test_create_booking_idempotency_in_progress_returns_409(self):
+        _session, access_token = self._create_access_token()
+        with patch.object(
+                type(self.BookingService), '_create_booking',
+                side_effect=BookingServiceError(
+                    'IDEMPOTENCY_IN_PROGRESS', 'Processing.')):
+            resp = self._post('/api/v1/bookings',
+                              self._make_booking_payload(),
+                              headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()['error']['code'],
+                         'IDEMPOTENCY_IN_PROGRESS')
+
+    def test_create_booking_conflict_returns_409(self):
+        _session, access_token = self._create_access_token()
+        with patch.object(
+                type(self.BookingService), '_create_booking',
+                side_effect=BookingServiceError(
+                    'BOOKING_CONFLICT', 'Double booking.')):
+            resp = self._post('/api/v1/bookings',
+                              self._make_booking_payload(),
+                              headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()['error']['code'], 'BOOKING_CONFLICT')
+
+    def test_cancel_non_cancellable_booking_returns_422_validation_error(self):
+        booking = self.Booking.create({
+            'business_id': self.business.id,
+            'service_id': self.service.id,
+            'staff_id': self.staff.id,
+            'customer_id': self.customer.id,
+            'start_datetime': datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10),
+            'end_datetime': datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10, minutes=30),
+            'booking_status': 'draft',
+            'payment_status': 'unpaid',
+            'booking_timezone': 'Asia/Kolkata',
+            'appointment_date': self.TEST_DATE,
+            'buffer_before_snapshot': 0,
+            'buffer_after_snapshot': 0,
+        })
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            f'/api/v1/bookings/{booking.id}/cancel',
+            {'reason': 'Change of plans'},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+
+    def test_cancel_service_error_mappings(self):
+        cases = [
+            ('VALIDATION_ERROR', 422, 'VALIDATION_ERROR'),
+            ('CANCELLATION_DEADLINE_PASSED', 422,
+             'CANCELLATION_DEADLINE_PASSED'),
+            ('INVALID_BOOKING_STATUS', 422, 'VALIDATION_ERROR'),
+        ]
+        _session, access_token = self._create_access_token()
+        create_resp = self._post('/api/v1/bookings',
+                                 self._make_booking_payload(),
+                                 headers=self._bearer(access_token))
+        booking_id = create_resp.json()['data']['booking_id']
+        for code, expected_status, expected_code in cases:
+            with self.subTest(code=code), patch.object(
+                    type(self.BookingService), '_cancel_booking',
+                    side_effect=BookingServiceError(code, 'Error.')):
+                resp = self._post(
+                    f'/api/v1/bookings/{booking_id}/cancel',
+                    {'reason': 'Change of plans'},
+                    headers=self._bearer(access_token))
+            self.assertEqual(resp.status_code, expected_status)
+            self.assertEqual(resp.json()['error']['code'], expected_code)
+
+    def test_reschedule_service_error_mappings(self):
+        cases = [
+            ('VALIDATION_ERROR', 422, 'VALIDATION_ERROR'),
+            ('INVALID_BOOKING_STATUS', 422, 'VALIDATION_ERROR'),
+            ('BOOKING_CONFLICT', 409, 'BOOKING_CONFLICT'),
+        ]
+        _session, access_token = self._create_access_token()
+        create_resp = self._post('/api/v1/bookings',
+                                 self._make_booking_payload(),
+                                 headers=self._bearer(access_token))
+        booking_id = create_resp.json()['data']['booking_id']
+        for code, expected_status, expected_code in cases:
+            with self.subTest(code=code), patch.object(
+                    type(self.BookingService), '_reschedule_booking',
+                    side_effect=BookingServiceError(code, 'Error.')):
+                resp = self._post(
+                    f'/api/v1/bookings/{booking_id}/reschedule',
+                    {'appointment_date': self.TEST_DATE.isoformat(),
+                     'start_time': '11:00'},
+                    headers=self._bearer(access_token))
+            self.assertEqual(resp.status_code, expected_status)
+            self.assertEqual(resp.json()['error']['code'], expected_code)
 
     # ------------------------------------------------------------------
     # API contract

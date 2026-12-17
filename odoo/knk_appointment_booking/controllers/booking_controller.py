@@ -346,8 +346,17 @@ class BookingController(http.Controller):
                     answers=answers,
                 )
             except BookingServiceError as exc:
-                status = 409 if exc.code == 'IDEMPOTENCY_CONFLICT' else \
-                    404 if exc.code == 'BOOKING_NOT_FOUND' else 400
+                if exc.code in ('IDEMPOTENCY_CONFLICT',
+                                'IDEMPOTENCY_IN_PROGRESS',
+                                'SLOT_UNAVAILABLE',
+                                'BOOKING_CONFLICT'):
+                    status = 409
+                elif exc.code == 'BOOKING_NOT_FOUND':
+                    status = 404
+                elif exc.code == 'VALIDATION_ERROR':
+                    status = 422
+                else:
+                    status = 400
                 return error_response(exc.code, exc.message, request_id,
                                       status=status)
 
@@ -465,7 +474,7 @@ class BookingController(http.Controller):
 
             reason = body.get('reason', '')
             if not isinstance(reason, str) or not reason.strip():
-                raise APIError('CANCELLATION_REASON_REQUIRED',
+                raise APIError('VALIDATION_ERROR',
                                'A cancellation reason is required.',
                                http_status=422)
 
@@ -475,8 +484,21 @@ class BookingController(http.Controller):
                     customer, booking_id, reason.strip(),
                     actor_kind='customer')
             except BookingServiceError as exc:
-                return error_response(exc.code, exc.message, request_id,
-                                      status=404 if exc.code == 'BOOKING_NOT_FOUND' else 400)
+                code = exc.code
+                if exc.code in ('CANCELLATION_NOT_ALLOWED',
+                                'INVALID_BOOKING_STATUS',
+                                'CANCELLATION_REASON_REQUIRED'):
+                    code = 'VALIDATION_ERROR'
+                    status = 422
+                elif exc.code == 'BOOKING_NOT_FOUND':
+                    status = 404
+                elif exc.code in ('CANCELLATION_DEADLINE_PASSED',
+                                  'VALIDATION_ERROR'):
+                    status = 422
+                else:
+                    status = 400
+                return error_response(code, exc.message, request_id,
+                                      status=status)
 
             return success_response(_booking_dto_from_result(result),
                                     request_id, status=200)
@@ -557,9 +579,20 @@ class BookingController(http.Controller):
                     appointment_date.strip(), start_time.strip(),
                     staff=staff_rec, actor_kind='customer')
             except BookingServiceError as exc:
-                status = 409 if exc.code == 'SLOT_UNAVAILABLE' else \
-                    404 if exc.code == 'BOOKING_NOT_FOUND' else 400
-                return error_response(exc.code, exc.message, request_id,
+                code = exc.code
+                if exc.code in ('SLOT_UNAVAILABLE', 'BOOKING_CONFLICT'):
+                    status = 409
+                elif exc.code == 'BOOKING_NOT_FOUND':
+                    status = 404
+                elif exc.code in ('RESCHEDULE_NOT_ALLOWED',
+                                  'VALIDATION_ERROR',
+                                  'INVALID_BOOKING_STATUS'):
+                    if exc.code == 'INVALID_BOOKING_STATUS':
+                        code = 'VALIDATION_ERROR'
+                    status = 422
+                else:
+                    status = 400
+                return error_response(code, exc.message, request_id,
                                       status=status)
 
             return success_response(_booking_dto_from_result(result),
