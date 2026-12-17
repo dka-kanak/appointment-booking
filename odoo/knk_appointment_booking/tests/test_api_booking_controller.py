@@ -171,17 +171,29 @@ class TestBookingController(HttpCase):
         self.assertEqual(data['staff_id'], self.staff.id)
         self.assertEqual(data['status'], 'pending_confirmation')
         self.assertEqual(data['payment_status'], 'unpaid')
-        self.assertEqual(data['appointment_date'], self.TEST_DATE.isoformat())
+        self.assertEqual(data['payment_option'], None)
+        self.assertEqual(data['payment_reference'], None)
+        self.assertEqual(data['reconciliation_required'], False)
+        self.assertEqual(data['date'], self.TEST_DATE.isoformat())
         self.assertEqual(data['currency'], (self.service.currency_id or self.business.currency_id).name)
         self.assertEqual(data['total_amount'], '500.00')
-        self.assertIsInstance(data['duration'], int)
-        self.assertEqual(data['cancellation_reason'], False)
+        self.assertEqual(data['cancellation_reason'], None)
+        self.assertEqual(data['rescheduled_from_id'], None)
+        self.assertEqual(data['hold_active'], False)
+        self.assertEqual(data['hold_expires_at'], None)
+        self.assertEqual(data['cancellation_eligible'], True)
+        self.assertEqual(data['reschedule_eligible'], True)
         self.assertEqual(
-            data['start_datetime'],
+            data['start_datetime_utc'],
             '%sT04:30:00Z' % self.TEST_DATE.isoformat())
         self.assertEqual(
-            data['end_datetime'],
+            data['end_datetime_utc'],
             '%sT05:00:00Z' % self.TEST_DATE.isoformat())
+        self.assertIsInstance(data['created_at'], str)
+        self.assertTrue(data['created_at'].endswith('Z'))
+        self.assertIsInstance(data['updated_at'], str)
+        self.assertTrue(data['updated_at'].endswith('Z'))
+        self.assertEqual(data['timezone'], 'Asia/Kolkata')
 
     def test_create_booking_missing_fields(self):
         _session, access_token = self._create_access_token()
@@ -627,7 +639,7 @@ class TestBookingController(HttpCase):
             headers=self._bearer(access_token))
         self.assertEqual(reschedule_resp.status_code, 200)
         data = reschedule_resp.json()['data']
-        self.assertEqual(data['start_datetime'], '%sT08:30:00Z' % self.TEST_DATE.isoformat())
+        self.assertEqual(data['start_datetime_utc'], '%sT08:30:00Z' % self.TEST_DATE.isoformat())
 
     def test_reschedule_pending_confirmation_booking(self):
         _session, access_token = self._create_access_token()
@@ -775,6 +787,85 @@ class TestBookingController(HttpCase):
         # ISO currency code (non-empty string)
         self.assertIsInstance(data['currency'], str)
         self.assertTrue(len(data['currency']) > 0)
-        # Integer duration
-        self.assertIsInstance(data['duration'], int)
-        self.assertEqual(data['duration'], 30)
+        # Payment fields always null/false for now
+        self.assertEqual(data['payment_reference'], None)
+        self.assertEqual(data['reconciliation_required'], False)
+        # New DTO keys present
+        self.assertEqual(data['payment_option'], None)
+        self.assertEqual(data['business_name'], 'WP2E3 Business')
+        self.assertEqual(data['service_name'], 'Haircut')
+        self.assertEqual(data['staff_name'], 'Raj Sharma')
+        self.assertEqual(data['hold_active'], False)
+        self.assertEqual(data['hold_expires_at'], None)
+        self.assertEqual(data['cancellation_eligible'], True)
+        self.assertEqual(data['reschedule_eligible'], True)
+        self.assertEqual(data['rescheduled_from_id'], None)
+        self.assertTrue(data['created_at'].endswith('Z'))
+        self.assertTrue(data['updated_at'].endswith('Z'))
+
+    def test_dto_exact_key_set(self):
+        """DTO contains exactly the §5.10 keys, no more, no less."""
+        expected_keys = {
+            'booking_id', 'booking_number', 'business_id', 'business_name',
+            'service_id', 'service_name', 'staff_id', 'staff_name', 'status',
+            'payment_option', 'payment_status', 'payment_reference',
+            'reconciliation_required', 'total_amount', 'currency', 'date',
+            'start_time', 'end_time', 'timezone', 'start_datetime_utc',
+            'end_datetime_utc', 'hold_active', 'hold_expires_at',
+            'cancellation_eligible', 'reschedule_eligible',
+            'cancellation_reason', 'rescheduled_from_id', 'created_at',
+            'updated_at',
+        }
+        _session, access_token = self._create_access_token()
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(set(data.keys()), expected_keys)
+
+    def test_dto_local_date_time_vs_timezone(self):
+        """date/start_time/end_time reflect business-local time."""
+        _session, access_token = self._create_access_token()
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['date'], self.TEST_DATE.isoformat())
+        # 10:00 Asia/Kolkata = 04:30 UTC
+        self.assertEqual(data['start_time'], '10:00')
+        self.assertEqual(data['end_time'], '10:30')
+        self.assertEqual(data['timezone'], 'Asia/Kolkata')
+        # UTC Z format
+        self.assertTrue(data['start_datetime_utc'].endswith('Z'))
+        self.assertTrue(data['end_datetime_utc'].endswith('Z'))
+
+    def test_dto_hold_active_false_for_pending_confirmation(self):
+        """hold_active is False for pending_confirmation (no online payment)."""
+        _session, access_token = self._create_access_token()
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        booking_id = resp.json()['data']['booking_id']
+        resp = self._get(f'/api/v1/bookings/{booking_id}',
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'pending_confirmation')
+        self.assertEqual(data['hold_active'], False)
+        self.assertEqual(data['hold_expires_at'], None)
+
+    def test_dto_no_private_fields(self):
+        """No internal fields leaked in DTO."""
+        _session, access_token = self._create_access_token()
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        text = resp.text
+        private_fields = [
+            'customer_id', 'internal_notes', 'access_token_hash',
+            'token_hash', 'idempotency_key', 'buffer_before_snapshot',
+            'buffer_after_snapshot', 'service_price', 'tax_amount',
+            'paid_confirmed_by_id', 'paid_confirmed_at',
+        ]
+        for field in private_fields:
+            self.assertNotIn(field, text)

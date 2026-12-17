@@ -145,9 +145,11 @@ class AppointmentBookingService(models.AbstractModel):
             'booking_id': booking.id,
             'booking_number': booking.name,
             'business_id': booking.business_id.id,
+            'business_name': booking.business_id.name,
             'service_id': booking.service_id.id,
             'staff_id': booking.staff_id.id,
             'status': booking.booking_status,
+            'payment_option': booking.payment_option,
             'payment_status': booking.payment_status,
             'appointment_date': fields.Date.to_string(booking.appointment_date),
             'start_datetime': fields.Datetime.to_string(booking.start_datetime),
@@ -159,6 +161,10 @@ class AppointmentBookingService(models.AbstractModel):
             'total_amount': booking.total_amount,
             'currency_id': booking.currency_id.id,
             'cancellation_reason': booking.cancellation_reason or False,
+            'hold_expires_at': fields.Datetime.to_string(
+                booking.hold_expires_at) if booking.hold_expires_at else None,
+            'create_date': fields.Datetime.to_string(booking.create_date),
+            'write_date': fields.Datetime.to_string(booking.write_date),
         }
 
     @api.model

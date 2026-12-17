@@ -19,7 +19,8 @@ No customer ID is ever accepted from the client.  No payment provider
 calls are made.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
+from zoneinfo import ZoneInfo
 
 from odoo import http, fields
 from odoo.exceptions import AccessError, ValidationError
@@ -85,53 +86,113 @@ def _currency_code(currency_id):
     return getattr(Currency, 'code', None) or Currency.name or ''
 
 
+def _local_time_str(dt, tz_name):
+    """Format a naive UTC datetime as HH:MM in the given IANA timezone."""
+    if not dt:
+        return None
+    if isinstance(dt, str):
+        dt = fields.Datetime.to_datetime(dt)
+    dt_utc = dt.replace(tzinfo=UTC)
+    try:
+        tz = ZoneInfo(tz_name or 'UTC')
+    except Exception:
+        tz = ZoneInfo('UTC')
+    return dt_utc.astimezone(tz).strftime('%H:%M')
+
+
 def _booking_dto_from_record(booking):
-    """Transform a booking record into the public DTO.
+    """Transform a booking record into the public Booking DTO (§5.10).
 
     Money values are decimal strings; currency is an ISO code; datetimes
-    use UTC Z formatting.
+    use UTC Z formatting; local date/times use the business timezone.
+    Never exposes internal notes, internal transaction IDs, or another
+    customer's data.
     """
+    status = booking.booking_status
+    hold_expires_at = booking.hold_expires_at
+    now_naive = fields.Datetime.to_datetime(fields.Datetime.now())
+    hold_active = (
+        status == 'pending_payment'
+        and hold_expires_at is not None
+        and hold_expires_at > now_naive
+    )
+    tz_name = booking.booking_timezone or 'UTC'
     return {
         'booking_id': booking.id,
         'booking_number': booking.name,
         'business_id': booking.business_id.id,
+        'business_name': booking.business_id.name,
         'service_id': booking.service_id.id,
-        'staff_id': booking.staff_id.id,
-        'status': booking.booking_status,
-        'payment_status': booking.payment_status,
-        'appointment_date': fields.Date.to_string(booking.appointment_date),
-        'start_datetime': _utc_z(booking.start_datetime),
-        'end_datetime': _utc_z(booking.end_datetime),
-        'timezone': booking.booking_timezone,
         'service_name': booking.service_name,
+        'staff_id': booking.staff_id.id,
         'staff_name': booking.staff_name,
-        'duration': booking.duration,
+        'status': status,
+        'payment_option': booking.payment_option or None,
+        'payment_status': booking.payment_status,
+        'payment_reference': None,
+        'reconciliation_required': False,
         'total_amount': _decimal_str(booking.total_amount),
         'currency': _currency_code(booking.currency_id.id),
-        'cancellation_reason': booking.cancellation_reason or False,
+        'date': fields.Date.to_string(booking.appointment_date),
+        'start_time': _local_time_str(booking.start_datetime, tz_name),
+        'end_time': _local_time_str(booking.end_datetime, tz_name),
+        'timezone': tz_name,
+        'start_datetime_utc': _utc_z(booking.start_datetime),
+        'end_datetime_utc': _utc_z(booking.end_datetime),
+        'hold_active': hold_active,
+        'hold_expires_at': _utc_z(hold_expires_at),
+        'cancellation_eligible': status != 'cancelled',
+        'reschedule_eligible': status not in ('pending_payment', 'cancelled'),
+        'cancellation_reason': booking.cancellation_reason or None,
+        'rescheduled_from_id': None,
+        'created_at': _utc_z(booking.create_date),
+        'updated_at': _utc_z(booking.write_date),
     }
 
 
 def _booking_dto_from_result(result):
-    """Transform a service-layer ``_booking_result`` dict into the public DTO."""
+    """Transform a service-layer ``_booking_result`` dict into the public
+    Booking DTO (§5.10). Same field set as ``_booking_dto_from_record``.
+    """
+    status = result['status']
+    hold_expires_at = result.get('hold_expires_at')
+    now_naive = fields.Datetime.to_datetime(fields.Datetime.now())
+    hold_active = (
+        status == 'pending_payment'
+        and hold_expires_at is not None
+        and hold_expires_at > now_naive
+    )
+    tz_name = result.get('timezone') or 'UTC'
     return {
         'booking_id': result['booking_id'],
         'booking_number': result['booking_number'],
         'business_id': result['business_id'],
+        'business_name': result.get('business_name'),
         'service_id': result['service_id'],
-        'staff_id': result['staff_id'],
-        'status': result['status'],
-        'payment_status': result['payment_status'],
-        'appointment_date': result['appointment_date'],
-        'start_datetime': _utc_z(result['start_datetime']),
-        'end_datetime': _utc_z(result['end_datetime']),
-        'timezone': result['timezone'],
         'service_name': result['service_name'],
+        'staff_id': result['staff_id'],
         'staff_name': result['staff_name'],
-        'duration': result['duration'],
+        'status': status,
+        'payment_option': result.get('payment_option') or None,
+        'payment_status': result['payment_status'],
+        'payment_reference': None,
+        'reconciliation_required': False,
         'total_amount': _decimal_str(result['total_amount']),
         'currency': _currency_code(result['currency_id']),
-        'cancellation_reason': result['cancellation_reason'] or False,
+        'date': result['appointment_date'],
+        'start_time': _local_time_str(result['start_datetime'], tz_name),
+        'end_time': _local_time_str(result['end_datetime'], tz_name),
+        'timezone': tz_name,
+        'start_datetime_utc': _utc_z(result['start_datetime']),
+        'end_datetime_utc': _utc_z(result['end_datetime']),
+        'hold_active': hold_active,
+        'hold_expires_at': _utc_z(hold_expires_at),
+        'cancellation_eligible': status != 'cancelled',
+        'reschedule_eligible': status not in ('pending_payment', 'cancelled'),
+        'cancellation_reason': result.get('cancellation_reason') or None,
+        'rescheduled_from_id': None,
+        'created_at': _utc_z(result.get('create_date')),
+        'updated_at': _utc_z(result.get('write_date')),
     }
 
 
