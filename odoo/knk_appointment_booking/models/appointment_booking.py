@@ -2,6 +2,8 @@
 
 import logging
 
+from datetime import timedelta
+
 from pytz import UnknownTimeZoneError, timezone as pytz_timezone, utc
 
 from odoo import SUPERUSER_ID, api, fields, models, _
@@ -70,6 +72,10 @@ class AppointmentBooking(models.Model):
     _ATOMIC_WRITE_TOKEN = object()
     _LIFECYCLE_WRITE_TOKEN = object()
     _MARK_AS_PAID_TOKEN = object()
+    _PAYMENT_OPTION_VALUES = frozenset({'online', 'pay_at_business'})
+    _PAYMENT_HOLD_DEFAULT_MINUTES = 10
+    _PAYMENT_HOLD_MIN_MINUTES = 1
+    _PAYMENT_HOLD_MAX_MINUTES = 10080
 
     _unique_booking_reference = models.UniqueIndex(
         '(name)',
@@ -287,6 +293,52 @@ class AppointmentBooking(models.Model):
         if self.env.uid == SUPERUSER_ID:
             return True
         return self.env.user.has_group('base.group_system')
+
+    @api.model
+    def _get_payment_hold_minutes(self):
+        """Return validated payment hold duration from Odoo Settings."""
+        raw = self.env['ir.config_parameter'].sudo().get_str(
+            'knk_appointment_booking.payment_hold_minutes')
+        if raw in (False, None, ''):
+            return self._PAYMENT_HOLD_DEFAULT_MINUTES
+        try:
+            minutes = int(str(raw).strip())
+        except (TypeError, ValueError):
+            minutes = None
+        if minutes is None or not (
+                self._PAYMENT_HOLD_MIN_MINUTES <= minutes
+                <= self._PAYMENT_HOLD_MAX_MINUTES):
+            _logger.warning(
+                'Invalid payment_hold_minutes configuration %r; using '
+                'default %s minutes.',
+                raw, self._PAYMENT_HOLD_DEFAULT_MINUTES)
+            return self._PAYMENT_HOLD_DEFAULT_MINUTES
+        return minutes
+
+    @api.model
+    def _normalize_creation_payment_option(self, service, payment_option):
+        """Validate the booking-create payment option snapshot.
+
+        Positive-payable bookings require exactly ``online`` or
+        ``pay_at_business``. Zero-payable bookings accept omitted/null only
+        and persist NULL; no third option exists.
+        """
+        # Creation snapshots service.price into service_price while discount
+        # and tax_amount default to 0, so service.price is the payable
+        # amount used by the existing total_amount computation.
+        payable = float(service.price or 0.0)
+        if payable > 0.0:
+            if not isinstance(payment_option, str) \
+                    or payment_option not in self._PAYMENT_OPTION_VALUES:
+                raise ValidationError(_(
+                    "A valid payment option is required for a payable "
+                    "booking."))
+            return payment_option
+        if payment_option is not None:
+            raise ValidationError(_(
+                "A payment option is not allowed for a zero-payable "
+                "booking."))
+        return None
 
     @api.model
     def _date_in_timezone(self, value, tz_name):
@@ -585,12 +637,36 @@ class AppointmentBooking(models.Model):
             raise AccessError(_(
                 "Payment fields must use a dedicated controlled payment "
                 "transition."))
+        if 'hold_expires_at' in vals \
+                and vals.get('booking_status') != 'pending_payment':
+            raise AccessError(_(
+                "A hold expiry can only be set when creating a pending "
+                "payment booking."))
         if 'booking_status' in vals:
-            if self.booking_status != 'draft' or vals['booking_status'] not in {
-                    'confirmed', 'pending_confirmation'}:
+            new_status = vals['booking_status']
+            if self.booking_status != 'draft' or new_status not in {
+                    'confirmed', 'pending_confirmation', 'pending_payment'}:
                 raise AccessError(_(
                     "The atomic reservation path can only confirm a new "
                     "draft booking."))
+            if new_status == 'pending_payment':
+                if self.payment_option != 'online':
+                    raise AccessError(_(
+                        "A pending payment booking requires the online "
+                        "payment option."))
+                hold = vals.get('hold_expires_at')
+                try:
+                    hold_value = (
+                        fields.Datetime.to_datetime(hold) if hold else None)
+                except (TypeError, ValueError):
+                    hold_value = None
+                if not hold_value:
+                    raise AccessError(_(
+                        "A pending payment booking requires a valid hold "
+                        "expiry."))
+            elif 'hold_expires_at' in vals:
+                raise AccessError(_(
+                    "Only a pending payment booking can carry a hold expiry."))
         return super().write(vals)
 
     def _write_lifecycle(self, vals, *, token=None):
@@ -749,7 +825,7 @@ class AppointmentBooking(models.Model):
     @api.model
     def _reserve_atomic(self, business, service, customer, local_date,
                         start_time, staff=None, booking_source='website',
-                        customer_notes=False, now=None):
+                        customer_notes=False, now=None, payment_option=None):
         """Atomically reserve an available slot and create its booking.
 
         This private server-side entry point is intended for trusted booking
@@ -778,6 +854,14 @@ class AppointmentBooking(models.Model):
         if reason:
             raise ValidationError(_(
                 "The business or service is not available for booking."))
+        payment_option = self._normalize_creation_payment_option(
+            service, payment_option)
+        if payment_option:
+            if payment_option not in \
+                    business._get_available_payment_option_codes(
+                        service=service):
+                raise ValidationError(_(
+                    "The selected payment option is not available."))
 
         candidates = Availability._resolve_candidates(business, service, staff)
         if not candidates:
@@ -802,28 +886,43 @@ class AppointmentBooking(models.Model):
         buffer_before, buffer_after = service._effective_buffers(business)
         status = 'confirmed' if business.confirmation_mode == 'auto' \
             else 'pending_confirmation'
-        booking = self.create({
-            'business_id': business.id,
-            'service_id': service.id,
-            'staff_id': selected_staff.id,
-            'customer_id': customer.id,
-            'booking_source': booking_source,
-            'customer_notes': customer_notes or False,
-            # Generic create is intentionally limited to non-blocking states.
-            'booking_status': 'draft',
-            'payment_status': 'unpaid',
-            'booking_timezone': result['timezone'],
-            'appointment_date': fields.Date.to_date(local_date),
-            'start_datetime': fields.Datetime.to_string(
-                slot['start'].replace(tzinfo=None)),
-            'end_datetime': fields.Datetime.to_string(
-                slot['end'].replace(tzinfo=None)),
-            'buffer_before_snapshot': buffer_before,
-            'buffer_after_snapshot': buffer_after,
-        })
-        # The staff lock and slot validation above authorize this transition.
-        booking._write_atomic(
-            {'booking_status': status}, token=self._ATOMIC_WRITE_TOKEN)
+        with self.env.cr.savepoint():
+            booking = self.create({
+                'business_id': business.id,
+                'service_id': service.id,
+                'staff_id': selected_staff.id,
+                'customer_id': customer.id,
+                'booking_source': booking_source,
+                'customer_notes': customer_notes or False,
+                # Generic create is intentionally limited to non-blocking states.
+                'booking_status': 'draft',
+                'payment_status': 'unpaid',
+                'booking_timezone': result['timezone'],
+                'appointment_date': fields.Date.to_date(local_date),
+                'start_datetime': fields.Datetime.to_string(
+                    slot['start'].replace(tzinfo=None)),
+                'end_datetime': fields.Datetime.to_string(
+                    slot['end'].replace(tzinfo=None)),
+                'buffer_before_snapshot': buffer_before,
+                'buffer_after_snapshot': buffer_after,
+            })
+            if payment_option:
+                booking._write_internal({'payment_option': payment_option})
+            # The staff lock and slot validation above authorize this transition.
+            if payment_option == 'online':
+                hold_base = (
+                    Availability._as_utc(now).replace(tzinfo=None)
+                    if now else fields.Datetime.to_datetime(
+                        fields.Datetime.now()))
+                hold_expires_at = hold_base + timedelta(
+                    minutes=self._get_payment_hold_minutes())
+                booking._write_atomic({
+                    'booking_status': 'pending_payment',
+                    'hold_expires_at': fields.Datetime.to_string(hold_expires_at),
+                }, token=self._ATOMIC_WRITE_TOKEN)
+            else:
+                booking._write_atomic(
+                    {'booking_status': status}, token=self._ATOMIC_WRITE_TOKEN)
         return booking
 
     def _reschedule_atomic(self, local_date, start_time, staff=None, now=None):

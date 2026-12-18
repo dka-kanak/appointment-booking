@@ -1,7 +1,7 @@
 # API Specification — Appointment & Booking Management System
 
-> **Status:** v1 contract derived from `docs/PRD.md` (authoritative; PRD §10, §8, §9, §11–13, §17–19).
-> Values marked **“PROPOSAL — approval required”** are technical defaults *not* stated in the PRD and must be approved before implementation. Everything else traces to the PRD section noted.
+> **Status:** v1 contract derived from `docs/PRD.md` (authoritative; PRD §10, §8, §9, §11–13, §17–19). Core payment policy (§§4–5) was frozen in WP2-E-5-E3 under PRD §9. Group E product/security decisions D1–D20 are approved in `docs/WP2-E-5_GROUP_E_PRODUCT_OWNER_DECISION_DOCUMENT.md` and reconciled here. **WP2-E-5 Step 2 payment API contract text is frozen in §7 (with booking DTOs in §5.10 and error matrix in §1.6): exact routes, request/response DTOs, stable error-code names, idempotency, failure/ambiguous outcomes and webhook behavior are specified.** Gate 2 (API/contract approval): **APPROVED** per explicit Product Owner engagement record; the frozen contract text is approved. Gate 3 (technical verification with evidence): **PASS** (Product Owner governance acceptance 2026-12-18 of combined M0 + E5 evidence baseline; E5 reconciliation executed 2026-12-18). Gate 4 (implementation authorization): **NOT GRANTED**. Group D historical status remains **EXECUTED READ-ONLY — READY WITH CONDITIONS — NOT PASSED**; provider runtime guarantees remain subject to E7-B authorized test-mode verification (E7-A official-documentation review complete 2026-12-18; E7-B not started).
+> Values marked **“PROPOSAL — approval required”** are technical defaults *not* stated in the PRD and must be approved before implementation. Everything else traces to the PRD section noted. Payment contract items explicitly frozen in §7 are no longer proposals; Gate 2 (API/contract approval) for that frozen text is **APPROVED**, while Gate 4 implementation authorization remains **NOT GRANTED**.
 > Owner: Odoo 20 custom module `knk_appointment_booking`. Mobile client: Flutter (iOS first release; Android future rollout). Odoo is the single source of truth.
 
 ---
@@ -73,19 +73,68 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 | 401 | `TOKEN_EXPIRED` | Access token expired; client must refresh once, then re-login |
 | 401 | `OTP_INVALID` / `OTP_EXPIRED` / `OTP_ATTEMPTS_EXCEEDED` | OTP failures (§3) |
 | 403 | `FORBIDDEN` | Authenticated caller may not perform this action **and revealing the resource's existence is acceptable** (e.g. caller's own resource in a state that forbids the action, revoked/reused refresh token presented by its holder). Never used for another customer's/business's resource |
-| 404 | `NOT_FOUND` | Resource does not exist, **or belongs to another customer/business and its existence must not be revealed** (no existence leak, §8) |
+| 404 | `NOT_FOUND` | Resource does not exist, **or belongs to another customer/business and its existence must not be revealed** (no existence leak, §8). Used for an unknown or non-owned `payment_reference` in payment endpoints |
 | 404 | `BOOKING_NOT_FOUND` | Booking id/number not found for this customer |
 | 409 | `SLOT_UNAVAILABLE` | Slot taken/invalid at re-validation (PRD §10.8 example) |
 | 409 | `BOOKING_CONFLICT` | Double-booking prevented server-side (PRD §18) |
-| 409 | `IDEMPOTENCY_CONFLICT` | Same `Idempotency-Key` reused with a different payload |
-| 422 | `VALIDATION_ERROR` | Field validation failed; `error.details` lists fields |
+| 409 | `IDEMPOTENCY_CONFLICT` | Same `Idempotency-Key` reused with a different canonical request payload (§1.10) |
+| 409 | `IDEMPOTENCY_IN_PROGRESS` | Same `Idempotency-Key` and same canonical payload while the first request still owns the in-flight operation **and the existing durable operation state cannot safely be returned**; when the durable state can be returned safely, use `200`/`202` per §7.1/§7.4 instead. Client retries with the same key/body after `Retry-After` |
+| 409 | `PAYMENT_IN_PROGRESS` | The booking already has an active durable payment intent (including a bound provider order) and the request uses a different idempotency key/attempt; no second provider order is created |
+| 409 | `PAYMENT_BINDING_CONFLICT` | Immutable payment binding conflict: provider payment ID is already bound elsewhere, or verified provider data mismatches the bound order/payment, business, account, environment, amount or currency; never rebind or mark paid |
+| 409 | `PAYMENT_HOLD_EXPIRED` | Payment initiation attempted for a `pending_payment` booking whose hold has expired; it cannot auto-confirm. Existing verified late outcomes remain accepted for manual reconciliation (§7.4, §7.8) |
+| 409 | `RECONCILIATION_REQUIRED` | Requested action is blocked because the payment outcome is `outcome_unknown` or a verified late/cancelled-booking outcome requires manual reconciliation; no automatic new provider order/confirmation |
+| 422 | `VALIDATION_ERROR` | Field validation failed or the booking/request is not eligible (for example online payment requested for a non-eligible booking); `error.details` lists fields/reason |
 | 422 | `CANCELLATION_DEADLINE_PASSED` | Cancellation blocked by policy (PRD §7.1) |
 | 422 | `RESCHEDULE_NOT_ALLOWED` | Reschedule blocked by policy/status (PRD §7.2) |
-| 422 | `PAYMENT_REQUIRED` | Booking needs payment before confirmation (PRD §6) |
-| 422 | `PAYMENT_NOT_VERIFIABLE` | Server-side provider verification failed (§7) |
+| 422 | `PAYMENT_REQUIRED` | Paid service has no enabled payment option, or the booking needs payment before confirmation (PRD §9.5) |
+| 422 | `PAYMENT_NOT_VERIFIABLE` | Server-side provider verification failed: invalid, inconsistent, incomplete, or unverifiable provider evidence (including missing/tampered signature, internally contradictory or incomplete provider data, or no authoritative verifiable provider outcome); booking/payment is not marked paid or failed on unverifiable evidence. An authoritative provider-confirmed failure is a normal `200` Payment DTO with `payment_status: "failed"` (§7.4) |
+| 422 | `PAYMENT_OPTION_NOT_AVAILABLE` | Requested supported payment option is unavailable for the booking or new payment initiation (PRD §9.5, §7.1) |
 | 429 | `RATE_LIMITED` | Rate limit exceeded; `Retry-After` header set |
 | 503 | `AUTH_NOT_CONFIGURED` | Authentication secret/keyring not configured on the deployment (fail closed; no secret material exposed) |
+| 503 | `WEBHOOK_STORAGE_UNAVAILABLE` | Provider-facing webhook only: durable acceptance (receipt/quarantine/conflict storage) or quarantine capacity is unavailable; provider must retry; no partial receipt/state is committed (§7.5) |
 | 500 | `INTERNAL_ERROR` | Unexpected server error; never expose stack traces/SQL |
+
+**Payment contract HTTP/status additions (frozen text, API/contract approval pending):**
+
+- HTTP `201 Created` is used by `POST /payments/initiate` only when a durable payment intent is created **and** the provider order is successfully bound (Payment DTO). It is not used for replay.
+- HTTP `202 Accepted` is used by payment initiate/verify when the operation returns a durable non-terminal state in the normal `{data, meta}` success envelope, including `intent_persisted`, `dispatch_not_started`, `provider_request_in_progress` and `outcome_unknown`. It is not an error and must not be treated by the client as success or failure.
+- HTTP `200 OK` is used for safe idempotent replay/current terminal state for that operation (for example an already-bound provider order or `known_failed_no_order` on initiate replay), safe reads, and verified explicit payment outcomes (including authoritative provider-confirmed failure or late success recorded for reconciliation), with the Payment DTO in `data`.
+- `WEBHOOK_STORAGE_UNAVAILABLE` is provider-facing only; it is not part of the customer error envelope contract. All customer errors use §1.5.
+- `409` is used for concurrent/idempotency and immutable payment-binding conflicts; `422` remains the stable code class for field/eligibility/verification failures. `409 PAYMENT_BINDING_CONFLICT` covers provider payment-ID collisions and amount/currency/business/account/environment/order mismatch; `409 RECONCILIATION_REQUIRED` covers blocked actions on unresolved/late outcomes; `409 PAYMENT_HOLD_EXPIRED` covers expired-hold initiation.
+
+**Consolidated payment/booking error mapping (frozen approved text — Gate 2 APPROVED):**
+
+| Situation | HTTP / `error.code` or normal response |
+|---|---|
+| Missing/invalid/expired customer access token | `401 UNAUTHENTICATED` / `TOKEN_EXPIRED` |
+| Unknown or another customer's/business's booking or payment | `404 BOOKING_NOT_FOUND` / `NOT_FOUND` (no existence leak) |
+| Requested supported option unavailable (including Online Payment disabled/not in Test Mode) | `422 PAYMENT_OPTION_NOT_AVAILABLE` |
+| Positive payable booking has no available option | `422 PAYMENT_REQUIRED` |
+| Malformed/missing option for a payable booking, or ineligible booking for the action | `422 VALIDATION_ERROR` (`error.details.fields`) |
+| Active intent exists with a different idempotency key/attempt (or competing verification in flight) | `409 PAYMENT_IN_PROGRESS` |
+| Same key reused with changed canonical body | `409 IDEMPOTENCY_CONFLICT` |
+| Same key/same body while first operation is in flight and durable state cannot safely be returned | `409 IDEMPOTENCY_IN_PROGRESS` + `Retry-After`; if existing durable state can be safely returned, normal `200`/`202` Payment DTO per §7.1/§7.4 |
+| Client supplies amount/currency/provider/status/account/environment or unknown field | `422 VALIDATION_ERROR`; field rejected, never trusted |
+| Verified provider amount/currency/order/business/account/environment mismatch | `409 PAYMENT_BINDING_CONFLICT`; never mark paid/rebind |
+| Provider payment ID already bound elsewhere, or second distinct payment ID on a paid/bound intent | `409 PAYMENT_BINDING_CONFLICT`; existing binding immutable |
+| Ambiguous provider timeout/lost response/zero lookup/unknown outcome | Normal `202` with Payment DTO `payment_status: "pending"`, `intent_state: "outcome_unknown"`; not an error, not success/failure |
+| Action blocked because outcome is unknown or late/cancelled success requires manual reconciliation | `409 RECONCILIATION_REQUIRED`; no new order/auto-confirm/auto-refund |
+| Invalid, inconsistent, incomplete or unverifiable provider evidence (missing/tampered signature, contradictory/incomplete provider response, no authoritative verifiable outcome) | `422 PAYMENT_NOT_VERIFIABLE`; never mark paid or failed on unverifiable evidence |
+| Provider authoritatively confirms failed payment (valid signature, authoritative provider failure matching immutable binding) | Normal `200` Payment DTO with `payment_status: "failed"`; evidence recorded; booking not confirmed; no auto-refund |
+| Online initiation after hold expiry | `409 PAYMENT_HOLD_EXPIRED`; no new order/auto-confirm |
+| Verified success after hold expiry or on cancelled booking | Normal `200` Payment DTO `payment_status: "paid"`, `reconciliation_required: true`; booking stays `pending_payment`/`cancelled`; manual reconciliation |
+| Cancel own `pending_payment` (active or expired hold) | Allowed (`200` Booking DTO with `status: "cancelled"`); mandatory reason; idempotent repeat returns current state; payment status unchanged/no refund |
+| Cancel/reschedule restrictions: reschedule `pending_payment`; cancel non-cancellable status; missing cancellation reason | `422 RESCHEDULE_NOT_ALLOWED`; `422 VALIDATION_ERROR` (or `CANCELLATION_DEADLINE_PASSED` where policy applies); missing reason `422 VALIDATION_ERROR` |
+| Webhook valid signature + malformed/unmatched event or unknown transaction | Provider HTTP `200` only after a durable signed quarantine/conflict record is committed; no payment/booking mutation/rebind; if durable storage unavailable/capacity exhausted → provider HTTP `503` |
+| Webhook storage/database failure or quarantine capacity exhausted before durable acceptance | Provider HTTP `503` (`WEBHOOK_STORAGE_UNAVAILABLE`) with no customer envelope and no partial state; provider retry behavior UNVERIFIED |
+| Webhook invalid signature/unknown or inactive route/account/environment/oversize body | Provider HTTP `400`; bounded telemetry only; no raw-body persistence; no mutation |
+| Rate limit exceeded | `429 RATE_LIMITED` + `Retry-After` |
+| Auth keyring/deployment secret not configured | `503 AUTH_NOT_CONFIGURED` (fail closed, no secret material) |
+| Unexpected server error | `500 INTERNAL_ERROR` (no stack traces/SQL/secrets) |
+
+`MARK_AS_PAID_NOT_ALLOWED` is a frozen internal Odoo action error, not a public HTTP error (§7.7).
+
+**Group E API/contract approval gate:** the DTO fields, envelopes and stable error-code names in §7 are frozen approved contract text — Gate 2 is **APPROVED** per the explicit Product Owner engagement record. This does not by itself satisfy Gate 3 technical verification (Gate 3 **PASS** rests on the 2026-12-18 combined M0 + E5 governance acceptance) and does not authorize Gate 4 implementation (**NOT GRANTED**) (§9).
 
 **Existence-hiding rule (applies everywhere, incl. §§5, 8):** if the caller is authenticated but the target belongs to another customer or another business, return `404` (`NOT_FOUND`/`BOOKING_NOT_FOUND`) — indistinguishable from missing. Return `403` only when the resource is the caller's own (or public) and the *action* is not permitted. Policy blocks on the caller's own booking (cancellation deadline, reschedule rules) use their specific `422` codes (§§5.8–5.9), not `403`. `409 SLOT_UNAVAILABLE` is reserved for booking-create/reschedule races (§§5.4, 5.9); availability *queries* never return `409` (§5.3).
 
@@ -116,8 +165,9 @@ Odoo internal controllers may use other verbs; the mobile contract above is the 
 
 ### 1.10 Idempotency
 
-- Header `Idempotency-Key: <client-generated unique string>` is **required** on `POST /bookings` and `POST /payments/initiate`, optional elsewhere (booking-create retention: 24 hours, scoped per customer).
-- Replay with same key + same payload → original response, no duplicate record (PRD §18 double-tap case). Same key + different payload → `409 IDEMPOTENCY_CONFLICT`.
+- Header `Idempotency-Key: <client-generated unique string>` is **required** on `POST /bookings`, `POST /payments/initiate` and `POST /payments/verify`, optional elsewhere (booking-create retention: 24 hours, scoped per customer).
+- Same key + same canonical request → safe replay or non-mutating in-progress response; no duplicate record or second provider operation. Same key + changed canonical request → `409 IDEMPOTENCY_CONFLICT`. Concurrent identical requests have one operation owner; other callers never start a second operation. For `POST /payments/initiate`: `201` only when a durable intent is created and the provider order is successfully bound; `202` for a durable non-terminal state (including `provider_request_in_progress` and `outcome_unknown`); `200` for replay/current terminal state; `409 IDEMPOTENCY_IN_PROGRESS` only when a competing request cannot safely return the existing operation state.
+- An ambiguous provider timeout remains an unknown outcome (`outcome_unknown` under the durable payment intent) and must never trigger an automatic second provider order. API request idempotency, provider-event deduplication and durable payment-operation idempotency are separate layers.
 
 **Implementation boundary:** the private booking service requires a
 server-resolved customer partner and a booking-create idempotency key. It
@@ -130,7 +180,8 @@ retry boundary repeats the complete operation after serialization failure.
 The initial retention is 24 hours; after expiry the key can be reused by
 restarting its claim. The legacy booking-level key field/index remain for
 compatibility and are not authoritative. Payment idempotency is independent
-and is not implemented here. The service continues to delegate slot selection
+(API request layer, provider-event deduplication and durable payment-operation
+idempotency) and is not implemented here. The service continues to delegate slot selection
 and concurrency control to `_reserve_atomic()` and `_reschedule_atomic()`.
 Controllers must resolve the authenticated principal and return only
 customer-safe service data.
@@ -197,8 +248,9 @@ Token rotation on refresh and revocation on logout are mandatory (PRD §10.2 `/a
 | Availability lookup/validate | Public for browsing; validation result is indicative only |
 | Booking create/list/detail/cancel/reschedule, profile | Customer access token |
 | Devices, notifications | Customer access token |
-| Payments initiate/status/history/verify | Customer access token (own bookings only) |
-| Payment webhook | Provider signature (§7.5); no customer token |
+| Payments initiate/status/verify | Customer access token (own bookings only) |
+| Payment webhook | Provider signature (§7.5); no customer token. Business-aware routing — see §7.5 |
+| Mark as Paid (not an API endpoint) | Odoo UI and server transition only; assigned Business Owner/Manager or System Administrator; never Staff or customer-token callers (§7.7) |
 
 ---
 
@@ -314,7 +366,14 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 - **Auth:** Public. **Response:** §4.1 fields plus the customer-facing PRD §4.2 field set: `description`, `phone`, `whatsapp_number`, `email`, `address`, `city`, `state`, `country`, `google_maps_url`, `timezone`, `currency`, `opening_hours`, `closing_hours`, `booking_enabled`, `advance_booking_limit`, `minimum_booking_notice_minutes`, `default_buffer_minutes`, `confirmation_mode`, `booking_instructions`, `cancellation_policy`, `rescheduling_policy`, `terms_and_conditions`, `privacy_policy`.
   - Field notes: `advance_booking_limit` / `minimum_booking_notice_minutes` / `default_buffer_minutes` exposed exactly as configured in Odoo (units per PRD §4.2 config; **PROPOSAL:** minutes for notice/buffer, days for advance limit — confirm at implementation). `confirmation_mode` is the business's appointment-confirmation setting (values as configured in Odoo, e.g. auto/manual — server-defined enum, clients treat unknown values as manual). `terms_and_conditions` / `privacy_policy` are displayable text or URLs as configured by the business. `opening_hours`/`closing_hours` are server-formatted display values.
   - **Not exposed:** internal/sensitive Odoo fields — no internal notes, no record-rule/company internals, no other customers' data, no credentials/tokens (PRD §§4.2, 12, 17).
+  - **Payment options (PRD §9.5):** the business detail must expose which customer-facing payment options are enabled — `payment_options` (see §4.2.1). Order: Online Payment, Pay at Business.
 - **Errors:** `404 NOT_FOUND` (missing/inactive).
+
+#### 4.2.1 Payment option exposure (PRD §9.5)
+
+- The customer-facing payment options for a business/service are exactly two: **Online Payment (Razorpay)** (`online`) and **Pay at Business** (`pay_at_business`). No third option is ever returned.
+- Embed `payment_options` in existing business and service **detail** DTOs (§§4.2, 4.5); no separate endpoint. The ordered array contains `{ "code": "online", "label": "Pay online", "available": false }` then `{ "code": "pay_at_business", "label": "Pay at business", "available": true }` (example defaults).
+- `available` reflects effective configuration for that business/service, including the Online Payment Test Mode gate. It is informational, not a determination of the final payable amount. Booking creation rechecks authoritatively. No provider credentials, merchant identifiers or secrets are exposed.
 
 ### 4.3 `GET /businesses/{business_id}/categories` — Service categories
 
@@ -324,11 +383,11 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 
 - **Auth:** Public. **Filters:** `category_id`, `search`, `staff_id` (services assignable to a staff member); `GET /services` additionally requires/allows `business_id` filter.
 - **Response data item (PRD §4.3):** `{ "id", "business_id", "name", "code", "category_id", "description", "image_url", "duration_minutes", "price", "currency", "online_booking_enabled" }`.
-- **Business rules:** `price`/`duration` always from Odoo (PRD §5.8); temporarily disabled services excluded. **PROPOSAL:** monetary values as decimal strings to avoid float rounding — approval required (PRD examples use plain numbers; pick one before implementation).
+- **Business rules:** `price`/`duration` always from Odoo (PRD §5.8); temporarily disabled services excluded. Monetary values are decimal strings with two fraction digits; currency is uppercase ISO 4217 (frozen approved contract text — Gate 2 APPROVED; §7.0).
 
 ### 4.5 `GET /services/{service_id}` — Service detail
 
-- **Auth:** Public. **Response:** §4.4 item plus `buffer_before_minutes`, `buffer_after_minutes`, `slot_interval_minutes`, `advance_payment_type`, `booking_instructions`, `cancellation_policy` (business policy), `location`.
+- **Auth:** Public. **Response:** §4.4 item plus `buffer_before_minutes`, `buffer_after_minutes`, `slot_interval_minutes`, `payment_options` (§4.2.1; no service-level payment requirement flag), `booking_instructions`, `cancellation_policy` (business policy), `location`. The legacy `advance_payment_type` field is removed from the active contract; existing responses that still return it are legacy compatibility only (with the migration plan — PRD §9.9).
 - **Errors:** `404 NOT_FOUND`.
 
 ### 4.6 `GET /services/{service_id}/staff` — Eligible staff for a service
@@ -396,48 +455,108 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
   "staff_id": 5,
   "appointment_date": "2026-12-15",
   "start_time": "09:00",
+  "payment_option": "online",
   "customer_notes": "Please confirm before arrival",
   "answers": [ { "question_id": 3, "text_value": "Sensitive skin" } ]
 }
 ```
 
-`staff_id` may be `null` (Any Available Staff — server assigns per PRD §5.9). `answers` carries custom-question responses (PRD §4.7/§11.5–11.6) using typed value fields per question type (**PROPOSAL:** field per type — `text_value`, `selection_value`, `boolean_value` — approval required). **No customer id, price, or duration fields are accepted.**
-- **Example response (201):** §1.4 shape with `{ "booking_id", "booking_number", "status", "payment_status", "service_name", "staff_name", "date", "start_time", "end_time", "timezone", "total_amount", "currency" }`. Status is `confirmed` or `pending_confirmation` per business confirmation mode (PRD §4.2), or a pending-payment state when advance payment is required (PRD §6).
-- **Validation:** service active + online-booking enabled; staff assigned to service (or any-available assignment exists); date/time not past, within horizon, ≥ minimum notice.
-- **Errors:** `401`, `409 SLOT_UNAVAILABLE`/`BOOKING_CONFLICT` (slot taken at re-validation — client must return to slot selection, PRD §6), `422 VALIDATION_ERROR`, `422 PAYMENT_REQUIRED` (only when server requires payment first — see §7 flow note).
+`payment_option` is **required** when the server-calculated final payable amount is positive; the exact enum is `online` (Razorpay, 100% of the payable amount) or `pay_at_business`. For zero payable, omit the field or send `null`; the server stores `NULL` and returns `null`, keeps `payment_status: "unpaid"`, and creates no transaction or payment hold. Zero payable is not a third option (PRD §9.5). `staff_id` may be `null` (Any Available Staff — server assigns per PRD §5.9). `answers` carries custom-question responses (PRD §4.7/§11.5–11.6) using typed value fields per question type (**PROPOSAL:** field per type — `text_value`, `selection_value`, `boolean_value` — approval required). **No customer ID, price, payable amount, payment requirement, duration or payment-status fields are accepted.**
+- **Example response (201; idempotent replay 200):** §1.4 shape with the Booking DTO (§5.10). For `pay_at_business` and zero-payable bookings, `status` is `confirmed` or `pending_confirmation` per business confirmation mode, with `payment_status: "unpaid"`, `hold_active: false`, `hold_expires_at: null`, `payment_reference: null`, and no transaction. For `online` (Group E), `status` is `pending_payment` with a hold expiry (default 10 minutes, configurable in Odoo Settings); `hold_active` is true only while `hold_expires_at` is in the future, and the status remains `pending_payment` after expiry. Booking `status` and `payment_status` are distinct; verified payment truth passes through the dedicated business-aware transition (§7).
+- **Validation:** service active + online-booking enabled; staff assigned to service (or any-available assignment exists); date/time not past, within horizon, ≥ minimum notice; `payment_option` allowed for this business/service.
+- **Errors:** `401`, `409 SLOT_UNAVAILABLE`/`BOOKING_CONFLICT` (slot taken at re-validation — client must return to slot selection, PRD §6), `422 VALIDATION_ERROR` (e.g. missing option on a payable booking with an available option, or malformed/unknown option), `422 PAYMENT_REQUIRED` (positive payable amount but no available option), `422 PAYMENT_OPTION_NOT_AVAILABLE` (requested supported option unavailable but another is available).
 - **Backend boundary:** the controller derives the customer from the authenticated principal and delegates to the booking service, which claims/replays the dedicated idempotency request and calls the private atomic reservation method inside the request transaction. Do not trust a client-supplied customer ID. Odoo's HTTP retry boundary must cover the complete operation after serialization failures.
-- **Business rules (all mandatory):** single server transaction (PRD §4.9): recalculate availability → lock/check interval → create only if still free → price/duration snapshot from Odoo; cancelled slots released, pending bookings block per configured hold policy with expiry (PRD §4.9 rule 12, §6).
+- **Business rules (all mandatory):** single server transaction (PRD §4.9): recalculate availability → lock/check interval → create only if still free → price/duration snapshot from Odoo; cancelled slots are released; `pending_payment` holds stop blocking at expiry without changing status (PRD §9.6).
 
 ### 5.5 `GET /bookings` — My booking history
 
 - **Auth:** Customer. **Filters:** `status`, `status_group=upcoming|past`, pagination (§1.7). **Sort:** `start_datetime` desc default (**PROPOSAL**).
 - **PRD mapping:** PRD §10.7's `GET /customers/me/bookings` maps **to this endpoint** (`GET /bookings`, authenticated as the caller — the server derives the customer from the token, §2.1). `/customers/me/bookings` is **not** implemented as a separate route (it would duplicate this contract); clients must use `GET /bookings`. Documented mapping, not a silent omission.
-- **Response data item:** §5.4 response fields plus `business_name`, `service_image_url`, `payment_status`.
+- **Response data item:** Booking DTO (§5.10) plus list-only `service_image_url`. History/detail may return `status: "pending_payment"` after expiry; status alone does not prove the hold is active. Clients must use `hold_active` and `hold_expires_at`; `hold_active` is derived from the expiry time, not from status. Historical `payment_option: null` can also mean unknown (PRD §9.9).
 
-### 5.6 `GET /bookings/upcoming` — Upcoming bookings (shortcut)
+### 5.6 Upcoming bookings — no separate shortcut route (canonical: `GET /bookings?status_group=upcoming`)
 
-- **Auth:** Customer. Returns §5.5 items with future start + non-terminal status, nearest first, no pagination (**PROPOSAL:** max 10). Route must be matched before `/bookings/{id}`.
+- **REJECTED/SUPERSEDED PROPOSAL:** an earlier draft proposed a separate `GET /bookings/upcoming` shortcut (nearest first, no pagination, max 10). That shortcut is **not** part of the approved contract, is **not implemented**, and must not be called; no redirect was introduced. The canonical approved route is **`GET /api/v1/bookings?status_group=upcoming`** (§5.5 filter `status_group=upcoming|past`, with the §1.7 pagination/sort rules). Clients obtain upcoming bookings only through that query-parameter route.
 
 ### 5.7 `GET /bookings/{booking_id}` — Booking detail
 
-- **Auth:** Customer (own bookings only — PRD §13.4). **Response:** full booking incl. `cancellation_reason` (if any), `rescheduled_from` reference, custom answers, payment summary — internal notes/history follow PRD §5.14 visibility rules (customer-safe fields only).
+- **Auth:** Customer (own bookings only — PRD §13.4). **Response:** Booking DTO (§5.10) plus detail-only customer-safe fields: `cancellation_reason` (if any), `rescheduled_from_id` reference, custom answers, and the payment summary fields (`payment_option`, `payment_status`, `payment_reference`, `reconciliation_required`). `payment_reference` is the stable reference to the applicable payment intent and is never silently overwritten or rebound after cancellation, late payment or reconciliation; historical intent/payment bindings remain preserved server-side (no payment-history endpoint is introduced). Internal notes/history follow PRD §5.14 visibility rules; never expose internal transaction IDs, provider secrets or reconciliation evidence.
 - **Errors:** `404 BOOKING_NOT_FOUND` for other customers' bookings (no existence leak).
 
 ### 5.8 `POST /bookings/{id}/cancel` — Cancel booking (PRD §7.1)
 
 - **Auth:** Customer (own). **Body:** `{ "reason": "Schedule conflict" }` (reason from PRD §7.1 list or free text).
-- **Example response:** booking with `status: "cancelled"`, slot released, and — if a paid advance exists and the cancellation policy allows a refund — `refund_status: "pending"` (refund lifecycle §7.6; completion is asynchronous and visible via payment history §7.3). No refund fields are present when nothing was paid.
+- **Example response:** booking with `status: "cancelled"`, slot released. No refund fields are present: the MVP has no automatic refunds (PRD §9.9). A recorded `payment_status` remains unchanged by cancellation.
 - **Errors:** `404 BOOKING_NOT_FOUND`, `422 CANCELLATION_DEADLINE_PASSED`, `422 VALIDATION_ERROR` (already terminal/completed).
-- **Business rules:** Server validates cancellation deadline/policy (PRD §7.1 steps 8–12); sends cancellation notification; idempotent-safe (cancelling an already-cancelled own booking returns current state, **PROPOSAL**).
-- **STEP 9D-B lifecycle boundary:** customer cancellation is allowed for `pending_confirmation` and `confirmed`; `draft` is internal/admin-only; `checked_in`, `in_progress`, `completed`, `rejected`, `no_show`, and unknown statuses are rejected. A non-empty reason is required. The service updates status/reason, clears a pending hold expiry where present, and records a chatter note in one transaction. Payment status is not changed, and no refund/provider call is performed.
+- **Business rules:** Server validates cancellation deadline/policy (PRD §7.1 steps 8–12); sends cancellation notification; repeated cancellation is idempotent (cancelling an already-cancelled own booking returns current state without another write).
+- **Approved lifecycle boundary:** customer cancellation is allowed for `pending_payment` (whether the hold is active or expired), `pending_confirmation` and `confirmed`; `draft` is internal/admin-only; `checked_in`, `in_progress`, `completed`, `rejected`, `no_show`, and unknown statuses are rejected. A non-empty reason is mandatory. The service updates status/reason, clears the pending hold expiry where present, and records a chatter note in one transaction. Payment status is not automatically changed; no refund/provider call is performed. A later verified payment on a cancelled booking leaves it cancelled, preserves payment truth/evidence against the original booking, and routes to manual reconciliation (§7.5, §7.8, PRD §9.6).
 
 ### 5.9 `POST /bookings/{id}/reschedule` — Reschedule booking (PRD §7.2)
 
 - **Auth:** Customer (own). **Body:** `{ "appointment_date": "2026-12-16", "start_time": "10:00", "staff_id": 5 }` (`staff_id` optional; omitted = keep current staff if available else any-available rules).
 - **Example response:** updated booking (same record, `rescheduled_from` lineage kept — PRD §11.4), old slot released + new slot reserved atomically.
 - **Errors:** `404 BOOKING_NOT_FOUND`, `409 SLOT_UNAVAILABLE`, `422 RESCHEDULE_NOT_ALLOWED`, `422 VALIDATION_ERROR`.
-- **Business rules:** Server re-validates new slot incl. staff assignment; never creates a duplicate booking (PRD §7.2). Customers may reschedule only `confirmed` or `pending_confirmation` bookings. `draft` is internal/admin-only; `checked_in`, `in_progress`, `completed`, `cancelled`, `rejected`, `no_show`, and unknown statuses are rejected. The booking service must verify that the booking belongs to the authenticated customer before calling the private atomic reschedule method. Cross-customer access returns `404` under §1.6.
+- **Business rules:** Server re-validates new slot incl. staff assignment; never creates a duplicate booking (PRD §7.2). Customers may reschedule only `confirmed` or `pending_confirmation` bookings. `draft` is internal/admin-only; `pending_payment` rescheduling is prohibited in the MVP; `checked_in`, `in_progress`, `completed`, `cancelled`, `rejected`, `no_show`, and unknown statuses are rejected. The booking service must verify that the booking belongs to the authenticated customer before calling the private atomic reschedule method. Cross-customer access returns `404` under §1.6. Pending-payment customers may cancel and rebook under §5.8; no hold or transaction-binding reschedule path exists.
 - **Backend boundary:** generic ORM create/write operations cannot create or move blocking bookings or change pending hold expiry. The controller/service uses the atomic reservation or reschedule method within one Odoo transaction; HTTP retry handling must cover the full operation. Future payment/hold lifecycle writes must also use a validated transactional service.
+
+### 5.10 Booking DTO (frozen approved contract text — Gate 2 APPROVED)
+
+The booking create response, `GET /bookings` items, `GET /bookings/{booking_id}` detail, and cancel/reschedule responses use this booking DTO under the standard `{data, meta}` envelope (§1.4). The mobile client reads server state only.
+
+```json
+{
+  "booking_id": 25,
+  "booking_number": "APT00025",
+  "business_id": 1,
+  "business_name": "Glow Salon",
+  "service_id": 10,
+  "service_name": "Haircut",
+  "staff_id": 5,
+  "staff_name": "Riya",
+  "status": "pending_payment",
+  "payment_option": "online",
+  "payment_status": "unpaid",
+  "payment_reference": null,
+  "reconciliation_required": false,
+  "total_amount": "499.00",
+  "currency": "INR",
+  "date": "2026-12-15",
+  "start_time": "09:00",
+  "end_time": "09:30",
+  "timezone": "Asia/Kolkata",
+  "start_datetime_utc": "2026-12-15T03:30:00Z",
+  "end_datetime_utc": "2026-12-15T04:00:00Z",
+  "hold_active": true,
+  "hold_expires_at": "2026-12-15T03:40:00Z",
+  "cancellation_eligible": true,
+  "reschedule_eligible": false,
+  "cancellation_reason": null,
+  "rescheduled_from_id": null,
+  "created_at": "2026-12-15T03:29:50Z",
+  "updated_at": "2026-12-15T03:29:50Z"
+}
+```
+
+| Field | Contract |
+|---|---|
+| `booking_id`, `booking_number` | Public booking identifiers owned by the authenticated customer. |
+| `status` | Booking lifecycle status, including `pending_payment`; remains `pending_payment` after hold expiry. Unknown/new server statuses must be treated by clients as non-actionable until refreshed; historical data follows PRD §9.9. |
+| `payment_option` | `online`, `pay_at_business`, or `null` (zero payable or unknown historical record). Never a third option. Immutable snapshot after creation. |
+| `payment_status` | Active MVP values `unpaid`, `pending`, `paid`, `failed`; legacy `partially_paid`/`refunded` may appear on historical records only and are never produced by new flows. Independent of `status`. |
+| `payment_reference` | Stable customer-facing reference to the applicable online payment intent, or `null` when no online intent exists (Pay at Business, zero payable, or before initiation). Assigned once per intent at durable persistence and used with `GET /payments/{payment_reference}` (§7.2) and `POST /payments/verify` (§7.4). Never silently overwritten or rebound after cancellation, late payment, or reconciliation; existing intent/payment bindings are preserved server-side. Only a legitimately new intent created after an authoritative terminal `known_failed_no_order` with no active intent may become the applicable reference (an explicit new intent, not an overwrite/rebind of the prior binding). No payment-history endpoint or extra customer workflow is introduced. Not an internal transaction ID. |
+| `reconciliation_required` | Boolean only: `true` when the applicable payment intent's current outcome requires manual reconciliation (for example late success after hold expiry, late success on a cancelled booking, a binding conflict, or an unresolved exception). Same field name and meaning as the Payment DTO (§7.3). No evidence, reason internals or provider payloads are exposed. |
+| `total_amount`, `currency` | Server-computed payable amount as a decimal string with two fraction digits (for example `"499.00"`), and ISO 4217 currency code (for example `"INR"`). Client never computes or overrides these. |
+| `date`, `start_time`, `end_time`, `timezone` | Local booking date (`YYYY-MM-DD`) and times (`HH:MM`, 24-hour) in the business IANA timezone. |
+| `start_datetime_utc`, `end_datetime_utc` | Same booking interval as ISO 8601 UTC timestamps with `Z` suffix. |
+| `hold_active`, `hold_expires_at` | Server-derived hold state. `hold_active` is `true` only when `status == "pending_payment"` and `hold_expires_at` is in the future according to server time; otherwise `false`. `hold_expires_at` is a UTC timestamp or `null` when no hold exists (Pay at Business, zero payable, or after cancellation clears it). |
+| `cancellation_eligible`, `reschedule_eligible` | Server-computed booleans for the authenticated customer under current status/policy. UI gates only; the server revalidates cancel/reschedule. `reschedule_eligible` is always `false` for `pending_payment`. |
+| `cancellation_reason`, `rescheduled_from_id` | Existing customer-safe booking fields; `null` when not applicable. |
+| `created_at`, `updated_at` | ISO 8601 UTC timestamps with `Z` suffix. |
+
+- List items use the same DTO (plus existing list-only `business_name`/`service_image_url` where applicable); detail additionally carries custom answers and other customer-safe detail fields already defined in §§5.5–5.7.
+- **Never exposed in any booking DTO:** provider key secret or any merchant credential, webhook route token, internal reconciliation evidence/notes, raw provider payloads, internal `payment.transaction`/intent primary keys, internal Odoo fields, or another customer's data.
+- **Payment reference lifecycle:** each payment intent has one stable `payment_reference` for its lifetime; it is never reused for another intent or provider binding. Cancellation, late payment success, binding conflict, or reconciliation never overwrites/rebinds the existing intent reference or provider binding; historical intent/payment bindings remain preserved in backend records. No customer payment-history endpoint or additional workflow is defined.
+- **Derived fields are not authority for mutation:** clients use `cancellation_eligible`/`reschedule_eligible`/`hold_active` to render UI only; every action re-checks authorization, status, policy and hold expiry server-side.
 
 ---
 
@@ -515,67 +634,230 @@ Notification **business logic is platform-independent** (PRD §8.2, clarified St
 
 ## 7. Payment endpoints
 
-Rules (PRD §9): payments optional/configurable per service (pay-at-business / full advance / partial advance); amounts/tax/status computed server-side from Odoo; **server-side verification only — a client “success” callback is never trusted**; card data never stored in custom models (never stored at all by this module — provider-hosted handling only, PRD §§9, 17.15); webhooks signature-verified and idempotent under duplicates/delayed/out-of-order delivery. Provider integration is modular: core module defines the payment state machine; the actual provider (Razorpay via optional `knk_appointment_booking_payment` integration module) is a separate add-on (PRD §3.2 pattern). This contract is provider-neutral: field names below use generic `provider`, `provider_payment_id`, `signature` concepts.
+> **Status: CONTRACT TEXT FROZEN AND APPROVED — GATE 2 (API/CONTRACT APPROVAL) APPROVED per explicit Product Owner engagement record.** PRD §9 governs. Product/security decisions D1–D20 are recorded in `docs/WP2-E-5_GROUP_E_PRODUCT_OWNER_DECISION_DOCUMENT.md`. This section specifies exact routes, request/response DTOs, stable error codes, idempotency, failure/ambiguous outcomes, webhook acknowledgement and mobile-client behavior. This approval does **not** grant Gate 4 implementation authorization (**NOT GRANTED**); Gate 3 is **PASS** following 2026-12-18 combined M0 + E5 governance acceptance (E5 reconciliation executed 2026-12-18). Existing API envelope, ownership and error conventions apply. Provider runtime behavior not established by independent runtime evidence remains **UNVERIFIED** and is E7-B (post-Gate-4 test-mode verification, not started) (§9, PRD §9.7).
 
-### 7.1 `POST /payments/initiate` — Initiate payment for a booking
+### 7.0 Endpoint inventory (frozen)
 
-- **Auth:** Customer (own booking). **Idempotency-Key:** required (§1.10).
-- **Body:** `{ "booking_id": 25 }`
-- **Example response (201):**
+All customer payment endpoints are under `/api/v1/` and use the normal `{data, meta}` success envelope (§1.4) and `{error, meta}` error envelope (§1.5). The webhook route is provider-facing, outside `/api/v1/`, and never accepts customer authentication.
+
+| Method | Route | Auth | Ownership / resolution | Purpose |
+|---|---|---|---|---|
+| `POST` | `/api/v1/bookings` | Customer access token | Server resolves customer from token; booking creation records `payment_option` | Create booking with `online`, `pay_at_business`, or null option for zero payable (§5.4). Existing route; contract updated. |
+| `POST` | `/api/v1/payments/initiate` | Customer access token | Own booking only (`booking_id`); server resolves all payment context | Persist/continue the single active durable payment intent and obtain a provider order for a `pending_payment` online booking (§7.1). |
+| `GET` | `/api/v1/payments/{payment_reference}` | Customer access token | Own booking's payment only | Authoritative read of one payment intent's current state for recovery/polling after timeout, app closure or return from checkout (§7.2). |
+| `POST` | `/api/v1/payments/verify` | Customer access token | Own payment only (`payment_reference`) | Submit provider checkout identifiers/signature for server verification; never trusts client success (§7.4). |
+| `POST` | `/api/v1/bookings/{id}/cancel` | Customer access token | Own booking only | Cancel booking, including `pending_payment` with active or expired hold; mandatory reason; idempotent; no payment mutation/refund (§5.8). Existing route; contract clarified. |
+| `POST` | `/payments/webhook/appointment_razorpay/{route_token}` | Provider raw-body signature; no customer token | Opaque route token resolves exactly one business/account/environment server-side | Provider-facing webhook with durable acknowledgement/quarantine (§7.5). Not under `/api/v1/`. |
+
+**Endpoint decisions (avoid redundancy):**
+
+- The separate `GET /api/v1/bookings/{booking_id}/payments` transaction-history/list endpoint is **removed from the MVP contract**. There is at most one active online payment intent per booking, no payment-method/collection ledger, no refund records and no customer payment history requirement; booking detail carries `payment_reference` and payment summary fields, and `GET /payments/{payment_reference}` is the single payment-state read model. This avoids two overlapping read endpoints and prevents exposure of native transaction identifiers/history.
+- **Payment reference lifecycle (stable):** `payment_reference` is the stable customer-facing reference of one payment intent, assigned once at durable persistence and used for all status reads, verification and retries for that intent. It is never silently overwritten or rebound to a new provider order/intent after cancellation, late payment success, binding conflict or reconciliation; existing intent/payment bindings and historical references are preserved server-side. Only after an authoritative terminal `known_failed_no_order` with no active intent may a legitimate new initiation create a new intent with its own new reference — an explicit new intent, not an overwrite/rebind of the prior binding. No payment-history endpoint or additional customer workflow is added.
+- A single payment status endpoint **is retained** because it is required to recover state after a lost initiate response, app termination, network timeout or provider-app return without creating a second booking/order; booking detail alone cannot safely carry provider checkout handles or `outcome_unknown`/reconciliation state.
+- No customer or mobile endpoint exists for Mark as Paid (§7.7), manual reconciliation (§7.8), refunds (§7.6), Pay at Business collection, or arbitrary `payment.transaction` access. Manual reconciliation remains Odoo-internal only.
+
+Rules (PRD §9):
+
+- The MVP exposes **exactly two customer-facing payment options**: **Online Payment (Razorpay)** and **Pay at Business**. No partial payment, percentage advance, fixed advance, remaining-balance, Pay Later or collection workflow exists.
+- **Online Payment (Razorpay):** customer pays **100% of the payable amount** during booking. Underpayment is never treated as successful. Amount, currency, transaction status and signature are verified **server-side**. Only a verified successful online transaction can mark the booking payment as paid. Native Odoo `payment.transaction` is used for the online transaction lifecycle and tracking.
+- **Pay at Business:** customer books without online payment; booking is created with payment status `unpaid`; the customer pays the business directly after the service (cash, UPI, card or another method, outside the system). The system does **not** record the payment method and does **not** maintain a collection ledger. **No `payment.transaction` is created for Pay at Business.**
+- Amounts/tax/status are computed server-side from Odoo; **a client "success" callback is never trusted**; card data is never stored in custom models (provider-hosted handling only, PRD §17.15); webhooks are signature-verified and idempotent under duplicates/delayed/out-of-order delivery.
+- **Money representation:** payment and booking DTO amounts are JSON decimal strings with two fraction digits (e.g. `"499.00"`); currency is an uppercase ISO 4217 code (e.g. `"INR"`). This freezes the previously proposed representation for the payment contract (frozen approved contract text — Gate 2 APPROVED).
+- **Architecture (Option A, PRD §9.7):** the MVP does **not** install, depend on or reuse Odoo's standard `payment_razorpay` addon. The custom module uses provider code **`appointment_razorpay`**, reuses Odoo's native `payment.transaction` model and payment framework with verified business-aware isolation, and implements its own Razorpay integration (official SDK/API, secure webhook controller, business-specific provider/account/environment routing, server-side raw-body signature verification, event deduplication). Each appointment business uses its own Razorpay merchant credentials/account; all businesses must never be routed through the platform's single Razorpay merchant account. The stock Odoo Razorpay webhook/portal flow is not reused. Group D was executed read-only with verdict **READY WITH CONDITIONS — NOT PASSED**; it must pass with evidence before Group E implementation.
+- **Capture and native-path truth:** full automatic capture only; partial and manual capture paths are disabled in the MVP. A native `payment.transaction` state of `done` alone never marks an appointment booking paid; payment truth passes through the dedicated business-aware transition. Relevant native confirmation, capture, partial capture, validation, cron, portal/checkout exposure and state-transition paths must be guarded (PRD §9.1, §9.7).
+- **Durable intent, binding and locking:** one active durable payment intent per booking; explicit states `intent_persisted`, `dispatch_not_started`, `provider_request_in_progress`, `outcome_unknown`, `provider_order_bound`, `known_failed_no_order`. Ambiguous timeout/crash becomes `outcome_unknown`; never create another provider order until reconciliation establishes a safe outcome. Zero lookup results do not prove non-creation. Enforce global local `UNIQUE(provider_code, provider_payment_id)` with immutable no-rebinding binding. Booking-side lock order is staff → booking → payment transaction; native transaction-first paths must not acquire booking/staff locks while holding transaction locks; cross-domain transitions use durable outbox processing. No global serialization guarantee is claimed until every mutation path is verified. Provider receipt idempotency, order lookup/negative-result semantics, timeout recovery and payment-ID uniqueness scope remain **UNVERIFIED** (PRD §9.7).
+- **Booking status and payment status are independent** (PRD §9.3): a booking may be `completed + unpaid`. Active MVP payment status values: `unpaid`, `pending`, `paid`, `failed`. Legacy values (`partially_paid`, `refunded`) are not part of the active flow and are handled by the migration/compatibility strategy (PRD §9.9).
+- **Payment hold (PRD §9.6):** default **10 minutes**, configurable in Odoo Settings. `pending_payment` remains the status after expiry; `hold_active` and `hold_expires_at` are exposed in booking DTOs. `pending_payment` blocks only while the hold is valid and stops blocking at expiry. Expiry never confirms a booking. Any verified payment success after hold expiry—including when the slot appears available—goes to manual reconciliation, never auto-confirmation. A cancelled booking remains cancelled after late verified payment success, preserving payment truth/evidence against the original booking. Customers may cancel their own `pending_payment` booking whether the hold is active or expired (mandatory reason, idempotent repeat); rescheduling `pending_payment` is prohibited in the MVP. **No automatic refunds in the MVP.**
+- There is **no** Pay at Business collection endpoint and **no** public refund endpoint in this contract. Provider secrets and merchant identifiers are never exposed; client-supplied payment status is never trusted.
+
+### 7.1 `POST /payments/initiate` — Initiate a full-amount Razorpay payment for a booking
+
+- **Auth:** Customer access token; must own the booking. **Idempotency-Key:** required (§1.10), scoped to the authenticated customer and the `payment_initiate` operation.
+- **Request body (strict allow-list):**
+
+```json
+{ "booking_id": 25 }
+```
+
+  Only `booking_id` is accepted. Unknown/extra fields → `422 VALIDATION_ERROR`.
+
+- **Never trusted from the client:** `customer_id`/customer identity or mobile, `business_id`, `service_id`, `staff_id`, `payment_option`, payable `amount`, `currency`, tax/discount, provider code, merchant/Razorpay account or key id/secret, environment/test-vs-live mode, webhook/route token, internal transaction/intent IDs, `provider_order_id`, `payment_reference`, `payment_status`, `intent_state`, `hold_active`, `hold_expires_at`, return/callback URL, or any success indicator. Any such field is rejected as an unknown field (`422 VALIDATION_ERROR`); none can influence amount, account, environment or status.
+- **Server-side resolution:** the server resolves the authenticated customer → owned booking (including company/business/service/staff/currency) → `payment_option`, server-computed payable amount/currency, current hold/expiry, business Online Payment enablement and Test Mode/environment, per-business Razorpay account and provider `appointment_razorpay`. Client IDs are never accepted as authority for any of these.
+- **Eligibility and errors:** unknown/non-owned booking → `404 BOOKING_NOT_FOUND`. Booking not online/zero payable/not `pending_payment`/already paid/previously cancelled with no unresolved payment → `422 VALIDATION_ERROR`. Online Payment disabled/ineligible for a **new** intent → `422 PAYMENT_OPTION_NOT_AVAILABLE`. Hold expired → `409 PAYMENT_HOLD_EXPIRED` (no new provider order; never auto-confirm). With a **different** key/attempt, an existing unresolved/reconciliation intent → `409 RECONCILIATION_REQUIRED` when `intent_state = outcome_unknown` or manual reconciliation is required; an existing active non-unknown intent → `409 PAYMENT_IN_PROGRESS`. (Same-key safe replay follows the status rules below.) Disabling Online Payment after an intent is already created does not invalidate that intent or its reconciliation; same-key replay/current-state read still returns it.
+- **Idempotency and concurrency:**
+  - Same `Idempotency-Key` + same canonical request → no second intent/provider order. If the existing durable state can be safely returned, return the Payment DTO (§7.3): `202` for a durable non-terminal state (including `intent_persisted`, `dispatch_not_started`, `provider_request_in_progress`, `outcome_unknown`); `200` for replay/current terminal state for that operation (for example an already-bound provider order or `known_failed_no_order`). Return `409 IDEMPOTENCY_IN_PROGRESS` with `Retry-After` **only** when a competing request cannot safely return the existing operation state (for example the operation owner is still in flight before any durable replayable state exists).
+  - Same `Idempotency-Key` + changed canonical request → `409 IDEMPOTENCY_CONFLICT`; never mutate or dispatch.
+  - Different key while an active intent exists → `409 PAYMENT_IN_PROGRESS` (or `409 RECONCILIATION_REQUIRED` if unresolved/reconciliation-blocked); never create a second provider order. After an authoritative terminal `known_failed_no_order` with no active intent, a new initiation with a new key may be accepted only if the booking remains eligible and the hold is active; it creates a new intent with its own stable `payment_reference` without overwriting or rebinding the prior intent/payment binding.
+  - Concurrent requests are serialized by durable intent/idempotency constraints/leases; exactly one operation owner may dispatch to the provider. API idempotency, durable payment-operation idempotency and provider-event deduplication remain separate layers.
+- **Response DTO and status semantics:** Payment DTO (§7.3). **HTTP `201 Created`** only when this request newly creates the durable intent and successfully binds the provider order; **`202 Accepted`** for a durable non-terminal state, including `provider_request_in_progress` and `outcome_unknown` (also any durable `intent_persisted`/`dispatch_not_started` non-terminal result), in the normal `{data, meta}` envelope; **`200 OK`** for safe replay/current terminal state (for example an already-bound provider order or `known_failed_no_order`). `202` is neither success nor failure. `409 IDEMPOTENCY_IN_PROGRESS` applies only when the existing operation state cannot safely be returned.
+- **Provider order reference exposure:** `provider_order_id` is an opaque provider checkout reference returned only to the owning customer for the checkout SDK; it is never proof of payment, never a bearer credential, and never accepted as authority to bind or mark paid. `provider_key_id` is the provider's **public** key identifier required by the SDK; the key secret and all merchant credentials are never returned. Provider order IDs are nullable until bound and are not internal transaction IDs.
+- **Amount/currency, hold and states:** `amount`/`currency` are the server-computed 100% payable decimal string/ISO code bound to the booking/business/account/environment. `hold_active`/`hold_expires_at` reflect the booking hold. The server persists and commits a durable payment intent **before** calling Razorpay, with one active intent per booking and explicit states `intent_persisted`, `dispatch_not_started`, `provider_request_in_progress`, `outcome_unknown`, `provider_order_bound`, `known_failed_no_order`. Each intent is assigned its own stable `payment_reference` at durable persistence; it is not reused or rebound for another intent/provider order (§7.0). An ambiguous timeout/crash/lost response becomes `outcome_unknown` (HTTP `202`, `payment_status: "pending"`, no provider order handle asserted, never auto-confirmed); no automatic second order. Zero provider lookup results remain `outcome_unknown` until authoritative negative-result semantics are independently verified. Razorpay receipt idempotency remains UNVERIFIED. Full automatic capture only; a failed/abandoned payment never confirms the booking. No partial or advance payment is accepted.
+
+### 7.2 `GET /payments/{payment_reference}` — Payment status retrieval
+
+- **Auth:** Customer access token; must own the booking/payment. Unknown or non-owned `payment_reference` → `404 NOT_FOUND` (no existence leak).
+- **Semantics:** safe, side-effect-free read of the intent identified by its stable `payment_reference`; no provider call is required to satisfy a read. Always returns `200 OK` with the Payment DTO (§7.3), including when `intent_state` is `outcome_unknown` or a reconciliation flag is set. Polling/refresh is safe; it never changes payment or booking state and never creates an order. Authoritative transitions occur through §7.4/§7.5 processing.
+- **Purpose:** recovery after app termination, lost initiate/verify response, network timeout, or return from provider checkout; single payment-state read endpoint (no transaction-history endpoint in the MVP).
+- **Errors:** `401`, `404 NOT_FOUND`.
+
+### 7.3 Payment DTO (initiate/verify/status read model)
+
+All payment endpoints return this DTO as `data` under the standard envelope:
 
 ```json
 {
-  "success": true, "message": "Payment initiated",
-  "data": {
-    "payment_reference": "PAY00025",
-    "provider": "razorpay",
-    "amount": "499.00",
-    "currency": "INR",
-    "provider_order_id": "<provider-order-id>",
-    "status": "pending"
-  }
+  "payment_reference": "PAY00025",
+  "booking_id": 25,
+  "booking_number": "APT00025",
+  "provider": "appointment_razorpay",
+  "amount": "499.00",
+  "currency": "INR",
+  "payment_status": "pending",
+  "intent_state": "provider_order_bound",
+  "provider_order_id": "<provider-order-id>",
+  "provider_key_id": "<public-key-id>",
+  "hold_active": true,
+  "hold_expires_at": "2026-12-15T03:40:00Z",
+  "reconciliation_required": false,
+  "created_at": "2026-12-15T03:30:05Z",
+  "updated_at": "2026-12-15T03:30:06Z"
 }
 ```
 
-- **Errors:** `404 BOOKING_NOT_FOUND`, `422 VALIDATION_ERROR` (booking not payable / already paid / advance not required), `409 IDEMPOTENCY_CONFLICT`.
-- **Business rules:** Amount = server-computed advance (PRD §9); a booking in pending-payment state carries the PRD §6 hold/expiry policy; failed/abandoned payment never marks the booking confirmed.
+| Field | Contract |
+|---|---|
+| `payment_reference` | Stable, unique, customer-facing reference for this payment intent, assigned once at durable persistence and used in all payment routes/verification for that intent. Never reassigned to another intent, never rebound, and preserved across cancellation, late payment and reconciliation; not an internal transaction/intent primary key. |
+| `booking_id`, `booking_number` | The owning booking. |
+| `provider` | Fixed provider code `appointment_razorpay` for new intents; never a merchant/account identifier. |
+| `amount`, `currency` | Exact bound payable amount (decimal string with two fraction digits) and ISO 4217 currency. Never client-supplied and never partial. |
+| `payment_status` | Active MVP payment truth: `unpaid`, `pending`, `paid`, `failed`. `outcome_unknown` is **not** a payment status; an ambiguous outcome remains `pending` until verified/reconciled. `paid` means verified payment truth, including late success flagged for reconciliation; it does not by itself change `booking.status`. |
+| `intent_state` | Durable intent state from the approved set: `intent_persisted`, `dispatch_not_started`, `provider_request_in_progress`, `outcome_unknown`, `provider_order_bound`, `known_failed_no_order`. `outcome_unknown` explicitly signals an ambiguous provider outcome. |
+| `provider_order_id` | Opaque provider order reference or `null`; exposed only to the owner for checkout/recovery. Not proof of payment or authorization. |
+| `provider_key_id` | Provider public key identifier required by the checkout SDK, or `null`; never the key secret or any merchant credential. |
+| `hold_active`, `hold_expires_at` | Same server-derived hold semantics as the booking DTO (§5.10). |
+| `reconciliation_required` | Boolean flag for manual reconciliation (late success after hold expiry, late success on cancelled booking, binding conflict, unresolved exception). Same field name and meaning as the booking DTO (§5.10). No internal evidence or provider payload is exposed. |
+| `created_at`, `updated_at` | ISO 8601 UTC timestamps with `Z` suffix. |
 
-### 7.2 `GET /payments/{payment_reference}` — Payment status
-
-- **Auth:** Customer (own booking's payment). **Response data:** `{ "payment_reference", "booking_id", "booking_number", "provider", "amount", "currency", "status", "created_at", "updated_at" }`, `status` ∈ PRD §9 set (`unpaid, pending, paid, failed, partially_paid, refunded` mapped server-side).
-- **Errors:** `404 NOT_FOUND`. Polling is safe; authoritative transitions arrive via §7.4/§7.5.
-
-### 7.3 `GET /bookings/{booking_id}/payments` — Payment history for a booking
-
-- **Auth:** Customer (own booking). **Response:** paginated §7.2 items, plus refund records (§7.6) with their own `refund_status` (`pending`/`successful`/`failed`) so the customer can see refund progress in payment history. **PROPOSAL — approval required:** whether a refund appears as its own history item linked to the payment, or as a status transition on the payment item; the chosen representation must not change the payment's own `status` history.
+**Never exposed in the Payment DTO:** provider key secret/webhook secret/any merchant credential, webhook route token, merchant account identifier, internal reconciliation evidence/audit records, raw provider payloads, internal `payment.transaction`/intent IDs, or another customer's/business's data.
 
 ### 7.4 `POST /payments/verify` — Submit provider result for server verification
 
-- **Auth:** Customer (own payment). **Body:** `{ "payment_reference": "PAY00025", "provider_payment_id": "<id>", "signature": "<provider-signature>" }`
-- **Flow:** Server verifies signature **and** re-queries/confirms with the provider server-side; only then transitions payment (and, if applicable, booking → confirmed). Client-supplied “paid” flags are ignored.
-- **Example response:** §7.2 item with final `status`.
-- **Errors:** `422 PAYMENT_NOT_VERIFIABLE` (bad signature/provider mismatch — payment stays `pending`/`failed`), `404 NOT_FOUND`.
+- **Auth:** Customer access token; must own the payment/booking. Unknown or non-owned `payment_reference` → `404 NOT_FOUND`. **Idempotency-Key:** required (§1.10), scoped to the authenticated customer and the `payment_verify` operation.
+- **Request body (strict allow-list):**
 
-### 7.5 `POST /payments/webhook/{provider}` — Provider webhook/callback (e.g. `/payments/webhook/razorpay`)
+```json
+{
+  "payment_reference": "PAY00025",
+  "provider_order_id": "<provider-order-id>",
+  "provider_payment_id": "<provider-payment-id>",
+  "signature": "<provider-checkout-signature>"
+}
+```
 
-- **Auth:** Provider signature (HMAC, provider scheme) — **no customer token** (§8.5). **Body:** provider payload (passed through to the integration module; not part of the stable customer contract).
-- **Response:** `200` on acceptance (even for duplicates); `400` on bad signature (with alert logging, no state change).
-- **Business rules:** Verify signature before any processing; deduplicate by provider event/payment id (idempotent under duplicate, delayed, out-of-order delivery — PRD §9/§19); update payment + booking state server-side; emit customer notification (§6 types `payment_successful`/`payment_failed`) through the platform-independent notification layer. Webhook processing must be safe to replay indefinitely.
+  Only these four fields are accepted. Unknown/extra fields — including any client-supplied `status`, `payment_status`, `amount`, `currency`, `paid`, booking/business/customer ID, provider/account/environment, or success flag — are rejected with `422 VALIDATION_ERROR` and never trusted.
+- **Identity and ownership validation:** resolve the authenticated customer from the token; resolve the local payment intent by `payment_reference` scoped to that customer's own booking (company/business/service/staff/booking consistency checked server-side). A non-owned or unknown reference is indistinguishable from missing (`404 NOT_FOUND`). Client-supplied `provider_order_id`/`provider_payment_id` are untrusted lookup/verification inputs only.
+- **Provider/order/payment validation and signature requirement:** the server must (1) verify the provider checkout signature server-side using the resolved business/account/environment secret (constant-time; no cross-business/account/environment fallback; exact signature algorithm/field canonicalization confirmed against the provider integration); (2) re-query the provider using the resolved business-specific credentials; (3) compare exact provider order ID to the immutable bound order, provider payment ID, local intent/transaction, business/company, Razorpay account, environment/test-vs-live, amount and currency; (4) require an authoritative provider outcome: confirmed success or confirmed failure. A native `payment.transaction` state of `done` alone is insufficient. Only after all checks may payment truth pass through the dedicated business-aware transition. Underpayment/mismatch never marks paid.
+- **Amount/currency verification:** `amount` and `currency` are read from the immutable local intent and compared with the verified provider payment/order data; any difference is `409 PAYMENT_BINDING_CONFLICT`. The client never supplies amount/currency.
+- **Binding and conflicts:** `UNIQUE(provider_code, provider_payment_id)` is enforced globally in the local database; binding is immutable. A provider payment ID already bound to another local intent/transaction, or any mismatch in business, account, environment, order, amount or currency, is `409 PAYMENT_BINDING_CONFLICT`; never silently rebind, overwrite or mark paid. A second distinct provider payment ID presented for an already paid/bound intent is also `409 PAYMENT_BINDING_CONFLICT` (manual reconciliation path, not rebinding).
+- **Idempotency:**
+  - Same `Idempotency-Key` + same canonical request → no second verification mutation/evidence. Return the stored/current result when safely returnable: `200` with Payment DTO for a persisted terminal outcome (including authoritative failure) or `202` with `intent_state: "outcome_unknown"` while the provider outcome remains ambiguous. Return `409 IDEMPOTENCY_IN_PROGRESS` with `Retry-After` only when the competing request cannot safely return the existing operation state.
+  - Same key + changed canonical request → `409 IDEMPOTENCY_CONFLICT`.
+  - Different key against an already verified paid or failed payment with the exact same immutable binding → `200` with the current Payment DTO (idempotent already-verified behavior, no second transition/audit evidence). A different provider payment ID/order → `409 PAYMENT_BINDING_CONFLICT`.
+  - Different key while a verification operation is actively in flight on the same intent → `409 PAYMENT_IN_PROGRESS`; no competing verification mutation.
+- **Verified outcomes and responses:**
+  - Verified success while the hold is active and booking is `pending_payment` → booking payment status `paid` through the dedicated transition; `200` with Payment DTO; booking confirmation follows the approved business-aware transition and is never inferred from native `done`.
+  - **Authoritative provider-confirmed failure:** valid signature + provider query authoritatively confirms failure for the exact bound order/payment/amount/currency/business/account/environment → record `payment_status: "failed"` with evidence; return `200` with Payment DTO; booking is not confirmed and no auto-refund occurs. Repeat verification with the same immutable binding is a safe `200` replay without duplicate evidence.
+  - **Invalid/inconsistent/incomplete/unverifiable provider evidence:** missing, malformed or tampered signature; provider response internally contradictory or incomplete; missing required provider fields; or evidence that cannot establish an authoritative success or failure (and is not a timeout/lost-response ambiguity, which returns `202 outcome_unknown` below) → `422 PAYMENT_NOT_VERIFIABLE`. Never mark paid and do not record `failed` from unverifiable evidence; payment truth remains its current state (`pending` unless already paid/failed by a prior authoritative result). A native transaction `done` alone never changes booking/payment truth.
+  - Provider timeout/lost response/ambiguous result → `202` with Payment DTO `intent_state: "outcome_unknown"`, `payment_status: "pending"`; no second provider order and no auto-confirm. Client may safely retry verification with the same key/body or poll §7.2.
+  - **Late success after hold expiry:** verification is still accepted to record verified payment truth/evidence; `200` with Payment DTO `payment_status: "paid"`, `reconciliation_required: true`; booking remains `pending_payment` (never auto-confirmed, even if slot appears available) and is routed to manual reconciliation. No auto-refund.
+  - **Success against a cancelled booking:** verification is still accepted to preserve payment truth/evidence against the original booking; `200` with Payment DTO `payment_status: "paid"`, `reconciliation_required: true`; booking remains `cancelled` (never reopened/reclaimed/rebound); routed to manual reconciliation. No auto-refund.
+- **Verification checklist — explicit contract test expectations:**
+  - Valid signature + authoritative provider success + exact immutable binding + active hold + booking `pending_payment` → `200` Payment DTO `payment_status: "paid"`; payment truth transitions through the dedicated business-aware path; booking confirmation/status follows that transition (native `done` alone is never enough).
+  - Valid signature + authoritative provider-confirmed failure matching the immutable binding → `200` Payment DTO `payment_status: "failed"`; failure evidence recorded; booking not confirmed; no auto-refund.
+  - Missing, malformed or tampered signature; internally inconsistent, incomplete or unverifiable provider evidence; provider evidence not establishing an authoritative success or failure → `422 PAYMENT_NOT_VERIFIABLE`; not marked paid; not recorded `failed` from unverifiable evidence; current state preserved.
+  - Verified provider evidence mismatching immutable order/payment/business/account/environment/amount/currency, or a provider payment ID already bound elsewhere, or a second distinct provider payment ID on a paid/bound intent → `409 PAYMENT_BINDING_CONFLICT`; existing binding and stable `payment_reference` preserved; never rebind or mark paid.
+  - Provider timeout/lost response/ambiguous result → `202` Payment DTO `payment_status: "pending"`, `intent_state: "outcome_unknown"`; no second provider order; no auto-confirm; same key/body retry and §7.2 polling are safe.
+  - Verified late success after hold expiry → `200` Payment DTO `payment_status: "paid"`, `reconciliation_required: true`; booking remains `pending_payment` (never auto-confirmed) and routes to manual reconciliation. Verified success on a cancelled booking → `200` Payment DTO `payment_status: "paid"`, `reconciliation_required: true`; booking remains `cancelled`; original `payment_reference`, intent/payment binding and evidence preserved; never reopen/reclaim/rebind/auto-refund.
+  - Same key + same canonical body replay returns the current result without duplicate mutation/evidence; changed canonical body → `409 IDEMPOTENCY_CONFLICT`; `409 IDEMPOTENCY_IN_PROGRESS` only when the existing operation state cannot safely be returned; different key while verification is in flight → `409 PAYMENT_IN_PROGRESS`.
+  - Client-supplied status/amount/currency/provider/account/environment or unknown fields → `422 VALIDATION_ERROR`; never trusted; amount/currency are always read from the immutable server-side intent.
+  - Repeating verification against an already verified paid/failed payment with the same immutable binding is a `200` replay with no second transition/evidence.
+- **Errors:** `401`, `404 NOT_FOUND`, `409 IDEMPOTENCY_CONFLICT`, `409 IDEMPOTENCY_IN_PROGRESS`, `409 PAYMENT_IN_PROGRESS`, `409 PAYMENT_BINDING_CONFLICT`, `409 RECONCILIATION_REQUIRED` (only when the intent is already locked in a reconciliation conflict that blocks further automatic processing), `422 VALIDATION_ERROR`, `422 PAYMENT_NOT_VERIFIABLE`, `429`, `503` (deployment/keying unavailable, fail closed).
 
-> **Booking/payment sequencing note (PRD §6):** if advance payment is required, the booking is created in a defined pending-payment state with an expiry/hold policy, payment is initiated (§7.1), and confirmation happens only after §7.4/§7.5 verification. The exact hold duration is **PROPOSAL — approval required** (see Development Plan §12).
+### 7.5 `POST /payments/webhook/appointment_razorpay/{route_token}` — Secure, business-aware provider webhook
 
-### 7.6 Refund lifecycle (server-side; no new public endpoint)
+- **Exact route:** `POST /payments/webhook/appointment_razorpay/{route_token}`. Provider segment is fixed to `appointment_razorpay`; no stock `payment_razorpay` route and no alternate provider fallback. Not under `/api/v1/`; not a customer/mobile API.
+- **Auth:** provider raw-body signature verification — **no customer token, no cookie session, no CSRF token, no API key from client** (§8.5). **Body:** provider payload passed to the integration module; not part of the stable customer contract. Maximum body size 64 KiB; oversize requests are rejected `400` without raw-body retention.
+- **Required headers / provider verification boundary:** the request must carry the provider's signature header(s) covering the exact raw request bytes. **The exact provider header name(s), signature algorithm/encoding, signed content/canonicalization and event-ID field names are NOT invented here:** they are provider-specific details that must be confirmed against Razorpay's contract and isolated runtime tests (UNVERIFIED — see §9 and PRD §9.7). Until verified, the implementation must preserve the raw request body byte-for-byte (no JSON re-serialization, no proxy buffering that changes bytes) and fail closed if the provider signature cannot be verified. Do not accept a signature from a query parameter, URL path or unverified body field as a fallback.
+- **Business-aware routing (PRD §9.7):** the URL carries an opaque, unguessable per-business `route_token`, mapped server-side to exactly one business, Razorpay account, environment (test/live) and active/accepted secret configuration. The route token is only a routing hint, not proof of authenticity. Resolve this mapping before trusting or processing payload state. Never rely on provider-code-only transaction lookup, and never fall back to another business's, account's or environment's secret. Unknown/disabled route/account/environment or invalid signature: `400`, bounded security telemetry only, no raw-body storage and no payment/booking mutation.
+- **Verification order:** resolve route token → business/account/environment metadata; read exact raw request bytes; verify signature with the resolved account's active/accepted secret(s) in constant time; only after successful verification may a durable signed event/operation/quarantine/conflict record be committed. Then validate exact business, account, environment, order ID, local transaction/intent, provider payment ID, amount and currency binding; a cross-business mismatch or payment-ID conflict never mutates/rebinds and is durably recorded as a terminal conflict/manual-review case. A validly signed but malformed/unmatched event is never treated as an invalid-signature `400`; it follows the durable malformed-event rule and acknowledgement table below.
+- **Event deduplication:** keys must include the resolved account/environment plus the provider event identity (event ID / unique delivery identity) where available, and must preserve distinct provider events for the same payment (for example authorization vs capture vs failure) rather than collapsing solely on payment ID. Exact duplicate deliveries of the same event map to the same durable receipt and 200 no-op. Provider event-ID uniqueness, scope, ordering and retention are **UNVERIFIED**; where the provider does not supply a reliable identity, exact verified raw-body hash under the resolved account/environment is the conservative duplicate-delivery key, and processing-level operation idempotency (intent/binding/evidence state machine) prevents double mutation. Do not assume provider ordering, exactly-once delivery or dedup guarantees.
+- **Durable acknowledgement policy (HTTP 200 = durable receipt accepted, not successful processing):**
 
-Refunds are initiated **server-side only** — there is intentionally **no** customer `POST /payments/{id}/refund` endpoint (a client-triggered refund call would let any caller request money movement; eligibility is a server policy decision). This is the justified omission: all refund triggers already exist as server events (cancellation §5.8, business-side cancellation in Odoo).
+| Case | Required durable action before response | Response |
+|---|---|---|
+| Already-processed duplicate event | Confirm existing completed event/dedup identity; no new operation/evidence | `200` no-op |
+| Event currently processing | Confirm existing durable event and active lease; no second operation | `200` no-op |
+| Valid signed event, unknown transaction | Commit bounded, deduplicated signed-unbound quarantine record; never create a transaction or mutate booking/payment | `200` only after durable commit; if durable acceptance fails → `503` |
+| Valid signed payment-ID conflict or cross-business/account/environment mismatch | Commit durable terminal conflict/manual-review record; preserve original immutable binding and stable `payment_reference` | `200` only after durable commit; if durable acceptance fails → `503` |
+| Valid signature + malformed/unmatched event content that cannot be bound | Commit bounded, deduplicated signed quarantine/conflict record; never mutate/rebind/mark paid | `200` only after durable commit; if durable storage unavailable/capacity exhausted → `503 WEBHOOK_STORAGE_UNAVAILABLE` with no partial record |
+| Storage/database failure before durable acceptance, or quarantine limit/capacity exhausted | Roll back; no partial receipt/state | `503 WEBHOOK_STORAGE_UNAVAILABLE` (provider-facing; provider must retry under its retry semantics, which remain UNVERIFIED) |
+| Worker crash after durable acknowledgement | Event/operation already committed before `200`; recovery worker reclaims after lease expiry and processes idempotently | `200` already returned |
+| Invalid signature / unknown or inactive route/account/environment / unsigned malformed framing / oversize body | No durable raw-body persistence; bounded security telemetry only | `400`; no payment/booking mutation |
 
-- **Initiation:** when a booking with a successfully paid advance is cancelled (§5.8) and the cancellation policy/business rules make the amount (full/partial per PRD §7.1 step 11, “initiate refund if applicable”) refundable, the server creates a refund record against the original payment and calls the provider's refund API via the integration module. The cancel response exposes `refund_status: "pending"` (§5.8). Amount is always server-computed from the paid transaction — never client-supplied.
-- **States:** `pending` (created, submitted to provider) → `successful` (provider confirmed) or `failed` (provider rejected/errored; may be retried server-side per provider rules). The payment's customer-visible `status` (§7.2) becomes `refunded` only on `successful` (partial refunds: **PROPOSAL** — represent as refund record amounts against a still-`paid` payment until fully refunded; approval required).
-- **Duplicate prevention:** exactly one active refund per (payment, cancellation) — enforced by a uniqueness constraint/idempotency key derived server-side from `payment_reference + booking_id`; repeated cancel calls, cron retries, and duplicate callbacks can never create a second provider refund.
-- **Provider callback handling:** refund webhooks arrive on the existing signed webhook (§7.5), are signature-verified and deduplicated by provider refund/event id, and transition only `pending → successful|failed` (terminal `successful` is never downgraded by a late/out-of-order event). Polling/reconciliation against the provider is a server background task, not a client duty.
-- **Customer visibility:** refund state is visible in payment history (§7.3) and booking detail (§5.7 payment summary); a `payment_failed`/refund-specific notification is emitted through the platform-independent notification layer (§6) on terminal failure (**PROPOSAL:** notification type `refund_failed` — approval required; success notification optional).
-- **Modularity:** refund logic lives in the core payment state machine (states/dedup/visibility); provider refund API calls live only in the optional integration module (§7 intro), keeping the contract provider-neutral.
+- **Malformed-event distinction (frozen):** Invalid signature or unknown/inactive route → `400` with bounded telemetry only and **no raw-body persistence**. A valid signature + malformed/unmatched event → durable quarantine/conflict record first, then `200`. If durable storage is unavailable or capacity is exhausted → `503`, with no partial receipt/state and no `200`. **Never acknowledge an event as accepted (`200`) unless durable acceptance succeeded.** Validly signed malformed events are never returned as invalid-signature `400`; invalid-signature requests never create durable raw-body records.
+- **Webhook contract test expectations:** valid signed malformed/unmatched event with storage available → durable quarantine/conflict record committed before response and HTTP `200`; same event with storage unavailable/capacity exhausted → HTTP `503` and no partial record; invalid signature/unknown route → HTTP `400` with no raw-body persistence and no mutation; valid signed unknown transaction → durable signed quarantine + `200`; duplicate valid signed event → same durable record/dedup identity + `200` no-op; storage failure before durable acceptance → rollback + `503`.
+- **Secret rotation:** verification uses the resolved account's configured active secret and accepted overlap/previous secret versions only (each explicitly scoped to that business/account/environment; constant-time comparison; no arbitrary or cross-scope fallback). The verified event records which non-secret key version matched. Rotation follows new credential → verify → activate → overlap → retire; default webhook-secret overlap 30 days, extended if verified provider retry behavior requires it; emergency revocation supported. Provider retry/rotation overlap behavior remains UNVERIFIED.
+- **Quarantine controls (initial configurable MVP defaults, not provider guarantees):** maximum body 64 KiB; per-business 500 records or 5 MiB; global 5,000 records or 50 MiB; signed quarantine admission 30/minute/business with burst 60; global signed admission 300/minute; raw verified quarantine payload 30 days; audit/evidence metadata 1 year; invalid-signature telemetry 7 days with no raw body. When a limit is reached, never silently discard or falsely acknowledge; return `503` if durable acceptance is impossible.
+- **Durable processing and lock order:** after `200`, a bounded worker/outbox claims the durable event with a lease/owner check and processes idempotently with crash recovery after lease expiry. Processing must respect the approved lock order (`staff → booking → payment transaction`) and durable outbox boundary; native transaction-locked hooks must not acquire booking/staff locks. `done` alone never marks the booking paid; payment truth passes through the dedicated business-aware transition only after exact amount/currency/status/business/account/environment binding checks. Full automatic capture only; no partial/manual capture; no auto-refund.
+- **Business rules:** enforce business isolation; emit customer notification (§6 types `payment_successful`/`payment_failed`/`refund_failed` placeholder only where approved) through the platform-independent notification layer. Webhook processing never creates a `payment.transaction` or collection record for Pay at Business. Raw provider payloads and secrets are never exposed to customers or logged in plaintext.
+- **Late success / cancelled bookings:** any verified success after hold expiry—including when the slot appears available—never auto-confirms and is routed to manual reconciliation (PRD §9.6). A cancelled booking remains cancelled after late verified success, preserving payment truth/evidence against the original booking; never automatically reopen/reclaim the slot/rebind the payment ID; no automatic refund.
+
+**Provider behavior — E7-A official public documentation reviewed 2026-12-18 (M0 package §4); runtime account/test-mode behavior remains UNVERIFIED and REQUIRES TEST-MODE VERIFICATION (E7-B, not started):** Razorpay's account-specific webhook header handling, signature canonicalization in operation, event-ID schema/uniqueness, retry cadence/horizon, ordering/duplicate behavior, 503 retry handling, secret rotation overlap and delivery guarantees are not proven by documentation review. The contract above states required fail-closed backend behavior; documented facts do not assert account-specific provider guarantees, and E7-B is post-Gate-4 acceptance work, not complete. Gate 3 **PASS** rests on governance acceptance of the combined M0 + E5 baseline, not on E7-A alone; E7-A alone does not prove runtime behavior.
+
+> **Booking/payment sequencing note (PRD §6, §9.6):** for **Online Payment**, the booking is created by `POST /bookings` with `payment_option: "online"` in `pending_payment` with a hold expiry (configurable, default **10 minutes**), payment is initiated (§7.1), and confirmation happens only after §7.4/§7.5 server verification. For **Pay at Business**, the booking is created with `payment_status: "unpaid"`, no payment initiation and no `payment.transaction`; the business later uses the internal Mark as Paid transition (§7.7). If a paid service has no enabled payment option, booking creation is rejected (§5.4). Zero-payable bookings proceed without payment.
+
+### 7.6 Refunds — NOT in the MVP
+
+Automatic refunds and refund workflows are **removed from the active MVP** (PRD §9.9). There is no refund endpoint, no refund lifecycle, no `refund_status`, and no automatic provider refund call in this contract. Cancellation (§5.8) does not initiate a refund. Any future refund capability requires a separate approved policy and API contract; legacy `refunded` payment values are preserved per PRD §9.9 and are not an active flow.
+
+### 7.7 Mark as Paid — internal controlled action (no mobile endpoint)
+
+> **Auth:** Odoo backend session of an assigned **Business Owner/Manager** for the booking's business or a **System Administrator** using the same audited transition and eligibility checks. Staff must never be authorized.
+
+- **Nature:** Odoo button and dedicated server-side transition only. No separate route, public API or mobile/customer-token endpoint.
+- **Confirmation:** the action must ask **"Have you received the payment?"** before transition.
+- **Eligibility:** booking status `completed`, option `pay_at_business`, payment status `unpaid`, and authorization as above. Lock the row and recheck authorization and eligibility; only an authorized repeat of a recorded confirmation returns paid without another write or audit event.
+- **Transition:** a dedicated controlled transition sets payment status to `paid`; **booking status remains `completed`**; records audit fields `paid_confirmed_by_id` and `paid_confirmed_at`. Row locking/concurrency safety and idempotent behavior are mandatory (repeat → returns current paid state, no second write).
+- **Forbidden data:** no payment method, collection amount, collector, collection timestamp or payment ledger fields are recorded.
+- **Failure:** `MARK_AS_PAID_NOT_ALLOWED` is the internal action error for an authorized but ineligible booking; unauthorized calls are denied. No HTTP status is assigned to this internal action.
+- **ORM boundary:** `write()`, `_write_internal()`, `_write_atomic()`, `_write_lifecycle()` and generic create paths cannot bypass payment-status protection, even for administrators. Only this transition marks Pay at Business as paid. Online payment truth is controlled by the dedicated business-aware transition after verification of the native transaction; a native `payment.transaction` state of `done` alone never marks the appointment booking paid.
+- **Response/DTO:** booking detail shows `payment_status: "paid"`; the UI shows **Paid in green** and **Unpaid with a warning indicator**. No customer-facing payment method is added.
+
+### 7.8 Manual reconciliation — internal controlled exception handling (no customer endpoint)
+
+- **Authority:** Business Owner/Manager may reconcile own-business cases only; Staff has no reconciliation authority; System Administrator handles cross-business and exceptional reconciliation. These are Odoo-internal transitions, not public API routes.
+- **Covered cases:** `outcome_unknown` intents, zero-result lookups, signed-unbound quarantined events, payment-ID/cross-business conflicts, late verified success after hold expiry, and later verified payment on a cancelled booking.
+- **Immutable binding and reference:** no role may rebind an immutable provider payment ID or transaction binding, overwrite/reassign an original stable `payment_reference`, fabricate evidence, overwrite original evidence, or create a second provider order while outcome is unresolved. Historical intent/payment bindings remain preserved.
+- **Evidence:** every action requires append-only audit evidence including resolver identity/role, timestamp, disposition, rationale, verified provider event/order/payment identifiers, exact amount/currency, business/account/environment and evidence reference/hash; never store secrets or raw credentials.
+- **Outcomes:** late/cancelled-booking verified payments preserve payment truth against the original booking; booking remains cancelled/not auto-confirmed. No automatic refund, reopening, slot reclamation or rebinding. Dispositions and exact UI/permission implementation remain subject to technical verification and implementation authorization.
+
+### 7.9 Mobile client behavior contract (iOS; contract only — no app design/implementation)
+
+The server is authoritative for booking status, payment status, amount, currency, hold expiry, eligibility and reconciliation. The client must never compute authoritative amounts/status or treat a provider SDK return/callback as proof of payment.
+
+- **Showing payment options:** render `payment_options` from business/service detail (§4.2.1) in order: **Online Payment** then **Pay at Business**. Show/allow **Online Payment** only when its `available` is `true`; when disabled/unconfigured/not in Test Mode it must be hidden or disabled with no initiation call. Show **Pay at Business** only when available. Availability is informational; `POST /bookings` and `POST /payments/initiate` recheck authoritatively. If a positive-payable booking has no available option, do not submit; show the `PAYMENT_REQUIRED`/`PAYMENT_OPTION_NOT_AVAILABLE` server message and refresh options. For zero-payable bookings the server returns `payment_option: null`; show no payment step.
+- **Booking creation outcome:** Pay at Business returns no payment screen, no hold and `unpaid`; show booking status and "Pay at business". Online returns `pending_payment` with `hold_expires_at`; show hold countdown from server fields (handle local clock skew by refreshing from server). When `hold_active` becomes `false`, keep showing server status `pending_payment`; do not invent an "expired" booking status. Do not offer reschedule for `pending_payment` (`reschedule_eligible` false); allow cancel when server reports `cancellation_eligible`.
+- **Initiating payment:** generate one opaque `Idempotency-Key` per user-initiated payment attempt and reuse the same key + identical body for retries of that attempt. Call `POST /payments/initiate`; use returned `provider_order_id`, `provider_key_id`, `amount`, `currency` for the provider checkout SDK only. Never modify amount/currency or pass account/environment/status fields. On `201`/`200`, open checkout only if `provider_order_id` is present and server state requires payment. On `202` (any durable non-terminal state, including `provider_request_in_progress` and `outcome_unknown`), show the pending/confirming state, do not open a new order or call initiate with a new key automatically. On `409 PAYMENT_IN_PROGRESS` / `RECONCILIATION_REQUIRED` / `PAYMENT_HOLD_EXPIRED` / `422 PAYMENT_OPTION_NOT_AVAILABLE`, display the server message/refresh state; never auto-create a second order.
+- **Return from Razorpay / payment app or browser:** returning to the app, closing the provider sheet, or any client-side result screen is **never** proof of success or failure. Do not update local `paid`/confirmed/cancelled state from it. If the provider returns the checkout result fields, immediately call `POST /payments/verify` with a stable `Idempotency-Key` and the strict four-field body; if the user simply backs out without a result, do not call verify with fabricated fields — refresh booking/payment status instead. A client-side "payment failed/cancelled" view must not change server booking/payment status.
+- **Network timeout / lost response after verify or initiate:** retry the **same** idempotency key + identical canonical body; if the reference is known, refresh `GET /payments/{payment_reference}` with bounded exponential backoff and pull-to-refresh. Do not create a new booking, new payment intent or new provider order automatically. Respect `429 Retry-After`. If the result remains unresolved, show the pending/`outcome_unknown` state.
+- **Displaying `outcome_unknown`:** treat it as a neutral "payment status is being confirmed" state — never display paid/success and never display failed/cancelled-booking from a timeout. Do not show/enable "Pay now" or create another order; show the booking as `pending_payment` and reflect `hold_active`; allow cancellation only if server `cancellation_eligible` is true. Continue bounded status refresh; when the server resolves to paid/failed/reconciliation, update the UI from the refreshed DTO. If `reconciliation_required` becomes true, show the under-review/manual-reconciliation message without promising a refund.
+- **Verification outcomes:** `200` with `payment_status: "paid"` → show paid and refresh booking (booking confirmation/status remains server-authoritative, never inferred from native payment state); `200` with `payment_status: "failed"` → show authoritative provider-confirmed payment failure and refresh; `202` → neutral pending/`outcome_unknown`; `422 PAYMENT_NOT_VERIFIABLE` → show verification failed/unconfirmed (do not display as provider-confirmed failure or paid), refresh; `409 PAYMENT_BINDING_CONFLICT`/`RECONCILIATION_REQUIRED` → show under review/manual reconciliation, never rebind or retry with another payment ID.
+- **Recovery after app closure/termination:** on launch and foreground refresh, fetch booking detail (`GET /bookings/{booking_id}`) and, when `payment_reference` is present, `GET /payments/{payment_reference}`. Render server fields. If `pending_payment` has no payment reference and the hold is active, the client may offer initiation; if the hold is expired, show expired-hold messaging and do not create an order (server returns `PAYMENT_HOLD_EXPIRED`). Never duplicate booking creation on re-open; reuse the original booking id/creation key behavior.
+- **Refresh discipline:** refresh booking/payment status on app foreground, after provider return/verify, on push notification receipt and via manual pull-to-refresh; do not rely on push alone. Display booking date/time using the business-local fields and timezone, with UTC fields available for device localization; never recompute service price, tax, amount or payment eligibility locally.
+- **Cancelled booking with late payment:** if server shows booking `status: "cancelled"` and payment `payment_status: "paid"` with `reconciliation_required: true`, display cancelled status as authoritative and a neutral "payment received after cancellation — under review; no automatic refund" message. The original `payment_reference` and binding are preserved. Do not reopen/reconfirm the booking, rebook automatically, promise a refund or retry a new payment; refresh both booking and payment status. If server later resolves the reconciliation, follow the refreshed DTO only.
 
 ---
+
 
 ## 8. Security requirements (implementable checklist)
 
@@ -599,14 +881,15 @@ Refunds are initiated **server-side only** — there is intentionally **no** cus
 
 ### 8.4 Input validation & sensitive data
 
-- Strict allow-list validation of every field (types, ranges, enums, string lengths); reject unknown fields (§1.3). Money as decimal strings (§4.4 proposal). Image uploads — if added later — validated by type/size (PRD §17.11); no upload endpoints in v1.
+- Strict allow-list validation of every field (types, ranges, enums, string lengths); reject unknown fields (§1.3). Monetary values are decimal strings with two fraction digits; currency is uppercase ISO 4217 (§7.0). Image uploads — if added later — validated by type/size (PRD §17.11); no upload endpoints in v1.
 - Responses contain only documented fields: no internal notes, no other customers' data, no Odoo internal fields (`__last_update`, access tokens, etc.).
 - Audit log important booking/payment operations (PRD §17.12); never log OTPs, tokens, device tokens, or payment credentials (PRD §17.16).
 
 ### 8.5 CSRF & webhook security
 
 - The customer API is bearer-token based (no ambient cookie auth for API calls), so classic CSRF does not apply to `/api/v1/` calls; any cookie-session web pages (Odoo backend/portal) keep Odoo's stock CSRF behaviour unchanged. **Do not** add cookie-authenticated mutating API routes.
-- Webhooks: signature verification before processing, replay/idempotency (§7.5), constant-time signature compare (**PROPOSAL — best practice**). Providers' callback URLs are server-to-server only.
+- Webhooks: opaque per-business route token is only a routing hint; resolve server-side to business, account, environment and active/accepted secret before trusting payload. Verify exact raw-body signature with that account's secret in constant time; no fallback across business/account/environment. Replay/idempotency, durable-acceptance acknowledgement, signed-unbound quarantine limits/retention and worker lease recovery follow §7.5. Invalid signature/unknown route/account returns `400`, stores no raw body and emits bounded telemetry only; a validly signed malformed/unmatched event is durably quarantined/recorded before `200` (or `503` if durable acceptance fails), never acknowledged without durable acceptance. Providers' callback URLs are server-to-server only; never use provider-code-only lookup (PRD §9.7).
+- Payment secrets (Razorpay key secret, webhook secret) are per-business and per-environment, encrypted/isolated and never plaintext `ir.config_parameter`, returned by any endpoint, or logged. Rotation: new credential → verify → activate → overlap → retire; default webhook-secret overlap 30 days (extended if verified provider retry requirements demand it); emergency revocation supported. Provider retry/rotation behavior remains UNVERIFIED until independently tested.
 
 ### 8.6 Transport & platform
 
@@ -656,8 +939,6 @@ The following items remain genuinely unapproved and require separate product-own
 
 - SMS / OTP provider selection and sender identity (no real credentials or provider calls)
 - Password-login enablement (`/auth/login`, `/auth/forgot-password`, reset-password)
-- Pending-payment hold duration before slot release (Stage 6)
-- Money representation as decimal strings (Stage 5 contracts)
 - Public (unauthenticated) business/service browsing auth (Stage 5)
 - Opaque public UUIDs vs integer ids in v1 (pre-launch)
 - Custom-question answer payload typing (typed value fields per question type)
@@ -665,5 +946,8 @@ The following items remain genuinely unapproved and require separate product-own
 - Flutter state management: Riverpod vs Bloc (Stage 8)
 - Environment naming/ports (staging DB name, test port, production DB)
 - Demo/seed data in module (flagged demo data only, never production)
+- **Group E API/contract approval (Gate 2 — APPROVED):** the exact payment endpoints, request/response DTOs, stable error codes, idempotency, failure/ambiguous outcomes, verification test expectations, webhook acknowledgement/malformed-event handling and mobile-client behavior are specified as frozen approved contract text (including the Step 2A correction pass) in §1.6, §5.10 and §7.0–§7.9, approved by the explicit Product Owner engagement record. The contract is frozen/approved, not a candidate, and Gate 2 must not be re-requested. Gate 3 is **PASS** following 2026-12-18 governance acceptance of the combined M0 + E5 baseline (E5 reconciliation executed 2026-12-18). Implementation authorization (Gate 4) is separate and **NOT GRANTED**. E7-A (official public documentation review, 2026-12-18) is complete as desk evidence; account-specific provider runtime behavior (webhook headers/signature canonicalization/event-ID schema, retry/rotation guarantees) remains **UNVERIFIED** until E7-B authorized Test-mode verification and is not invented in this contract.
+- **Technical verification (Gate 3 PASS):** M0 pre-implementation architecture/policy/E7-A evidence package (`WP2-E-5_M0_GATE_3_EVIDENCE_CLOSURE_PACKAGE.md`) together with the E5 reconciliation report were accepted by the Product Owner on 2026-12-18 as the formal Gate 3 evidence baseline (evidence acceptance only; see `WP2-E-5_M0_E5_COMBINED_GOVERNANCE_ACCEPTANCE_AND_GATE_3_FINAL_VERDICT.md`). Implementation and isolated runtime tests have not been run; E7-B test-mode runtime verification is not started. Provider runtime guarantees remain **UNVERIFIED** until E7-B evidence exists. Tracked items: Razorpay receipt idempotency; provider lookup completeness/pagination/consistency/negative-result semantics; timeout/lost-response recovery; webhook header/signature/event-schema/retry/rotation/duplicate/503 handling; native Odoo payment lifecycle compatibility; locking/concurrency; durable outbox crash recovery; business/account/environment isolation; API DTO/error implementation completeness; isolated runtime tests.
+- **Legacy payment migration mapping:** how existing `advance_payment_type` (`percentage`/`fixed`) values and historical `partially_paid` records map forward (PRD §9.9) — requires technical review; no mapping is invented here.
 
-The 24-hour booking idempotency retention was approved in STEP 9D-C. No item here overrides the PRD; where the PRD is silent, the item is labelled rather than presented as a requirement.
+The 24-hour booking idempotency retention was approved in STEP 9D-C. The payment policy, two payment options, booking/payment status independence, Mark as Paid transition rules, Razorpay Option A architecture, 10-minute configurable hold default and SaaS/no-commission isolation are **approved final decisions** (PRD §9, WP2-E-5-E3). Group E product decisions D1–D20 are approved in the Product Owner decision document and reconciled here; API/contract approval, technical verification and implementation authorization remain separate gates. No item here overrides the PRD; where the PRD is silent, the item is labelled rather than presented as a requirement.

@@ -170,7 +170,7 @@ class AppointmentBookingService(models.AbstractModel):
             'service_id': booking.service_id.id,
             'staff_id': booking.staff_id.id,
             'status': booking.booking_status,
-            'payment_option': booking.payment_option,
+            'payment_option': booking.payment_option or None,
             'payment_status': booking.payment_status,
             'appointment_date': fields.Date.to_string(booking.appointment_date),
             'start_datetime': fields.Datetime.to_string(booking.start_datetime),
@@ -247,10 +247,79 @@ class AppointmentBookingService(models.AbstractModel):
         return key
 
     @api.model
+    def _normalize_creation_payment_option(self, service, payment_option):
+        """Validate option syntax/payability without consulting current availability."""
+        Booking = self.env['appointment.booking']
+        try:
+            return Booking._normalize_creation_payment_option(
+                service, payment_option)
+        except ValidationError as exc:
+            raise BookingServiceError(
+                'VALIDATION_ERROR',
+                _('The booking request is invalid.')) from exc
+
+    @api.model
+    def _validate_creation_payment_option_available(self, business, service,
+                                                    normalized_option):
+        """Enforce current server-side option availability for a new claim."""
+        payable = float(service.price or 0.0)
+        available = business._get_available_payment_option_codes(
+            service=service)
+        if payable > 0.0 and not available:
+            raise BookingServiceError(
+                'PAYMENT_REQUIRED',
+                _('A payment option is required for this booking, but no '
+                  'payment option is available.'))
+        if normalized_option is not None and normalized_option not in available:
+            raise BookingServiceError(
+                'PAYMENT_OPTION_NOT_AVAILABLE',
+                _('The selected payment option is not available.'))
+        return normalized_option
+
+    @api.model
+    def _resolve_creation_payment_option(self, business, service,
+                                         payment_option):
+        """Validate the creation option and enforce server availability.
+
+        Syntax/payability maps to ``VALIDATION_ERROR``. For a positive
+        payable booking with no available option the frozen error is
+        ``PAYMENT_REQUIRED``; a supported requested option that is
+        unavailable while another is available maps to
+        ``PAYMENT_OPTION_NOT_AVAILABLE``. Zero-payable bookings ignore
+        payment-option availability and persist NULL.
+        """
+        payable = float(service.price or 0.0)
+        available = business._get_available_payment_option_codes(
+            service=service)
+        if payable > 0.0 and not available:
+            raise BookingServiceError(
+                'PAYMENT_REQUIRED',
+                _('A payment option is required for this booking, but no '
+                  'payment option is available.'))
+        normalized = self._normalize_creation_payment_option(
+            service, payment_option)
+        if normalized is None:
+            return None
+        if normalized not in available:
+            raise BookingServiceError(
+                'PAYMENT_OPTION_NOT_AVAILABLE',
+                _('The selected payment option is not available.'))
+        return normalized
+
+    @api.model
     def _canonical_booking_request(self, customer, business, service,
                                    local_date, start_time, staff,
-                                   booking_source, customer_notes, answers):
-        """Validate and serialize material booking input deterministically."""
+                                   booking_source, customer_notes, answers,
+                                   payment_option=None,
+                                   enforce_payment_availability=True):
+        """Validate and serialize material booking input deterministically.
+
+        ``enforce_payment_availability`` is disabled only while resolving an
+        already-existing idempotency key, so a successful booking can still
+        replay after its selected option has been disabled. The current
+        option availability is validated separately before a new claim or
+        reservation.
+        """
         try:
             date_value = fields.Date.to_date(local_date)
             local_time = self.env['appointment.availability']._parse_time(start_time)
@@ -310,6 +379,13 @@ class AppointmentBookingService(models.AbstractModel):
                 'VALIDATION_ERROR', _('All required booking answers must be provided.'))
         normalized_answers.sort(key=lambda item: item['question_id'])
 
+        if enforce_payment_availability:
+            payment_option = self._resolve_creation_payment_option(
+                business, service, payment_option)
+        else:
+            payment_option = self._normalize_creation_payment_option(
+                service, payment_option)
+
         canonical = {
             'customer_id': customer.id,
             'business_id': business.id,
@@ -320,6 +396,7 @@ class AppointmentBookingService(models.AbstractModel):
             'booking_source': booking_source,
             'customer_notes': customer_notes,
             'answers': normalized_answers,
+            'payment_option': payment_option,
         }
         try:
             encoded = json.dumps(
@@ -359,14 +436,33 @@ class AppointmentBookingService(models.AbstractModel):
             'IDEMPOTENCY_IN_PROGRESS', _('This booking request is still processing.'))
 
     @api.model
-    def _claim_idempotency(self, customer, key, fingerprint, now):
-        """Find or uniquely claim one request; never run an internal retry loop."""
-        Request = self.env['appointment.idempotency.request'].with_user(SUPERUSER_ID)
-        domain = [
+    def _idempotency_domain(self, customer, key):
+        """Scope a lookup to the authenticated customer and create operation."""
+        return [
             ('customer_id', '=', customer.id),
             ('operation', '=', self._IDEMPOTENCY_OPERATION),
             ('key', '=', key),
         ]
+
+    @api.model
+    def _replay_completed_booking(self, replay_booking, customer, business,
+                                  service):
+        """Return a safe replay DTO only after ownership and scope checks."""
+        replay_booking = self.env['appointment.booking'].with_user(
+            SUPERUSER_ID).browse(replay_booking.id).exists()
+        if (not replay_booking
+                or replay_booking.customer_id != customer
+                or replay_booking.business_id != business
+                or replay_booking.service_id != service):
+            raise BookingServiceError(
+                'BOOKING_NOT_FOUND', _('The booking was not found.'))
+        return self._booking_result(replay_booking, replayed=True)
+
+    @api.model
+    def _claim_idempotency(self, customer, key, fingerprint, now):
+        """Find or uniquely claim one request; never run an internal retry loop."""
+        Request = self.env['appointment.idempotency.request'].with_user(SUPERUSER_ID)
+        domain = self._idempotency_domain(customer, key)
         record = Request.search(domain, limit=1)
         if record:
             return self._lock_and_resolve_idempotency(record, fingerprint, now)
@@ -391,7 +487,7 @@ class AppointmentBookingService(models.AbstractModel):
     def _create_booking(self, principal, business, service, local_date,
                         start_time, staff=None, booking_source='website',
                         customer_notes=False, idempotency_context=None,
-                        answers=None):
+                        answers=None, payment_option=None):
         """Validate identity/configuration then delegate to the atomic path.
 
         The supplied key is scoped to the authenticated customer and booking
@@ -410,25 +506,36 @@ class AppointmentBookingService(models.AbstractModel):
             raise BookingServiceError(
                 'SERVICE_NOT_AVAILABLE', _('The selected staff member is not available.'))
         key = self._idempotency_key(idempotency_context)
+        Request = self.env['appointment.idempotency.request'].with_user(
+            SUPERUSER_ID)
+        existing_request = Request.search(
+            self._idempotency_domain(customer, key), limit=1)
         _canonical, fingerprint = self._canonical_booking_request(
             customer, business, service, local_date, start_time, staff,
-            booking_source, customer_notes, answers)
+            booking_source, customer_notes, answers,
+            payment_option=payment_option,
+            enforce_payment_availability=not bool(existing_request))
         try:
             with self.env.cr.savepoint():
                 now = fields.Datetime.to_datetime(fields.Datetime.now())
-                request, _claimed, replay_booking = self._claim_idempotency(
+                request, claimed, replay_booking = self._claim_idempotency(
                     customer, key, fingerprint, now)
                 if replay_booking:
-                    replay_booking = self.env['appointment.booking'].with_user(
-                        SUPERUSER_ID).browse(replay_booking.id).exists()
-                    if not replay_booking or replay_booking.customer_id != customer:
-                        raise BookingServiceError(
-                            'BOOKING_NOT_FOUND', _('The booking was not found.'))
-                    return self._booking_result(replay_booking, replayed=True)
+                    return self._replay_completed_booking(
+                        replay_booking, customer, business, service)
+                if existing_request and claimed:
+                    # An existing key is replayed above before consulting
+                    # current availability. Only an expired claim restarted
+                    # under lock proceeds as a new reservation, so validate
+                    # current availability before reserving it. A validation
+                    # error rolls back the claim restart in the savepoint.
+                    self._validate_creation_payment_option_available(
+                        business, service, _canonical['payment_option'])
                 booking = self._atomic_booking_model()._reserve_atomic(
                     business, service, customer, local_date, start_time,
                     staff=staff, booking_source=booking_source,
-                    customer_notes=customer_notes)
+                    customer_notes=customer_notes,
+                    payment_option=_canonical['payment_option'])
                 answer_values = [
                     {'booking_id': booking.id,
                      'question_id': item['question_id'],

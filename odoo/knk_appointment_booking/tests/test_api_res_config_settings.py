@@ -54,6 +54,7 @@ class TestResConfigSettings(TransactionCase):
             'knk_appointment_booking.delivery_max_attempts',
             'knk_appointment_booking.delivery_max_backoff_seconds',
             'knk_appointment_booking.delivery_cron_interval_minutes',
+            'knk_appointment_booking.payment_hold_minutes',
         ]:
             self.ICP.sudo().set_str(key, False)
 
@@ -71,6 +72,7 @@ class TestResConfigSettings(TransactionCase):
         self.assertEqual(settings.delivery_max_attempts, 5)
         self.assertEqual(settings.delivery_max_backoff_seconds, 3600)
         self.assertEqual(settings.delivery_cron_interval_minutes, 5)
+        self.assertEqual(settings.payment_hold_minutes, 10)
 
     def test_get_str_fallback_to_default(self):
         """ir.config_parameter.get_str/get_int fallback to defaults when
@@ -99,6 +101,11 @@ class TestResConfigSettings(TransactionCase):
                 'knk_appointment_booking.delivery_cron_interval_minutes',
                 default=5),
             5)
+        self.assertEqual(
+            self.ICP.sudo().get_int(
+                'knk_appointment_booking.payment_hold_minutes',
+                default=10),
+            10)
 
     # ------------------------------------------------------------------
     # Persistence
@@ -111,6 +118,7 @@ class TestResConfigSettings(TransactionCase):
             'delivery_max_attempts': 3,
             'delivery_max_backoff_seconds': 7200,
             'delivery_cron_interval_minutes': 10,
+            'payment_hold_minutes': 15,
         })
         settings = settings.with_user(SUPERUSER_ID)
         settings.set_values()
@@ -122,6 +130,7 @@ class TestResConfigSettings(TransactionCase):
         self.assertEqual(settings.delivery_max_attempts, 3)
         self.assertEqual(settings.delivery_max_backoff_seconds, 7200)
         self.assertEqual(settings.delivery_cron_interval_minutes, 10)
+        self.assertEqual(settings.payment_hold_minutes, 15)
 
     def test_existing_values_not_overwritten_on_create(self):
         """Creating a new settings record without values should not reset
@@ -330,6 +339,22 @@ class TestResConfigSettings(TransactionCase):
                 'delivery_cron_interval_minutes': 61,
             })
 
+    def test_payment_hold_minutes_boundaries_and_validation(self):
+        for value in (1, 10080):
+            with self.subTest(value=value):
+                settings = self.Settings.create({
+                    'payment_hold_minutes': value,
+                })
+                settings = settings.with_user(SUPERUSER_ID)
+                settings.set_values()
+                self.assertEqual(settings.payment_hold_minutes, value)
+        for value in (0, 10081):
+            with self.subTest(value=value):
+                with self.assertRaises(ValidationError):
+                    self.Settings.create({
+                        'payment_hold_minutes': value,
+                    })
+
     # ------------------------------------------------------------------
     # Runtime consumption
     # ------------------------------------------------------------------
@@ -388,7 +413,8 @@ class TestResConfigSettings(TransactionCase):
         result = self.BookingService._create_booking(
             customer, business, service, appt_dt.date(),
             appt_dt.strftime('%H:%M'), staff=staff,
-            idempotency_context={'key': 'settings-reminder-%s' % uuid4().hex})
+            idempotency_context={'key': 'settings-reminder-%s' % uuid4().hex},
+            payment_option='pay_at_business')
         booking = self.Customer.env['appointment.booking'].browse(
             result['booking_id'])
 

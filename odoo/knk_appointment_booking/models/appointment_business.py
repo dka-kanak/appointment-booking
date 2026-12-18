@@ -139,6 +139,98 @@ class AppointmentBusiness(models.Model):
              'default until Razorpay configuration and Test Mode '
              'verification are complete.')
 
+    _PAYMENT_OPTION_ORDER = (
+        ('online', 'Pay online'),
+        ('pay_at_business', 'Pay at business'),
+    )
+
+    def _is_razorpay_configured(self):
+        """Whether this business has a valid Razorpay configuration.
+
+        The approved per-business Razorpay configuration/credential
+        mechanism belongs to the separate payment integration and does not
+        exist in this core module. Fail closed: never assume a business is
+        configured. The approved payment integration must override this
+        predicate with its authoritative business-specific check.
+        """
+        self.ensure_one()
+        return False
+
+    def _is_razorpay_test_mode_verified(self):
+        """Whether this business completed the required Test Mode check.
+
+        No approved Test Mode verification mechanism exists in this core
+        module yet. Fail closed; the approved payment integration must
+        override this predicate with evidence-backed verification state.
+        """
+        self.ensure_one()
+        return False
+
+    def _is_online_payment_ready(self):
+        """Whether Online Payment prerequisites are fully satisfied.
+
+        Online Payment is available only when the business has enabled it
+        AND both approved prerequisites hold (valid business Razorpay
+        configuration and required Test Mode verification). Both
+        prerequisites fail closed until an approved mechanism exists.
+        """
+        self.ensure_one()
+        return bool(
+            self._is_razorpay_configured()
+            and self._is_razorpay_test_mode_verified())
+
+    def _get_effective_payment_options(self, service=None):
+        """Return the ordered customer-facing effective payment options.
+
+        The frozen contract exposes exactly two options in order: Online
+        Payment then Pay at Business, each as
+        ``{code, label, available}``. Availability is derived server-side
+        from business configuration (and, when supplied, any approved
+        service-level restriction; none exists in the active contract).
+        Legacy ``advance_payment_type`` is not a payability or option gate.
+        No credentials, merchant identifiers or verification internals are
+        exposed.
+        """
+        self.ensure_one()
+        service_allowed = None
+        if service is not None:
+            if (getattr(service, '_name', None) == 'appointment.service'
+                    and len(service) == 1
+                    and service.exists()
+                    and service.business_id == self):
+                service_allowed = service._get_allowed_payment_option_codes()
+            else:
+                service_allowed = set()
+        online_available = bool(
+            self.payment_online_enabled
+            and self._is_online_payment_ready()
+            and (service_allowed is None or 'online' in service_allowed))
+        pay_at_business_available = bool(
+            self.payment_pay_at_business_enabled
+            and (service_allowed is None
+                 or 'pay_at_business' in service_allowed))
+        availability = {
+            'online': online_available,
+            'pay_at_business': pay_at_business_available,
+        }
+        return [
+            {
+                'code': code,
+                'label': label,
+                'available': availability[code],
+            }
+            for code, label in self._PAYMENT_OPTION_ORDER
+        ]
+
+    def _get_available_payment_option_codes(self, service=None):
+        """Return the set of currently available payment option codes."""
+        self.ensure_one()
+        return {
+            item['code']
+            for item in self._get_effective_payment_options(service=service)
+            if item['available']
+        }
+
     @api.constrains('state_id', 'country_id')
     def _check_state_country(self):
         for business in self:

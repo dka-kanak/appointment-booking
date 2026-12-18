@@ -1006,6 +1006,7 @@ class TestTransactionalOutbox(HttpCase):
                 'service_id': self.service.id,
                 'appointment_date': self.TEST_DATE.isoformat(),
                 'start_time': '10:00',
+                'payment_option': 'pay_at_business',
             },
             headers={'Content-Type': 'application/json',
                      'Authorization': f'Bearer {access_token}',
@@ -1076,6 +1077,7 @@ class TestTransactionalOutbox(HttpCase):
                 'service_id': self.service.id,
                 'appointment_date': self.TEST_DATE.isoformat(),
                 'start_time': '10:00',
+                'payment_option': 'pay_at_business',
             },
             headers={'Content-Type': 'application/json',
                      'Authorization': f'Bearer {access_token}',
@@ -1202,7 +1204,8 @@ class TestReminderCron(TransactionCase):
         result = self.BookingService._create_booking(
             self.customer, self.business, self.service,
             appointment_date, start_time, staff=self.staff,
-            idempotency_context={'key': 'rem-%s' % uuid4().hex})
+            idempotency_context={'key': 'rem-%s' % uuid4().hex},
+            payment_option='pay_at_business')
         return self.Booking.browse(result['booking_id'])
 
     def test_reminder_due_just_before_time(self):
@@ -1447,6 +1450,7 @@ class TestPaymentSeparation(HttpCase):
                 'service_id': self.service.id,
                 'appointment_date': self.TEST_DATE.isoformat(),
                 'start_time': '10:00',
+                'payment_option': 'pay_at_business',
             },
             headers={'Content-Type': 'application/json',
                      'Authorization': f'Bearer {access_token}',

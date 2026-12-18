@@ -142,6 +142,18 @@ class AppointmentService(models.Model):
         if self.filtered(lambda service: not service.duration or service.duration <= 0):
             raise ValidationError(_("Service duration must be positive."))
 
+    def _get_allowed_payment_option_codes(self):
+        """Return the payment option codes this service permits.
+
+        The active contract defines no service-level payment requirement or
+        restriction field (PRD §9.5). Legacy advance-payment fields are
+        compatibility-only and do not restrict payment options. This
+        server-side hook keeps business/service DTO derivation and booking
+        creation aligned if an approved service-level restriction is added.
+        """
+        self.ensure_one()
+        return {'online', 'pay_at_business'}
+
     def _effective_buffers(self, business=None):
         """Return the ``(before, after)`` buffer minutes used by this service.
 

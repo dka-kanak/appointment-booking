@@ -81,6 +81,7 @@ def _business_detail(business):
         'rescheduling_policy': business.reschedule_policy or False,
         'terms_and_conditions': business.terms_and_conditions or False,
         'privacy_policy': business.privacy_policy or False,
+        'payment_options': business._get_effective_payment_options(),
     }
 
 

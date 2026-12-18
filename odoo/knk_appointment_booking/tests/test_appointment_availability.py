@@ -897,6 +897,55 @@ class TestAppointmentAvailability(TransactionCase):
                 expected,
                 msg=f'{status} hold={hold}')
 
+    def test_hold_expiry_exact_boundary_and_status_immutability(self):
+        calendar = self._work_week_schedule()
+        self.staff_1.write({'working_schedule_id': calendar.id})
+        boundary = datetime(2026, 12, 15, 10, 0, tzinfo=UTC)
+        booking = self._make_booking(
+            self.staff_1,
+            datetime(2026, 12, 16, 10, tzinfo=UTC),
+            datetime(2026, 12, 16, 10, 30, tzinfo=UTC),
+            status='pending_payment', hold_expires_at=boundary)
+        self.env.cr.execute(
+            "UPDATE appointment_booking SET payment_status = 'pending', "
+            "payment_option = 'online' WHERE id = %s", [booking.id])
+        booking.invalidate_recordset()
+        before = (
+            booking.booking_status, booking.payment_status,
+            booking.payment_option, booking.hold_expires_at,
+            booking.start_datetime, booking.end_datetime)
+
+        cases = (
+            ('before', boundary - timedelta(seconds=1), True, False),
+            ('equal', boundary, False, True),
+            ('after', boundary + timedelta(seconds=1), False, True),
+        )
+        for label, now_value, blocks, available in cases:
+            with self.subTest(case=label):
+                self.assertEqual(
+                    self.Availability._status_blocks(
+                        'pending_payment', boundary.replace(tzinfo=None),
+                        now_value.replace(tzinfo=None)),
+                    blocks)
+                for _repeat in range(2):
+                    validation = self.Availability.validate_slot(
+                        self.business_utc, self.service_30, self.test_date,
+                        '10:00', staff=self.staff_1, now=now_value)
+                    self.assertEqual(validation['available'], available)
+                    starts = self._slot_starts(
+                        self.business_utc, self.service_30, self.test_date,
+                        staff=self.staff_1, now=now_value)
+                    self.assertEqual(
+                        datetime(2026, 12, 16, 10, tzinfo=UTC) in starts,
+                        available)
+                booking.invalidate_recordset()
+                self.assertEqual(
+                    (booking.booking_status, booking.payment_status,
+                     booking.payment_option, booking.hold_expires_at,
+                     booking.start_datetime, booking.end_datetime),
+                    before)
+                self.assertEqual(booking.booking_status, 'pending_payment')
+
     # ------------------------------------------------------------------
     # slot generation
     # ------------------------------------------------------------------
@@ -1340,7 +1389,8 @@ class TestAppointmentAvailability(TransactionCase):
         self.business_utc.write({'confirmation_mode': 'auto'})
         booking = self.Booking._reserve_atomic(
             self.business_utc, self.service_30, self.customer,
-            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
+            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc,
+            payment_option='pay_at_business')
         self.assertEqual(booking.booking_status, 'confirmed')
         booking_id = booking.id
 
@@ -1369,7 +1419,8 @@ class TestAppointmentAvailability(TransactionCase):
         self.business_utc.write({'confirmation_mode': 'manual'})
         booking = self.Booking._reserve_atomic(
             self.business_utc, self.service_30, self.customer,
-            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
+            self.test_date, '10:00', staff=self.staff_1, now=self.now_utc,
+            payment_option='pay_at_business')
         self.assertEqual(booking.booking_status, 'pending_confirmation')
 
         booking._reschedule_atomic(

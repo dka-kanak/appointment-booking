@@ -67,11 +67,12 @@ The first version must include:
 - Appointment cancellation and rescheduling.
 - Customer management.
 - Appointment reminders.
+- Payment option selection at booking: **Online Payment (Razorpay)** or **Pay at Business** (see §9 — final policy, exactly these two options).
 - Flutter iOS application for Apple iPhone (Phase 1, first release). Android application development is Phase 2 (future) and is not part of the current development scope.
 - Secure API integration.
 - Odoo dashboard and reports.
 
-Advanced features such as subscriptions, loyalty points, advanced marketing and multiple payment providers can be added in later phases.
+Advanced features such as loyalty points, advanced marketing and additional payment providers can be added in later phases. The product is a SaaS subscription business: the platform earns subscription fees separately and takes no commission on customer service payments (§9.8, §24).
 
 ---
 
@@ -191,6 +192,8 @@ Display name:
 
 The custom module should extend standard Odoo functionality wherever appropriate instead of rebuilding existing features.
 
+**Final payment architecture decision (see §9):** the MVP does **not** install or depend on Odoo's standard `payment_razorpay` addon. The custom module reuses Odoo's native `payment.transaction` model and payment framework for the online transaction lifecycle, and implements its own Appointment Booking Razorpay integration (official Razorpay SDK/API, secure webhook controller, per-business credential routing, server-side signature verification, event deduplication). The integration is reusing the standard Odoo `payment` module (native `payment.transaction`) but never `payment_razorpay`.
+
 ## 3.2 Odoo Dependencies
 
 Recommended initial manifest:
@@ -246,9 +249,11 @@ This is a proposed starting manifest. Final dependencies must be validated again
 | `hr` | Use Odoo Employees for staff records |
 | `hr_holidays` | Employee leave management |
 | `sale_management` | Sales orders and service sales |
-| `payment` | Odoo payment integration |
+| `payment` | Odoo payment framework — provides the native `payment.transaction` model reused for the online payment lifecycle (§9.1, §9.7) |
 | `appointment` | Integrate existing Odoo Appointments functionality if installed and compatible |
 | `sms` | SMS reminders, if supported by configured providers |
+
+**Never add `payment_razorpay` to any manifest.** Odoo's standard Razorpay provider addon is not installed, not depended on and not reused: its webhook looks transactions up by provider code alone and cannot route to business-specific Razorpay credentials (§9.7). Customer service payments must settle to the respective business's own Razorpay merchant account, never the platform's.
 
 **Dependency rule:**
 
@@ -292,7 +297,8 @@ knk_appointment_booking/
 │   ├── availability_controller.py
 │   ├── booking_controller.py
 │   ├── customer_controller.py
-│   └── notification_controller.py
+│   ├── notification_controller.py
+│   └── payment_controller.py   # Razorpay integration (Option A, §9.7); webhook controller; not stock payment_razorpay
 │
 ├── services/
 │   ├── __init__.py
@@ -391,6 +397,7 @@ Quick actions:
 - Cancel.
 - Reschedule.
 - Mark as Completed.
+- Mark as Paid (only for eligible Pay at Business bookings — §9.3).
 
 Dashboard must respect the logged-in user's access permissions.
 
@@ -430,6 +437,14 @@ Business settings should also support:
 - Customer booking instructions.
 - Terms and conditions.
 - Privacy policy.
+
+Payment configuration (final policy, §9):
+
+- **Pay at Business**: enabled by default.
+- **Online Payment (Razorpay)**: disabled by default until the business has completed Razorpay configuration and Test Mode verification (§9.5).
+- Per-business Razorpay merchant credentials/account and the business-specific webhook configuration. Each appointment business uses its own Razorpay merchant account; credentials are never shared with or reused from the platform account.
+- If a paid service has no enabled payment option, public booking must be rejected with a clear error (§9.5).
+- Disabling Online Payment must not invalidate already-created transactions or break their reconciliation (§9.5).
 
 ## 4.3 Service Management
 
@@ -471,9 +486,10 @@ Fields:
 | Assigned Staff | Eligible staff members |
 | Location | Service location |
 | Online Booking | Enable/disable |
-| Advance Payment | Optional prepayment |
 | Booking Questions | Custom questions |
 | Active | Service availability |
+
+Derive payment requirement from the final server-calculated payable amount, not a service flag (§9.5). Retain legacy advance-payment fields for compatibility only (§9.9).
 
 ### Service Rules
 
@@ -604,7 +620,9 @@ Each appointment should contain:
 | Price | Service price snapshot |
 | Discount | Optional discount |
 | Total Amount | Final amount |
-| Payment Status | Payment state |
+| Payment Option | Snapshot of the booking's payment option: Online Payment (Razorpay) or Pay at Business (§9) |
+| Payment Status | Payment state — independent of booking status (§9.3) |
+| Paid Confirmed By / At | Audit of a manual Mark as Paid confirmation (§9.3) |
 | Booking Source | iOS (Phase 1), Android (Phase 2, future), Odoo, Website, Admin |
 | Booking Status | Appointment lifecycle |
 | Customer Notes | Customer instructions |
@@ -613,7 +631,8 @@ Each appointment should contain:
 ### Appointment Statuses
 
 - Draft.
-- Pending Confirmation.
+- Pending Payment (`pending_payment`, online only; §9.6).
+- Pending Confirmation (`pending_confirmation`, awaiting business confirmation, not online payment).
 - Confirmed.
 - Checked In.
 - In Progress.
@@ -634,8 +653,11 @@ Use controlled state transitions. Not every status should be directly editable b
 - Start Service.
 - Complete Appointment.
 - Mark as No Show.
+- Mark as Paid (completed, unpaid Pay at Business only; assigned Business Owner/Manager or System Administrator through the same controlled transition — §9.3).
 
 Every important status change should be recorded in the Odoo chatter or an appropriate audit log.
+
+**Booking status and payment status are independent (final decision, §9.3).** A booking may be `completed + unpaid`; this is a valid state (the normal state for Pay at Business until the business confirms receipt of payment). The payment-status write and creation guards in §9.3 apply even to administrators.
 
 ## 4.8 Appointment Calendar
 
@@ -712,7 +734,7 @@ Possible slots:
 9. Slots outside the booking horizon must not be offered.
 10. Minimum notice must be respected.
 11. Cancelled appointments should no longer block availability.
-12. Pending bookings should block availability only according to a clearly configured hold policy.
+12. New online bookings in `pending_payment` block availability only while `hold_expires_at` is in the future. At expiry the hold stops blocking without a booking status change. Preserve legacy hold data and behavior (§9.9).
 
 ### Double Booking Prevention
 
@@ -739,8 +761,20 @@ same atomic flow for normal blocking bookings; no silent overlap override is
 provided. Odoo HTTP/RPC transaction retry handling must enclose the complete
 operation so serialization failures rerun from a fresh transaction snapshot.
 Generic writes also cannot change a pending hold expiry because that value
-changes whether the booking blocks availability; a future hold/payment
-lifecycle service must validate and write it transactionally.
+changes whether the booking blocks availability; the payment/hold lifecycle service must validate and write it transactionally, and generic writes
+must never change `payment_status` (including for administrators — §9.3).
+
+**Payment/hold locking order (approved).** Booking-side mutation paths that
+involve payments must acquire locks in deterministic order: eligible
+`appointment.staff` rows (ascending ID) → `appointment.booking` rows
+(ascending ID) → linked `payment.transaction` rows (ascending ID), skipping
+locks that are not required but never reversing the order. After locking,
+invalidate cached records and re-read authoritative database values. Native
+Odoo transaction-first paths must not acquire booking or staff locks while
+holding transaction locks; cross-domain transitions use a durable outbox
+processed under the booking-side order. No global serialization guarantee is
+claimed until every custom and native mutation path is inventoried and
+verified.
 
 Booking orchestration belongs in a dedicated private booking service. It
 resolves the authenticated customer to a server-side partner, checks business
@@ -753,7 +787,8 @@ company relationships; customers do not receive manager ACLs. Generic ORM
 status writes, including administrator cancellation, cannot bypass lifecycle
 policy. Cancellation is transactional, requires a reason, clears a pending
 hold when applicable, and records a chatter audit note. Payment status remains
-separate; refunds and provider calls are outside this stage.
+separate; refunds and provider calls are outside this stage (and no automatic
+refund exists in the MVP — §9.9).
 
 **STEP 9D-C idempotency:** booking creation claims a persistent
 `appointment.idempotency.request` row scoped by authenticated customer,
@@ -770,7 +805,50 @@ expiry, reuse of that customer/operation/key deterministically starts a new
 claim and booking attempt; no cleanup cron is installed. The legacy
 `appointment.booking.idempotency_key` field and its unique index are retained
 for compatibility, but new replay behavior is authoritative in the dedicated
-request model. Payment idempotency remains a separate future operation.
+request model. Payment idempotency remains a separate future operation
+(development stage E — Razorpay implementation; §9.7).
+
+## 4.10 Payment Policy, Status Independence and Hold (final)
+
+This subsection is the authoritative summary of the payment policy. §9 holds the full policy; the API contract lives in `docs/API_SPECIFICATION.md` §7 and the delivery sequence in `docs/DEVELOPMENT_PLAN.md` §16.
+
+### 4.10.1 Exactly two payment options
+
+1. **Online Payment (Razorpay)** — the customer must pay **100% of the payable amount** during booking. No partial payment, percentage advance, fixed advance or remaining-balance model. Underpayment must never be treated as successful payment. The amount, currency, transaction status and signature are verified server-side. Only a verified successful online transaction can mark the booking payment as paid. Native Odoo `payment.transaction` is used for the online transaction lifecycle and tracking.
+2. **Pay at Business** — the customer books without online payment. The booking is created successfully with payment status `unpaid`. The customer pays the business directly after receiving the service (cash, UPI, card or any other method, outside the system). The application does **not** record the payment method and does not maintain a collection ledger. No separate Pay Later option exists. No `payment.transaction` is created for Pay at Business.
+
+### 4.10.2 Booking status and payment status are independent
+
+A booking may be `completed + unpaid`; this is a valid state. For Pay at Business, the booking can complete while payment remains `unpaid`; an authorized Business Owner/Manager later uses a controlled **Mark as Paid** action (§9.3). After confirmation the payment status becomes `paid` and the booking status remains `completed`. The UI shows Paid in green and Unpaid with a warning indicator.
+
+Mark as Paid eligibility:
+
+- Booking is `completed`.
+- Payment option is Pay at Business.
+- Payment status is currently `unpaid`.
+- The user is an Owner/Manager assigned to that booking's business or a System Administrator acting through the same audited transition. Staff must never be authorized.
+
+Mark as Paid is an Odoo UI action only, with a dedicated row-locked, idempotent server transition and audit fields (`paid_confirmed_by_id`, `paid_confirmed_at`). No separate API route. See §9.3 for the full authorization, audit and ORM rules.
+
+### 4.10.3 Payment hold (online)
+
+- Default hold: **10 minutes**; configurable through Odoo Settings (§4.10.4).
+- `pending_payment` blocks while the hold is valid; at `hold_expires_at` the hold stops blocking the slot.
+- Expiry never automatically confirms a booking. Any verified payment success after hold expiry—including when the slot currently appears available—requires manual reconciliation and never auto-confirms (§9.6).
+- A cancelled booking remains cancelled after late verified payment success; payment truth and evidence are preserved against the original booking with no automatic refund (§7.1, §9.6).
+- Customers may cancel their own `pending_payment` booking whether the hold is active or expired; cancellation reason is mandatory and repeated cancellation is idempotent. Rescheduling `pending_payment` is prohibited in the MVP (§7.1–7.2).
+- No automatic refund functionality in the MVP.
+- Booking status and payment status stay independent.
+
+### 4.10.4 Configuration defaults (settings)
+
+- Pay at Business: enabled by default.
+- Online Payment: disabled by default until the business has completed Razorpay configuration and Test Mode verification.
+- Payment hold duration: default 10 minutes, configurable in Odoo Settings (operational setting with a safe default; not every constant becomes a setting).
+- A positive final payable amount requires a supported, available `payment_option`; zero-payable bookings proceed without payment (§9.5).
+- Disabling Online Payment must not invalidate already-created transactions or break their reconciliation.
+- Configuration is business-specific wherever required.
+- Secrets (Razorpay keys, webhook secrets) must never be stored as new plaintext `ir.config_parameter` values (§9.7).
 
 ---
 
@@ -1093,7 +1171,7 @@ CTA:
 
 **Confirm Appointment**
 
-If advance payment is required, show the payment step before final confirmation.
+The customer must choose one of the available payment options for the booking (§9): **Online Payment (Razorpay)** (pay 100% of the payable amount during booking) or **Pay at Business** (no online payment; payment status `unpaid`). If a paid service has no enabled payment option, the server rejects the booking with a clear error. Zero-payable bookings proceed without payment.
 
 ## 5.12 Booking Success Screen
 
@@ -1222,16 +1300,16 @@ Open Application
  Customer Information
        |
        v
- Payment Required?
-      / \
-    Yes  No
-     |    |
-     v    |
- Payment  |
-     |    |
-     +----+
-       |
-       v
+ Payment Option?
+     /  \
+Online   Pay at
+Payment  Business
+     |      |
+ Pay 100%   |
+     |      |
+     +------+
+        |
+        v
  Odoo Validates Availability
        |
        v
@@ -1256,8 +1334,11 @@ Open Application
 - The server must validate the slot again.
 - If a slot is taken during checkout, show a friendly message and return the customer to slot selection.
 - If payment is required, handle payment confirmation separately from booking creation.
-- A failed or abandoned payment must not create a falsely confirmed booking.
-- If payment is pending, maintain a clearly defined temporary booking state with an expiry policy.
+- Only two options exist: Online Payment (Razorpay, 100% of the payable amount) or Pay at Business (§9).
+- A failed or abandoned online payment must not create a falsely confirmed booking.
+- An online booking starts in `pending_payment`; its slot is held for the configured duration (default 10 minutes) and released at expiry (§9.6).
+- If payment succeeds after hold expiry and the slot is no longer available, do not auto-confirm the booking; route to manual exception/reconciliation (§9.6).
+- Pay at Business creates the booking with payment status `unpaid`; the business later uses Mark as Paid (§9.3).
 
 ---
 
@@ -1277,19 +1358,23 @@ Customer cancellation flow:
 8. Odoo validates cancellation deadline.
 9. Update booking status.
 10. Release the slot.
-11. Initiate refund if applicable.
+11. No automatic refund is performed by the MVP (§9.9); if a refund is later approved it is a separate server-side policy decision.
 12. Send cancellation notification.
 
 The approved starting lifecycle policy allows customers to cancel only
 `pending_confirmation` and `confirmed` bookings. A `draft` booking is
 cancellable only by authorized internal staff or an administrator. Customer
 cancellation is prohibited for `checked_in`, `in_progress`, `completed`,
-`rejected`, `no_show`, and unknown statuses. Repeating cancellation for an
-already cancelled booking returns its existing result. A non-empty reason is
-required for the first cancellation. The booking service records the reason
-and an audit note in the same transaction; cancelling a pending booking
-clears its hold expiry without changing payment status. Refund eligibility
-and provider behavior remain separate policy/integration decisions.
+`rejected`, `no_show`, and unknown statuses. Customer cancellation is also allowed for their own `pending_payment` booking
+whether its hold is active or expired. Repeating cancellation for an already
+cancelled booking returns its existing result. A non-empty reason is mandatory
+for the first cancellation. The booking service records the reason and an
+audit note in the same transaction; cancelling an eligible booking clears its
+pending hold expiry without changing payment status or initiating a provider
+call or refund. A cancelled booking remains cancelled if a payment is later
+verified; payment truth and evidence are preserved against the original
+booking and routed to manual reconciliation (§9.6). No automatic refunds
+(§9.9).
 
 Cancellation reasons:
 
@@ -1322,6 +1407,9 @@ staff or an administrator, never by a customer. `checked_in`, `in_progress`, `co
 `rejected`, `no_show`, and unknown statuses are not reschedulable. The backend
 must enforce this policy inside its authoritative reschedule method, preserve
 the same booking record, and leave it unchanged when validation fails.
+Rescheduling `pending_payment` is prohibited in the MVP. The customer may
+cancel and rebook under §7.1; no hold or transaction-binding reschedule path
+is created for pending payment.
 
 ---
 
@@ -1399,39 +1487,187 @@ Requirements:
 
 # 9. Payment Management
 
-Payment should be optional and configurable.
+> **Status: FINAL APPROVED CONTRACT (WP2-E-5-E3).** This section supersedes earlier payment wording in this PRD, `docs/API_SPECIFICATION.md` and `docs/DEVELOPMENT_PLAN.md`.
 
-Supported booking modes:
+The MVP exposes **exactly two customer-facing payment options**: `online` (**Online Payment (Razorpay)**) and `pay_at_business` (**Pay at Business**). Store the selected option in the booking's `payment_option` snapshot. Zero-payable bookings have no option, not a third option (§9.5).
 
-1. Pay at Business.
-2. Full Advance Payment.
-3. Partial Advance Payment.
+## 9.1 Online Payment (Razorpay)
 
-Payment requirements:
+- The customer must pay **100% of the payable amount** during booking.
+- No partial payment, percentage advance, fixed advance, or remaining-balance model.
+- Underpayment must never be treated as successful payment.
+- Verify amount, currency, transaction status and signature server-side.
+- Only a verified successful online transaction can mark the booking payment as paid.
+- Use native Odoo `payment.transaction` for the online transaction lifecycle and tracking, with verified business-aware isolation.
+- Full automatic capture only. Partial capture and manual capture paths are disabled in the MVP.
+- A native `payment.transaction` state of `done` alone never marks an appointment booking paid. Payment truth must pass through the dedicated business-aware transition after exact amount, currency, transaction status, signature and business/account binding verification; relevant native Odoo paths (confirmation, capture, partial capture, validation, cron, portal/checkout exposure and state transitions) must be guarded.
+- The payable amount is computed server-side from Odoo (service price snapshot, discount, tax per §11.4). Client-supplied amounts or status are never trusted.
 
-- Service amount.
-- Discount.
-- Tax.
-- Advance amount.
-- Remaining amount.
-- Payment method.
-- Transaction reference.
-- Payment status.
+## 9.2 Pay at Business
 
-Payment statuses:
+- The customer books without online payment.
+- The booking is created successfully with payment status `unpaid`.
+- The customer pays the business directly after receiving the service.
+- Payment can be made outside the system through cash, UPI, card or another method.
+- The application does **not** record the payment method and does **not** maintain a collection ledger.
+- No separate Pay Later option exists.
+- No `payment.transaction` is created for Pay at Business.
 
-- Unpaid.
-- Pending.
-- Paid.
-- Failed.
-- Partially Paid.
-- Refunded.
+## 9.3 Booking Status and Payment Status Are Independent (final decision)
 
-Use Odoo payment infrastructure when the relevant payment module and provider are available.
+A booking may be `completed + unpaid`. This is a valid state.
 
-For India, potential payment providers can include UPI-supported gateways such as Razorpay, subject to availability, configuration and provider approval.
+- For Pay at Business, the booking can be completed while payment remains unpaid.
+- An authorized user can use the **Mark as Paid** button in Odoo, backed by a dedicated server-side transition. There is no separate API route, public endpoint or mobile/customer-token action.
+- The action shows the confirmation question: **"Have you received the payment?"**
+- After confirmation, payment status becomes `paid`.
+- Booking status remains `completed`.
+- The UI shows Paid in green and Unpaid with a warning indicator.
 
-**Security:** Never store card numbers, CVV or sensitive payment credentials in custom Odoo models.
+### Mark as Paid eligibility
+
+- Booking must be `completed`.
+- Payment option must be Pay at Business.
+- Payment status must currently be `unpaid`.
+- A Business Owner/Manager may act only for a business they are assigned to under the existing `appointment.business` manager policy.
+- A System Administrator may act through the same audited transition with the same booking eligibility checks.
+- Staff must never be authorized. Button visibility does not replace server-side authorization.
+
+### Required implementation properties (future stage)
+
+- Lock the booking row and recheck authorization and eligibility under the lock.
+- An authorized repeat of a recorded confirmation returns the current paid state without another write or audit event.
+- Set `paid_confirmed_by_id` and `paid_confirmed_at` server-side in the same transaction; leave booking status unchanged.
+
+**ORM protection:** `write()`, `_write_internal()`, `_write_atomic()`, `_write_lifecycle()` and generic create paths must not bypass payment-status protection, even for administrators. Generic creation cannot set a caller-selected payment status. Only the dedicated controlled transition may mark Pay at Business as paid; online payment truth is controlled by the dedicated business-aware transition after verification of the native transaction in the later Razorpay stage, and a native transaction `done` state alone never marks the appointment booking paid. Client data, caller-supplied context and elevated ORM privileges do not authorize either transition.
+
+Use `MARK_AS_PAID_NOT_ALLOWED` internally for an authorized but ineligible action; authorization failures remain access denials. This does not define an HTTP endpoint.
+
+No payment method, collection amount, collector, collection timestamp or payment ledger fields are added for Pay at Business.
+
+## 9.4 Payment statuses (MVP)
+
+The active MVP payment statuses are:
+
+- `unpaid` — no successful payment yet (the default for Pay at Business, and for online payment before verification).
+- `pending` — an online payment transaction is in progress (online payment only).
+- `paid` — a verified successful online payment, or a confirmed Mark as Paid for Pay at Business.
+- `failed` — the online payment attempt failed.
+
+Removed from the active MVP flow: **Partially Paid**, **Refunded** (no automatic refunds in the MVP). Historical records carrying legacy values (e.g. `partially_paid`, `refunded`) are preserved and handled by the migration/compatibility strategy in §9.9.
+
+Payment status values are intentionally independent from booking statuses (§4.7).
+
+## 9.5 Payment Configuration Defaults
+
+- **Pay at Business**: enabled by default.
+- **Online Payment**: disabled by default until the business has completed Razorpay configuration and Test Mode verification.
+- A positive final payable amount requires a supported, available `payment_option`; zero-payable bookings proceed without payment (§9.5).
+- Disabling Online Payment must not invalidate already-created transactions or break their reconciliation.
+- Configuration is business-specific wherever required.
+- Operational settings use Odoo Settings where appropriate, with safe defaults. Not every constant becomes a setting.
+- Secrets must never be stored as new plaintext `ir.config_parameter` values (§9.7).
+
+Derive payment requirement from the authoritative final payable amount, including applicable discounts and taxes. Do not add a `payment_required` Boolean to `appointment.service` or accept a client-supplied amount or payment requirement. Use `PAYMENT_REQUIRED` when a payable booking has no available option and `PAYMENT_OPTION_NOT_AVAILABLE` when the requested supported option is unavailable but another is available.
+
+For zero payable, accept omitted or null `payment_option`, store `NULL`, keep `payment_status = unpaid`, and create no `payment.transaction`. Follow normal business confirmation rules; no payment hold or Mark as Paid. Zero payable is not an option code.
+
+## 9.6 Online Payment Hold Policy (approved)
+
+- Default payment hold: **10 minutes**.
+- Hold duration is configurable through Odoo Settings.
+- Use `pending_payment` for online reservations awaiting payment. `pending_confirmation` remains the separate business-confirmation state.
+- `pending_payment` blocks availability while its hold is valid. At `hold_expires_at` the hold stops blocking without waiting for a status change. Expiry must never auto-confirm a booking.
+- Keep `pending_payment`; do not introduce an expired booking status. API DTOs expose `hold_active` and `hold_expires_at` (derived from expiry), and booking status remains `pending_payment` after expiry.
+- Any verified payment success after hold expiry—including when the slot currently appears available—requires manual reconciliation and never automatically confirms the booking. The expired hold cannot be relied on for confirmation.
+- Customers may cancel their own `pending_payment` booking whether the hold is active or expired; the cancellation reason is mandatory and repeated cancellation is idempotent. Payment status is not automatically changed, and no automatic refund or provider call is made. Rescheduling `pending_payment` is prohibited in the MVP (§§7.1–7.2).
+- A cancelled booking remains cancelled if a payment is later verified. Preserve payment truth and evidence against the original booking, route to manual reconciliation, and never automatically reopen the booking, reclaim its slot, rebind the provider payment ID or issue a refund.
+- Reconciliation authority: Business Owner/Manager may reconcile own-business cases only; Staff has no reconciliation authority; System Administrator handles cross-business and exceptional reconciliation. No role may rebind an immutable provider payment ID or transaction binding. All reconciliation actions require append-only audit evidence (resolver, role, timestamp, disposition, rationale, verified provider identifiers, exact amount/currency, account/environment and evidence reference; never secrets).
+- No automatic refunds. Booking and payment statuses remain independent.
+
+## 9.7 Razorpay Architecture — Final Decision (Option A)
+
+**The MVP will NOT install or depend on Odoo's standard `payment_razorpay` addon.** `payment_razorpay` must never be added to any manifest dependency list.
+
+Preferred architecture — **Option A**:
+
+- Official Razorpay SDK/API for provider communication.
+- Reuse Odoo's native `payment.transaction` model and payment framework only with verified business-aware isolation (the standard `payment` module, not `payment_razorpay`).
+- Custom provider code **`appointment_razorpay`**; never reuse the stock Razorpay provider code/webhook/portal flow.
+- Implement our own custom Appointment Booking Razorpay integration.
+- Implement our own secure webhook controller with an opaque per-business route token.
+- Implement business-specific provider/account/environment routing.
+- Implement server-side raw-body signature verification, event deduplication, leases and idempotency.
+- Bind every online transaction to its booking, business, Razorpay account and environment.
+- Enforce business-level isolation throughout initiation, verification and webhook processing.
+- Full automatic capture only; disable partial capture and manual capture paths in the MVP.
+- Guard relevant native Odoo payment paths; `done` alone never marks an appointment booking paid; payment truth passes through the dedicated business-aware transition.
+- Use the approved booking-side lock order (staff → booking → payment transaction, deterministic ordering), never acquire booking/staff locks in native transaction-first paths, and process cross-domain transitions through a durable outbox. No global serialization guarantee is claimed until every mutation path is verified.
+
+**Per-business merchant accounts.** Each appointment business must use its own Razorpay merchant credentials/account. All businesses must never be routed through the platform's single Razorpay merchant account.
+
+Do not reuse the standard `payment_razorpay` addon or its webhook. Provider-code-only transaction lookup does not establish safe business-specific credential routing.
+
+**Durable payment intent and binding.** One active durable payment intent per booking is authoritative. Explicit states are `intent_persisted`, `dispatch_not_started`, `provider_request_in_progress`, `outcome_unknown`, `provider_order_bound` and `known_failed_no_order`. Intent persistence and the dispatch marker precede provider order creation. An ambiguous timeout or crash becomes `outcome_unknown`; never automatically create another provider order until reconciliation establishes a safe outcome. Same-key API retries replay the existing intent/state; different-key initiation is blocked while unresolved. Zero provider lookup results do not prove non-creation and remain `outcome_unknown` until authoritative negative-result semantics are independently verified. Enforce global local uniqueness `UNIQUE(provider_code, provider_payment_id)` with an immutable binding (business, account, environment, order, transaction/intent, exact amount and currency); conflicts never silently rebind an existing payment ID. Razorpay receipt idempotency, order lookup/negative-result guarantees, timeout recovery and provider payment-ID uniqueness scope remain **UNVERIFIED**; designs must fail closed.
+
+**Webhook routing, acknowledgement and quarantine.** The webhook URL carries an opaque per-business route token mapped server-side to business, account, environment and active/accepted secret versions. The token is only a routing hint, not proof of authenticity. Verify the exact raw body with the resolved account's active/accepted secret(s) using constant-time comparison; never fall back to another business, account or environment secret. HTTP `200` is returned only after durable acceptance and means receipt accepted, not processing completed: already-processed and actively-processing duplicates return `200` no-op; valid signed events with an unknown transaction are durably stored as signed-unbound quarantine before `200`; durable conflict records return `200` after commit; storage failure before durable acceptance returns `503`; invalid signature/unknown route/account returns `400` with bounded telemetry only and no raw-body storage; worker crashes after acknowledgement recover through lease expiry and a retry worker. Initial configurable quarantine controls: maximum body 64 KiB; per-business 500 records or 5 MiB; global 5,000 records or 50 MiB; signed quarantine admission 30/minute/business with burst 60; global signed admission 300/minute; raw verified quarantine payload 30 days; audit/evidence metadata 1 year; invalid-signature telemetry 7 days with no raw body. At a limit, never silently discard or falsely acknowledge; return `503` if durable acceptance is impossible. These are initial MVP defaults, not provider guarantees.
+
+**Reconciliation.** Late verified success (including cancelled bookings) is routed to manual reconciliation, never automatic confirmation/reopening or refund. Business Owner/Manager handles own-business cases; Staff has no authority; System Administrator handles cross-business and exceptional cases. No role may rebind an immutable provider payment ID or transaction binding. All reconciliation requires append-only audit evidence (§9.6).
+
+**Technical spike historical status.** The Razorpay feasibility spike was **executed read-only** and returned **READY WITH CONDITIONS — NOT PASSED**. No Razorpay integration is implemented in this stage, and nothing in this document claims the spike passed. Conditions remain unresolved and must be cleared with evidence before Group E implementation:
+
+1. Multiple businesses with independent Razorpay credentials.
+2. Secure credential storage/encryption and rotation/retention.
+3. Exact transaction-to-business/provider/account/environment mapping.
+4. Business-aware webhook route/secret selection and signature verification using the correct business secret.
+5. Webhook event deduplication, replay, lease recovery and retry/rotation behavior.
+6. Native `payment.transaction` lifecycle compatibility, including confirmation, capture, partial capture, validation, cron, portal/checkout exposure and state transitions.
+7. Transaction-to-booking state consistency, locking order and durable outbox recovery.
+8. Provider receipt idempotency, order lookup completeness/pagination/consistency/negative-result semantics, timeout/lost-response recovery, payment-ID uniqueness scope and capture configuration behavior.
+
+**Secrets and rotation.** Razorpay key secrets and webhook secrets are encrypted and isolated per business/environment (encrypted storage or environment configuration) — never new plaintext `ir.config_parameter` values, never logged, never exposed to the mobile client. Rotation sequence: new credential → verify → activate → overlap → retire. Default webhook-secret overlap is 30 days, extended if verified provider retry requirements demand it. Emergency revocation must be supported. No cross-business, cross-account or cross-environment secret fallback is allowed; provider retry/rotation behavior remains UNVERIFIED until independently tested.
+
+## 9.8 SaaS and Business Isolation
+
+- Product business model is **SaaS subscription**.
+- Platform earns subscription fees separately.
+- No commission on customer service bookings in the MVP.
+- Customer's service payment goes directly to the respective salon/clinic's own Razorpay merchant account.
+- SaaS subscription billing is separate from customer service payments.
+- Each appointment business has isolated Razorpay configuration.
+- No shared platform merchant settlement for business service payments.
+
+## 9.9 Removed Concepts and Legacy Migration Strategy
+
+Removed from the active MVP behaviour:
+
+- Partial Advance.
+- Percentage Advance.
+- Fixed Advance.
+- Remaining Amount.
+- Separate Pay Later option.
+- Partially Paid as an active MVP payment flow.
+- Cash collection workflow.
+- UPI/card collection workflow.
+- Collection ledger.
+- Automatic refunds.
+- Platform commission on customer service payments.
+
+**Existing data (compatibility, not deletion):** the current code base already contains legacy advance-payment fields on `appointment.service` (`advance_payment_type` with values `none`/`full`/`percentage`/`fixed`, `advance_payment_percentage`, `advance_payment_amount`) and the legacy `partially_paid` (and `refunded`) payment-status values on `appointment.booking`. This documentation freeze does not modify code or data.
+
+The migration/compatibility strategy is:
+
+- Do **not** casually drop legacy database fields or historical values.
+- Preserve existing legacy fields/columns and historical records until a dedicated, reviewed migration stage (Development Plan stage B) decides their fate.
+- Do **not** invent a backfill mapping where the correct historical meaning is unknown (e.g. a `percentage`/`fixed` advance does not map unambiguously to either new option).
+- Legacy records remain readable, including `partially_paid` and `refunded`; neither is produced by new flows. Unknown historical options remain unset unless established by evidence. A null historical option does not prove a booking was zero-payable.
+- Preserve `hold_expires_at` data and the behavior of existing `pending_confirmation` holds. Inventory the data before a reviewed migration; do not reclassify rows as `pending_payment` from a timestamp or legacy payment status alone.
+- Do not drop columns or invent mappings. New payable bookings use one of the two approved options; zero-payable bookings use no option.
+- The new payment-option snapshot on the booking, the business-level payment configuration, and the Mark as Paid audit fields are introduced in stage B (model/migration preparation), not in this documentation stage.
+
+## 9.10 Security
+
+**Security:** Never store card numbers, CVV or sensitive payment credentials in custom Odoo models. Payment information is handled by the approved provider (Razorpay) through provider-hosted handling only. Server-side verification only — a client "success" callback is never trusted. No automatic refunds in the MVP.
 
 ---
 
@@ -1550,11 +1786,14 @@ Example booking request:
   "staff_id": 5,
   "appointment_date": "2026-12-15",
   "start_time": "09:00",
+  "payment_option": "pay_at_business",
   "customer_notes": "Please confirm before arrival"
 }
 ```
 
-The authenticated customer must be identified from the server-side session. Do not trust a customer ID sent by the application.
+For positive-payable bookings the request must include `payment_option` (`online` or `pay_at_business`); zero-payable bookings omit it or send `null` (PRD §9.5). The authenticated customer must be identified from the server-side session. Do not trust a customer ID sent by the application.
+
+The payment endpoints (`POST /payments/initiate`, `GET /payments/{payment_reference}`, `POST /payments/verify`, and the provider-facing `POST /payments/webhook/appointment_razorpay/{route_token}`), booking/payment DTOs, error mapping and mobile-client behavior are specified in `docs/API_SPECIFICATION.md` §1.6, §5.10 and §7.0–§7.9. Payment policy remains §9; Mark as Paid and manual reconciliation have no customer/mobile endpoint. The WP2-E-5 Step 2 payment API contract text is frozen and Gate 2 (API/contract approval) is **APPROVED** by the explicit Product Owner approval recorded in the engagement record. Gate 3 (technical verification with evidence) is **PASS** following Product Owner governance acceptance on 2026-12-18 of the combined M0 evidence package (`WP2-E-5_M0_GATE_3_EVIDENCE_CLOSURE_PACKAGE.md`) and E5 reconciliation (`WP2-E-5_E5_DOCUMENTATION_RECONCILIATION_AND_GATE_3_REASSESSMENT.md`; executed 2026-12-18) as the formal Gate 3 evidence baseline — evidence acceptance only, not implementation; provider test-mode runtime verification is E7-B post-Gate-4 work. Gate 4 (implementation authorization) remains **NOT GRANTED**.
 
 ## 10.7 Profile APIs
 
@@ -1621,6 +1860,7 @@ Important fields:
 - currency_id
 - working_schedule_id
 - booking_enabled
+- payment configuration: Pay at Business enabled (default on), Online Payment enabled (default off until Razorpay configuration and Test Mode verification succeed), per-business Razorpay merchant account references (encrypted/secret references only — never plaintext secrets), hold duration configured separately through Odoo Settings (§9.5–§9.7)
 - cancellation_policy
 - reschedule_policy
 - active
@@ -1644,8 +1884,7 @@ Important fields:
 - price
 - currency_id
 - staff_ids
-- advance_payment_type
-- advance_payment_amount
+- advance_payment_type, advance_payment_percentage, advance_payment_amount (legacy; retained for compatibility only — §9.9). Payment requirement is derived, not stored on the service (§9.5).
 - booking_enabled
 - active
 
@@ -1689,7 +1928,10 @@ Important fields:
 - total_amount
 - currency_id
 - booking_status
-- payment_status
+- payment_status (controlled transition only; never writable through generic ORM — §9.3)
+- payment_option (immutable snapshot: `online` or `pay_at_business`; null for zero payable and for unknown historical options — §9)
+- paid_confirmed_by_id, paid_confirmed_at (Mark as Paid audit, Pay at Business only — §9.3)
+- hold_expires_at (online payment hold expiry — §9.6)
 - booking_source
 - customer_notes
 - internal_notes
@@ -1795,6 +2037,8 @@ A business must only see its own:
 - Business-specific booking policies.
 - Business-specific notifications.
 - Business-specific payment configuration.
+- Business-specific (isolated) Razorpay merchant account and credentials: customer service payments settle directly to the respective business's own Razorpay account. No shared platform merchant settlement for business service payments; no commission on customer service bookings in the MVP (§9.7–§9.8).
+- SaaS subscription billing is separate from customer service payments.
 
 Use Odoo company and record-rule mechanisms where appropriate.
 
@@ -1818,6 +2062,7 @@ Permissions:
 - Manage users.
 - View all reports.
 - Configure integrations.
+- May perform the controlled Mark as Paid transition (same eligibility validation; never via generic ORM write — §9.3).
 
 ## 13.2 Business Owner / Manager
 
@@ -1832,6 +2077,7 @@ Permissions:
 - Cancel/reschedule appointments.
 - View reports.
 - Manage business settings.
+- Mark as Paid for completed, unpaid `pay_at_business` bookings of the assigned business through the controlled Odoo action (§9.3).
 
 ## 13.3 Staff Member
 
@@ -1942,7 +2188,7 @@ Reports should be available in Odoo.
 
 Use appropriate Odoo graph, pivot and list views.
 
-Reports must use actual payment and accounting data where integrated. Do not equate booking value with collected revenue.
+Reports must use actual payment and accounting data where integrated. Do not equate booking value with collected revenue. Pay at Business payments are not recorded in the system (no collection ledger — §9.2); revenue figures based on payment status must not imply collected cash for Pay at Business bookings.
 
 ---
 
@@ -2046,7 +2292,7 @@ Requirements:
 12. Audit logs for important booking operations.
 13. No API secrets embedded in Flutter source code.
 14. No unrestricted public access to internal Odoo models.
-15. Payment information must be handled by approved providers.
+15. Payment information must be handled by approved providers. Payment status is changed only through validated server-side transitions; generic ORM `write()`/`_write_internal()` never modify `payment_status` (§9.3). Razorpay credentials/secrets are per-business, stored encrypted or in environment configuration, never plaintext `ir.config_parameter`, never exposed to clients (§9.7).
 16. Sensitive customer information must not appear in application logs.
 
 Use dedicated API methods with narrowly scoped permissions.
@@ -2070,6 +2316,11 @@ The following cases must be tested:
 | Appointment is rescheduled | Old slot released and new slot reserved |
 | Staff schedule changes | Future availability recalculated |
 | Payment fails | No false payment confirmation |
+| Payment succeeds after hold expiry and slot is gone | Booking not auto-confirmed; routed to manual exception/reconciliation |
+| Underpayment / wrong amount or currency | Treated as failed verification, never as paid |
+| Mark as Paid on non-eligible booking | Rejected (status, option, or authorization mismatch) |
+| Mark as Paid repeated (double tap) | Idempotent; no second audit write |
+| Generic ORM write to `payment_status` | Rejected, including for administrators |
 | API request times out | Client can safely retry |
 | Customer taps Book twice | Duplicate booking prevented |
 | Business timezone differs from phone | Correct business-local time displayed |
@@ -2273,7 +2524,7 @@ Develop:
 - Cancellation synchronization.
 - Rescheduling synchronization.
 - Push notifications.
-- Payment integration if enabled.
+- Payment integration: Online Payment (Razorpay, Option A — §9.7) and Pay at Business (§9.2), per the final payment policy in §9.
 
 **Deliverable:** Fully connected Odoo and iOS application.
 
@@ -2331,6 +2582,8 @@ The first release is considered complete only when all the following work:
 - [ ] Customer data is protected.
 - [ ] Business data is isolated.
 - [ ] API authentication and permissions work.
+- [ ] Both payment options work end-to-end: Online Payment (Razorpay, 100% of payable amount, server-verified) and Pay at Business (booking created `unpaid`, Mark as Paid by authorized Owner/Manager after completion, booking stays `completed`).
+- [ ] Paid and Unpaid payment statuses are shown distinctly (Paid green, Unpaid with warning indicator).
 - [ ] Main booking flow passes end-to-end tests.
 
 ---
@@ -2397,6 +2650,8 @@ Suggested packages:
 | WhatsApp Integration | Optional paid add-on | Optional paid add-on |
 
 Final limits, pricing and operating costs should be decided after market validation.
+
+**Monetization model (final, §9.8):** the product is a SaaS subscription business. The platform earns subscription fees separately. There is **no commission on customer service bookings** in the MVP, and customer service payments settle directly to each business's own Razorpay merchant account. SaaS subscription billing is separate from customer service payments.
 
 ---
 

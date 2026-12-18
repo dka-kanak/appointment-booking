@@ -9,6 +9,7 @@ availability behaviour.
 """
 
 from datetime import UTC, date, datetime, time, timedelta
+from unittest.mock import patch
 from zoneinfo import ZoneInfo
 
 from odoo.tests.common import HttpCase, new_test_user
@@ -236,6 +237,23 @@ class TestPublicReadController(HttpCase):
         self.assertNotIn('company_id', data)
         self.assertNotIn('partner_id', data)
 
+    def test_business_detail_payment_options_default(self):
+        resp = self._get('/api/v1/businesses/%d' % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['payment_options'], [
+            {'code': 'online', 'label': 'Pay online', 'available': False},
+            {'code': 'pay_at_business', 'label': 'Pay at business',
+             'available': True},
+        ])
+        for item in data['payment_options']:
+            self.assertEqual(set(item), {'code', 'label', 'available'})
+        self.assertNotIn('payment_online_enabled', data)
+        self.assertNotIn('payment_pay_at_business_enabled', data)
+        text = resp.text.lower()
+        for forbidden in ('razorpay', 'secret', 'merchant', 'webhook'):
+            self.assertNotIn(forbidden, text)
+
     def test_business_detail_not_found(self):
         resp = self._get('/api/v1/businesses/999999')
         self.assertEqual(resp.status_code, 404)
@@ -310,6 +328,39 @@ class TestPublicReadController(HttpCase):
             self.assertIn('price', item)
             self.assertIn('currency', item)
             self.assertIn('online_booking_enabled', item)
+            self.assertIsInstance(item['price'], str)
+            self.assertRegex(item['price'], r'^\d+\.\d{2}$')
+
+    def test_service_price_is_decimal_string_whole_fractional_zero(self):
+        cases = [
+            ('PRICE_WHOLE', 500.0, '500.00'),
+            ('PRICE_FRACTIONAL', 499.5, '499.50'),
+            ('PRICE_CENTS', 123.45, '123.45'),
+            ('PRICE_ZERO', 0.0, '0.00'),
+        ]
+        for code, price, expected in cases:
+            with self.subTest(code=code):
+                service = self.Service.create({
+                    'name': 'Price %s' % code,
+                    'code': code,
+                    'business_id': self.business.id,
+                    'category_id': self.category.id,
+                    'duration': 30,
+                    'price': price,
+                    'booking_enabled': True,
+                    'active': True,
+                })
+                detail = self._get('/api/v1/services/%d' % service.id)
+                self.assertEqual(detail.status_code, 200)
+                data = detail.json()['data']
+                self.assertEqual(data['price'], expected)
+                self.assertEqual(data['currency'], service.currency_id.name)
+        listed = self._get(
+            '/api/v1/services?business_id=%d&limit=100' % self.business.id)
+        self.assertEqual(listed.status_code, 200)
+        by_code = {item['code']: item for item in listed.json()['data']['items']}
+        for code, _price, expected in cases:
+            self.assertEqual(by_code[code]['price'], expected)
 
     def test_service_listing_requires_business_id(self):
         resp = self._get('/api/v1/services')
@@ -325,7 +376,8 @@ class TestPublicReadController(HttpCase):
         self.assertEqual(data['id'], self.service.id)
         self.assertEqual(data['name'], 'Haircut')
         self.assertEqual(data['duration_minutes'], 30)
-        self.assertEqual(data['price'], 500.0)
+        self.assertEqual(data['price'], '500.00')
+        self.assertEqual(data['currency'], self.service.currency_id.name)
         self.assertTrue(data['online_booking_enabled'])
         # Detail-specific fields
         self.assertIn('buffer_before_minutes', data)
@@ -333,6 +385,87 @@ class TestPublicReadController(HttpCase):
         self.assertIn('slot_interval_minutes', data)
         self.assertIn('advance_payment_type', data)
         self.assertIn('location', data)
+
+    def test_service_detail_payment_options_default(self):
+        resp = self._get('/api/v1/services/%d' % self.service.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['payment_options'], [
+            {'code': 'online', 'label': 'Pay online', 'available': False},
+            {'code': 'pay_at_business', 'label': 'Pay at business',
+             'available': True},
+        ])
+        self.assertNotIn('payment_required', data)
+        for item in data['payment_options']:
+            self.assertEqual(set(item), {'code', 'label', 'available'})
+        text = resp.text.lower()
+        for forbidden in ('razorpay', 'secret', 'merchant', 'webhook'):
+            self.assertNotIn(forbidden, text)
+
+    def test_payment_options_reflect_configuration_and_test_mode_gate(self):
+        self.business.write({'payment_online_enabled': True})
+        # Enablement flag alone is insufficient without configuration and
+        # Test Mode verification.
+        resp = self._get('/api/v1/businesses/%d' % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        self.assertFalse(resp.json()['data']['payment_options'][0]['available'])
+        business_cls = type(self.Business)
+        with patch.object(
+                business_cls, '_is_razorpay_configured',
+                return_value=True), patch.object(
+                business_cls, '_is_razorpay_test_mode_verified',
+                return_value=True):
+            resp = self._get('/api/v1/businesses/%d' % self.business.id)
+            self.assertEqual(resp.status_code, 200)
+            self.assertTrue(
+                resp.json()['data']['payment_options'][0]['available'])
+            service_resp = self._get('/api/v1/services/%d' % self.service.id)
+            self.assertEqual(service_resp.status_code, 200)
+            self.assertTrue(
+                service_resp.json()['data']['payment_options'][0]['available'])
+            # Service-level restrictions are applied server-side.
+            service_cls = type(self.Service)
+            with patch.object(
+                    service_cls, '_get_allowed_payment_option_codes',
+                    return_value={'online'}):
+                service_resp = self._get(
+                    '/api/v1/services/%d' % self.service.id)
+                self.assertEqual(service_resp.status_code, 200)
+                options = service_resp.json()['data']['payment_options']
+                self.assertTrue(options[0]['available'])
+                self.assertFalse(options[1]['available'])
+        self.business.write({
+            'payment_pay_at_business_enabled': False,
+            'payment_online_enabled': False,
+        })
+        resp = self._get('/api/v1/businesses/%d' % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            [item['available']
+             for item in resp.json()['data']['payment_options']],
+            [False, False])
+
+    def test_payment_options_are_isolated_per_business(self):
+        self.business.write({'payment_online_enabled': True})
+        business_cls = type(self.Business)
+        with patch.object(
+                business_cls, '_is_razorpay_configured',
+                return_value=True), patch.object(
+                business_cls, '_is_razorpay_test_mode_verified',
+                return_value=True):
+            resp_a = self._get('/api/v1/businesses/%d' % self.business.id)
+            resp_b = self._get('/api/v1/businesses/%d' % self.business_b.id)
+        self.assertEqual(resp_a.status_code, 200)
+        self.assertEqual(resp_b.status_code, 200)
+        options_a = resp_a.json()['data']['payment_options']
+        options_b = resp_b.json()['data']['payment_options']
+        self.assertTrue(options_a[0]['available'])
+        self.assertFalse(options_b[0]['available'])
+        self.assertTrue(options_b[1]['available'])
+        for forbidden in ('razorpay', 'secret', 'merchant', 'webhook',
+                          'payment_online_enabled',
+                          'payment_pay_at_business_enabled'):
+            self.assertNotIn(forbidden, resp_b.text.lower())
 
     def test_service_detail_not_found(self):
         resp = self._get('/api/v1/services/999999')

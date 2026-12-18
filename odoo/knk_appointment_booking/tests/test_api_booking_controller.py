@@ -14,6 +14,10 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from odoo import fields
+from odoo.addons.knk_appointment_booking.controllers.booking_controller import (
+    _booking_dto_from_record,
+    _booking_dto_from_result,
+)
 from odoo.addons.knk_appointment_booking.services.booking_service import (
     BookingServiceError,
 )
@@ -148,18 +152,20 @@ class TestBookingController(HttpCase):
 
     def _create_booking_in_state(self, status, hold_expires_at=None,
                                  payment_status='unpaid',
-                                 payment_option=None):
+                                 payment_option=None, customer=None,
+                                 start_datetime=None):
+        start_dt = start_datetime or (
+            datetime.combine(
+                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10))
         booking = self.Booking.create({
             'business_id': self.business.id,
             'service_id': self.service.id,
             'staff_id': self.staff.id,
-            'customer_id': self.customer.id,
-            'start_datetime': datetime.combine(
-                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10),
-            'end_datetime': datetime.combine(
-                self.TEST_DATE, datetime.min.time()) + timedelta(hours=10, minutes=30),
+            'customer_id': (customer or self.customer).id,
+            'start_datetime': start_dt,
+            'end_datetime': start_dt + timedelta(minutes=30),
             'booking_timezone': 'Asia/Kolkata',
-            'appointment_date': self.TEST_DATE,
+            'appointment_date': start_dt.date(),
             'buffer_before_snapshot': 0,
             'buffer_after_snapshot': 0,
         })
@@ -181,6 +187,7 @@ class TestBookingController(HttpCase):
             'service_id': self.service.id,
             'appointment_date': self.TEST_DATE.isoformat(),
             'start_time': self.TEST_START,
+            'payment_option': 'pay_at_business',
         }
         payload.update(overrides)
         return payload
@@ -205,7 +212,7 @@ class TestBookingController(HttpCase):
         self.assertEqual(data['staff_id'], self.staff.id)
         self.assertEqual(data['status'], 'pending_confirmation')
         self.assertEqual(data['payment_status'], 'unpaid')
-        self.assertEqual(data['payment_option'], None)
+        self.assertEqual(data['payment_option'], 'pay_at_business')
         self.assertEqual(data['payment_reference'], None)
         self.assertEqual(data['reconciliation_required'], False)
         self.assertEqual(data['date'], self.TEST_DATE.isoformat())
@@ -309,6 +316,58 @@ class TestBookingController(HttpCase):
         self.assertEqual(resp.status_code, 404)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'SERVICE_NOT_AVAILABLE')
+
+    def test_create_booking_valid_staff_id_int_and_null(self):
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(staff_id=self.staff.id),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        self.assertEqual(resp.json()['data']['staff_id'], self.staff.id)
+
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(
+                staff_id=None, start_time='11:00'),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()['data']
+        self.assertEqual(data['staff_id'], self.staff.id)
+        self.assertEqual(data['date'], self.TEST_DATE.isoformat())
+
+    def test_create_booking_invalid_staff_id_types_rejected(self):
+        _session, access_token = self._create_access_token()
+        cases = [
+            ('non_numeric_string', 'not-a-staff-id'),
+            ('numeric_string', str(self.staff.id)),
+            ('bool_true', True),
+            ('bool_false', False),
+            ('float', float(self.staff.id)),
+            ('zero', 0),
+            ('negative', -1),
+            ('list', [self.staff.id]),
+            ('dict', {'id': self.staff.id}),
+        ]
+        for label, value in cases:
+            with self.subTest(case=label):
+                resp = self._post(
+                    '/api/v1/bookings',
+                    self._make_booking_payload(staff_id=value),
+                    headers=self._bearer(access_token))
+                self.assertEqual(resp.status_code, 422)
+                body = resp.json()
+                self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+                self.assertEqual(
+                    body['error']['request_id'], body['meta']['request_id'])
+                self.assertEqual(
+                    resp.headers.get('X-Request-ID'),
+                    body['meta']['request_id'])
+                self.assertIn(
+                    'staff_id', body['error']['details'].get('fields', {}))
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 0)
 
     def test_create_booking_invalid_datetime(self):
         _session, access_token = self._create_access_token()
@@ -785,6 +844,66 @@ class TestBookingController(HttpCase):
         self.assertEqual(data['business_id'], self.business.id)
         self.assertEqual(data['service_id'], self.service.id)
 
+    def test_reschedule_staff_id_validation_and_contract_consistency(self):
+        _session, access_token = self._create_access_token()
+        create_resp = self._post(
+            '/api/v1/bookings', self._make_booking_payload(),
+            headers=self._bearer(access_token))
+        self.assertEqual(create_resp.status_code, 201)
+        booking_id = create_resp.json()['data']['booking_id']
+        booking = self.Booking.browse(booking_id)
+        original_start = booking.start_datetime
+        cases = [
+            ('non_numeric_string', 'not-a-staff-id'),
+            ('numeric_string', str(self.staff.id)),
+            ('bool_true', True),
+            ('bool_false', False),
+            ('float', float(self.staff.id)),
+            ('zero', 0),
+            ('negative', -1),
+            ('list', [self.staff.id]),
+            ('dict', {'id': self.staff.id}),
+        ]
+        for label, value in cases:
+            with self.subTest(case=label):
+                resp = self._post(
+                    f'/api/v1/bookings/{booking_id}/reschedule',
+                    {'appointment_date': self.TEST_DATE.isoformat(),
+                     'start_time': '14:00',
+                     'staff_id': value},
+                    headers=self._bearer(access_token))
+                self.assertEqual(resp.status_code, 422)
+                body = resp.json()
+                self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+                self.assertEqual(
+                    body['error']['request_id'], body['meta']['request_id'])
+                self.assertEqual(
+                    resp.headers.get('X-Request-ID'),
+                    body['meta']['request_id'])
+                self.assertIn(
+                    'staff_id', body['error']['details'].get('fields', {}))
+                booking.invalidate_recordset()
+                self.assertEqual(booking.start_datetime, original_start)
+                self.assertEqual(booking.staff_id, self.staff)
+        # null is accepted and keeps the existing staff per contract.
+        resp = self._post(
+            f'/api/v1/bookings/{booking_id}/reschedule',
+            {'appointment_date': self.TEST_DATE.isoformat(),
+             'start_time': '14:00',
+             'staff_id': None},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['staff_id'], self.staff.id)
+        # A valid integer staff id is accepted consistently.
+        resp = self._post(
+            f'/api/v1/bookings/{booking_id}/reschedule',
+            {'appointment_date': self.TEST_DATE.isoformat(),
+             'start_time': '15:00',
+             'staff_id': self.staff.id},
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['staff_id'], self.staff.id)
+
     # ------------------------------------------------------------------
     # HTTP status / error-code mapping (WP2-E-5-G-1b)
     # ------------------------------------------------------------------
@@ -866,6 +985,9 @@ class TestBookingController(HttpCase):
             ('CANCELLATION_DEADLINE_PASSED', 422,
              'CANCELLATION_DEADLINE_PASSED'),
             ('INVALID_BOOKING_STATUS', 422, 'VALIDATION_ERROR'),
+            ('BOOKING_ACCESS_DENIED', 403, 'BOOKING_ACCESS_DENIED'),
+            ('BUSINESS_NOT_AVAILABLE', 404, 'BUSINESS_NOT_AVAILABLE'),
+            ('SERVICE_NOT_AVAILABLE', 404, 'SERVICE_NOT_AVAILABLE'),
         ]
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings',
@@ -881,13 +1003,23 @@ class TestBookingController(HttpCase):
                     {'reason': 'Change of plans'},
                     headers=self._bearer(access_token))
             self.assertEqual(resp.status_code, expected_status)
-            self.assertEqual(resp.json()['error']['code'], expected_code)
+            body = resp.json()
+            self.assertEqual(body['error']['code'], expected_code)
+            self.assertEqual(
+                body['error']['request_id'], body['meta']['request_id'])
+            self.assertEqual(
+                resp.headers.get('X-Request-ID'), body['meta']['request_id'])
 
     def test_reschedule_service_error_mappings(self):
         cases = [
             ('VALIDATION_ERROR', 422, 'VALIDATION_ERROR'),
             ('INVALID_BOOKING_STATUS', 422, 'VALIDATION_ERROR'),
             ('BOOKING_CONFLICT', 409, 'BOOKING_CONFLICT'),
+            ('SLOT_UNAVAILABLE', 409, 'SLOT_UNAVAILABLE'),
+            ('RESCHEDULE_NOT_ALLOWED', 422, 'RESCHEDULE_NOT_ALLOWED'),
+            ('BOOKING_ACCESS_DENIED', 403, 'BOOKING_ACCESS_DENIED'),
+            ('BUSINESS_NOT_AVAILABLE', 404, 'BUSINESS_NOT_AVAILABLE'),
+            ('SERVICE_NOT_AVAILABLE', 404, 'SERVICE_NOT_AVAILABLE'),
         ]
         _session, access_token = self._create_access_token()
         create_resp = self._post('/api/v1/bookings',
@@ -904,7 +1036,61 @@ class TestBookingController(HttpCase):
                      'start_time': '11:00'},
                     headers=self._bearer(access_token))
             self.assertEqual(resp.status_code, expected_status)
-            self.assertEqual(resp.json()['error']['code'], expected_code)
+            body = resp.json()
+            self.assertEqual(body['error']['code'], expected_code)
+            self.assertEqual(
+                body['error']['request_id'], body['meta']['request_id'])
+            self.assertEqual(
+                resp.headers.get('X-Request-ID'), body['meta']['request_id'])
+
+    def test_create_service_error_mappings(self):
+        cases = [
+            ('BOOKING_ACCESS_DENIED', 403, 'BOOKING_ACCESS_DENIED'),
+            ('BUSINESS_NOT_AVAILABLE', 404, 'BUSINESS_NOT_AVAILABLE'),
+            ('SERVICE_NOT_AVAILABLE', 404, 'SERVICE_NOT_AVAILABLE'),
+            ('VALIDATION_ERROR', 422, 'VALIDATION_ERROR'),
+            ('PAYMENT_REQUIRED', 422, 'PAYMENT_REQUIRED'),
+            ('PAYMENT_OPTION_NOT_AVAILABLE', 422,
+             'PAYMENT_OPTION_NOT_AVAILABLE'),
+            ('BOOKING_NOT_FOUND', 404, 'BOOKING_NOT_FOUND'),
+        ]
+        _session, access_token = self._create_access_token()
+        for code, expected_status, expected_code in cases:
+            with self.subTest(code=code), patch.object(
+                    type(self.BookingService), '_create_booking',
+                    side_effect=BookingServiceError(code, 'Error.')):
+                resp = self._post(
+                    '/api/v1/bookings', self._make_booking_payload(),
+                    headers=self._bearer(access_token))
+            self.assertEqual(resp.status_code, expected_status)
+            body = resp.json()
+            self.assertEqual(body['error']['code'], expected_code)
+            self.assertEqual(
+                body['error']['request_id'], body['meta']['request_id'])
+            self.assertEqual(
+                resp.headers.get('X-Request-ID'), body['meta']['request_id'])
+
+    def test_booking_detail_and_reschedule_access_denied_403(self):
+        _session, access_token = self._create_access_token()
+        with patch.object(
+                type(self.BookingService), '_get_owned_booking',
+                side_effect=BookingServiceError(
+                    'BOOKING_ACCESS_DENIED', 'Denied.')):
+            detail = self._get(
+                '/api/v1/bookings/1', headers=self._bearer(access_token))
+            reschedule = self._post(
+                '/api/v1/bookings/1/reschedule',
+                {'appointment_date': self.TEST_DATE.isoformat(),
+                 'start_time': '11:00'},
+                headers=self._bearer(access_token))
+        for resp in (detail, reschedule):
+            self.assertEqual(resp.status_code, 403)
+            body = resp.json()
+            self.assertEqual(body['error']['code'], 'BOOKING_ACCESS_DENIED')
+            self.assertEqual(
+                body['error']['request_id'], body['meta']['request_id'])
+            self.assertEqual(
+                resp.headers.get('X-Request-ID'), body['meta']['request_id'])
 
     # ------------------------------------------------------------------
     # D2 — cancel pending_payment + eligibility flags (WP2-E-5-G-1c)
@@ -1017,6 +1203,111 @@ class TestBookingController(HttpCase):
         booking.invalidate_recordset()
         self.assertEqual(booking.booking_status, 'pending_payment')
 
+    def test_cancel_pending_payment_outbox_single_event_and_no_payment_side_effect(self):
+        Notification = self.env['appointment.notification']
+        Delivery = self.env['appointment.notification.delivery']
+        Message = self.env['mail.message']
+        for label, hold in (
+                ('active', datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)),
+                ('expired', datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10))):
+            with self.subTest(hold=label):
+                booking = self._create_booking_in_state(
+                    'pending_payment', hold_expires_at=hold,
+                    payment_status='pending', payment_option='online')
+                _session, access_token = self._create_access_token()
+                first = self._post(
+                    f'/api/v1/bookings/{booking.id}/cancel',
+                    {'reason': 'Plans changed'},
+                    headers=self._bearer(access_token))
+                self.assertEqual(first.status_code, 200)
+                repeat = self._post(
+                    f'/api/v1/bookings/{booking.id}/cancel',
+                    {'reason': 'Ignored repeat reason'},
+                    headers=self._bearer(access_token))
+                self.assertEqual(repeat.status_code, 200)
+                data = repeat.json()['data']
+                self.assertEqual(data['status'], 'cancelled')
+                self.assertEqual(data['cancellation_reason'], 'Plans changed')
+                self.assertEqual(data['hold_expires_at'], None)
+                self.assertFalse(data['hold_active'])
+                self.assertEqual(data['payment_status'], 'pending')
+                self.assertEqual(data['payment_option'], 'online')
+                notifications = Notification.search([
+                    ('event_key', '=', 'cancelled|%d' % booking.id),
+                ])
+                self.assertEqual(len(notifications), 1)
+                self.assertEqual(notifications.notification_type, 'cancelled')
+                self.assertEqual(Delivery.search_count([
+                    ('notification_id', '=', notifications.id),
+                ]), 2)
+                self.assertFalse(Notification.search([
+                    ('booking_id', '=', booking.id),
+                    ('notification_type', 'in', [
+                        'payment_successful', 'refund_successful',
+                        'refund_failed']),
+                ]))
+                messages = Message.search([
+                    ('model', '=', 'appointment.booking'),
+                    ('res_id', '=', booking.id),
+                    ('body', 'ilike', 'Appointment cancelled'),
+                ])
+                self.assertEqual(len(messages), 1)
+                self.assertIn('Plans changed', messages.body)
+                self.assertNotIn('Ignored repeat reason', messages.body)
+                booking.invalidate_recordset()
+                self.assertEqual(booking.booking_status, 'cancelled')
+                self.assertFalse(booking.hold_expires_at)
+                self.assertEqual(booking.payment_status, 'pending')
+                self.assertEqual(booking.payment_option, 'online')
+
+    def test_reschedule_pending_payment_active_and_expired_rejected_no_side_effects(self):
+        Notification = self.env['appointment.notification']
+        Delivery = self.env['appointment.notification.delivery']
+        Message = self.env['mail.message']
+        for label, hold in (
+                ('active', datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)),
+                ('expired', datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10))):
+            with self.subTest(hold=label):
+                booking = self._create_booking_in_state(
+                    'pending_payment', hold_expires_at=hold,
+                    payment_status='pending', payment_option='online')
+                before = (
+                    booking.booking_status, booking.staff_id.id,
+                    booking.appointment_date, booking.start_datetime,
+                    booking.end_datetime, booking.hold_expires_at,
+                    booking.payment_option, booking.payment_status,
+                    booking.write_date)
+                _session, access_token = self._create_access_token()
+                resp = self._post(
+                    f'/api/v1/bookings/{booking.id}/reschedule',
+                    {'appointment_date': self.TEST_DATE.isoformat(),
+                     'start_time': '11:00'},
+                    headers=self._bearer(access_token))
+                self.assertEqual(resp.status_code, 422)
+                self.assertEqual(
+                    resp.json()['error']['code'], 'RESCHEDULE_NOT_ALLOWED')
+                booking.invalidate_recordset()
+                self.assertEqual(
+                    (booking.booking_status, booking.staff_id.id,
+                     booking.appointment_date, booking.start_datetime,
+                     booking.end_datetime, booking.hold_expires_at,
+                     booking.payment_option, booking.payment_status,
+                     booking.write_date),
+                    before)
+                self.assertFalse(Notification.search([
+                    ('booking_id', '=', booking.id),
+                    ('notification_type', '=', 'rescheduled'),
+                ]))
+                self.assertEqual(Delivery.search_count([
+                    ('notification_id.booking_id', '=', booking.id),
+                    ('notification_id.notification_type', '=', 'rescheduled'),
+                ]), 0)
+                self.assertFalse(Message.search([
+                    ('model', '=', 'appointment.booking'),
+                    ('res_id', '=', booking.id),
+                    ('body', 'ilike', 'rescheduled'),
+                ]))
+
     def test_eligibility_flags_per_status(self):
         hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
         cases = [
@@ -1067,6 +1358,11 @@ class TestBookingController(HttpCase):
             customer_id=self.customer_b.id,
             price=1,
             payment_status='paid',
+            paid_confirmed_by_id=self.manager.id,
+            paid_confirmed_at='2027-01-01 00:00:00',
+            hold_expires_at='2027-01-01 00:00:00',
+            hold_active=True,
+            payment_reference='ref',
             status='completed')
         resp = self._post('/api/v1/bookings', payload,
                           headers=self._bearer(access_token))
@@ -1076,7 +1372,69 @@ class TestBookingController(HttpCase):
         self.assertEqual(
             set(error['details']['fields']),
             {'unknown_field', 'customer_id', 'price',
-             'payment_status', 'status'})
+             'payment_status', 'paid_confirmed_by_id',
+             'paid_confirmed_at', 'hold_expires_at', 'hold_active',
+             'payment_reference', 'status'})
+
+    def test_create_booking_payment_option_validation(self):
+        _session, access_token = self._create_access_token()
+        missing = self._make_booking_payload()
+        missing.pop('payment_option')
+        missing_resp = self._post(
+            '/api/v1/bookings', missing, headers=self._bearer(access_token))
+        self.assertEqual(missing_resp.status_code, 422)
+        self.assertEqual(
+            missing_resp.json()['error']['code'], 'VALIDATION_ERROR')
+        invalid_resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(payment_option='cash'),
+            headers=self._bearer(access_token))
+        self.assertEqual(invalid_resp.status_code, 422)
+        self.assertEqual(
+            invalid_resp.json()['error']['code'], 'VALIDATION_ERROR')
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 0)
+
+    def test_create_booking_online_returns_pending_payment_with_hold(self):
+        _session, access_token = self._create_access_token()
+        self.business.write({'payment_online_enabled': True})
+        with patch.object(
+                type(self.Business), '_is_razorpay_configured',
+                return_value=True), patch.object(
+                type(self.Business), '_is_razorpay_test_mode_verified',
+                return_value=True):
+            resp = self._post(
+                '/api/v1/bookings',
+                self._make_booking_payload(payment_option='online'),
+                headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'pending_payment')
+        self.assertEqual(data['payment_option'], 'online')
+        self.assertEqual(data['payment_status'], 'unpaid')
+        self.assertEqual(data['payment_reference'], None)
+        self.assertTrue(data['hold_active'])
+        self.assertTrue(data['hold_expires_at'].endswith('Z'))
+        self.assertTrue(data['cancellation_eligible'])
+        self.assertFalse(data['reschedule_eligible'])
+        booking = self.Booking.browse(data['booking_id'])
+        self.assertEqual(booking.booking_status, 'pending_payment')
+        self.assertEqual(booking.payment_option, 'online')
+        self.assertEqual(booking.payment_status, 'unpaid')
+        self.assertTrue(booking.hold_expires_at)
+        # Detail and list reuse the same DTO derivation.
+        detail = self._get(
+            f"/api/v1/bookings/{data['booking_id']}",
+            headers=self._bearer(access_token)).json()['data']
+        self.assertEqual(detail['payment_option'], 'online')
+        self.assertTrue(detail['hold_active'])
+        self.assertEqual(detail['hold_expires_at'], data['hold_expires_at'])
+        listed = self._get(
+            '/api/v1/bookings', headers=self._bearer(access_token)).json()
+        self.assertEqual(len(listed['data']['items']), 1)
+        self.assertEqual(listed['data']['items'][0]['payment_option'], 'online')
+        self.assertTrue(listed['data']['items'][0]['hold_active'])
 
     def test_cancel_rejects_unknown_body_fields(self):
         booking = self._create_booking_in_state('confirmed')
@@ -1168,7 +1526,7 @@ class TestBookingController(HttpCase):
         self.assertEqual(data['payment_reference'], None)
         self.assertEqual(data['reconciliation_required'], False)
         # New DTO keys present
-        self.assertEqual(data['payment_option'], None)
+        self.assertEqual(data['payment_option'], 'pay_at_business')
         self.assertEqual(data['business_name'], 'WP2E3 Business')
         self.assertEqual(data['service_name'], 'Haircut')
         self.assertEqual(data['staff_name'], 'Raj Sharma')
@@ -1246,3 +1604,552 @@ class TestBookingController(HttpCase):
         ]
         for field in private_fields:
             self.assertNotIn(field, text)
+
+    # ------------------------------------------------------------------
+    # WP2-E-5-G-1e-2 — availability enforcement, DTOs, upcoming visibility
+    # ------------------------------------------------------------------
+
+    def test_create_booking_no_available_option_returns_payment_required(self):
+        self.business.write({
+            'payment_pay_at_business_enabled': False,
+            'payment_online_enabled': False,
+        })
+        _session, access_token = self._create_access_token()
+        headers = dict(self._bearer(access_token))
+        headers['Idempotency-Key'] = 'g1e2-no-options'
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(payment_option='pay_at_business'),
+            headers=headers)
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(body['error']['code'], 'PAYMENT_REQUIRED')
+        self.assertEqual(
+            body['error']['request_id'], body['meta']['request_id'])
+        self.assertEqual(
+            resp.headers.get('X-Request-ID'), body['meta']['request_id'])
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 0)
+        self.assertEqual(self.env['appointment.idempotency.request'].search_count([
+            ('key', '=', 'g1e2-no-options'),
+        ]), 0)
+
+    def test_create_booking_unavailable_option_returns_option_not_available(self):
+        _session, access_token = self._create_access_token()
+        headers = dict(self._bearer(access_token))
+        headers['Idempotency-Key'] = 'g1e2-unavailable-online'
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(payment_option='online'),
+            headers=headers)
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(
+            body['error']['code'], 'PAYMENT_OPTION_NOT_AVAILABLE')
+        self.assertEqual(
+            body['error']['request_id'], body['meta']['request_id'])
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 0)
+        # Validation occurs before idempotency claim, so the key was not
+        # consumed by the rejected request.
+        self.assertEqual(self.env['appointment.idempotency.request'].search_count([
+            ('key', '=', 'g1e2-unavailable-online'),
+        ]), 0)
+        retry = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(payment_option='pay_at_business'),
+            headers=headers)
+        self.assertEqual(retry.status_code, 201)
+
+    def test_create_booking_replays_after_selected_option_disabled(self):
+        Notification = self.env['appointment.notification']
+        Delivery = self.env['appointment.notification.delivery']
+        _session, access_token = self._create_access_token()
+        headers = dict(self._bearer(access_token))
+        headers['Idempotency-Key'] = 'g1e3-disabled-option-replay'
+        payload = self._make_booking_payload(
+            payment_option='pay_at_business')
+        first = self._post('/api/v1/bookings', payload, headers=headers)
+        self.assertEqual(first.status_code, 201)
+        first_data = first.json()['data']
+        booking_id = first_data['booking_id']
+        notifications = Notification.search([
+            ('event_key', '=', 'booking_created|%d' % booking_id),
+        ])
+        self.assertEqual(len(notifications), 1)
+        self.assertEqual(Delivery.search_count([
+            ('notification_id', '=', notifications.id),
+        ]), 2)
+
+        self.business.write({
+            'payment_pay_at_business_enabled': False,
+            'payment_online_enabled': False,
+        })
+        replay = self._post('/api/v1/bookings', payload, headers=headers)
+        self.assertEqual(replay.status_code, 200)
+        replay_data = replay.json()['data']
+        self.assertEqual(replay_data['booking_id'], booking_id)
+        self.assertEqual(replay_data['status'], first_data['status'])
+        self.assertEqual(
+            replay_data['payment_option'], 'pay_at_business')
+        self.assertEqual(
+            replay_data['payment_status'], first_data['payment_status'])
+        self.assertEqual(
+            replay_data['hold_active'], first_data['hold_active'])
+        self.assertEqual(
+            replay_data['hold_expires_at'], first_data['hold_expires_at'])
+        self.assertEqual(Notification.search_count([
+            ('event_key', '=', 'booking_created|%d' % booking_id),
+        ]), 1)
+        self.assertEqual(Delivery.search_count([
+            ('notification_id', '=', notifications.id),
+        ]), 2)
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 1)
+
+        changed = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(
+                payment_option='pay_at_business',
+                customer_notes='Changed request'),
+            headers=headers)
+        self.assertEqual(changed.status_code, 409)
+        self.assertEqual(
+            changed.json()['error']['code'], 'IDEMPOTENCY_CONFLICT')
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 1)
+
+        new_headers = dict(self._bearer(access_token))
+        new_headers['Idempotency-Key'] = 'g1e3-new-key-disabled-option'
+        rejected = self._post(
+            '/api/v1/bookings', payload, headers=new_headers)
+        self.assertEqual(rejected.status_code, 422)
+        self.assertEqual(
+            rejected.json()['error']['code'], 'PAYMENT_REQUIRED')
+        self.assertEqual(self.env['appointment.idempotency.request'].search_count([
+            ('key', '=', 'g1e3-new-key-disabled-option'),
+        ]), 0)
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 1)
+
+    def test_create_booking_client_cannot_bypass_server_availability(self):
+        _session, access_token = self._create_access_token()
+        payload = self._make_booking_payload(
+            payment_option='online',
+            payment_online_enabled=True,
+            payment_pay_at_business_enabled=False,
+            payment_options=[{'code': 'online', 'available': True}],
+            payment_available=True,
+            payment_status='paid',
+        )
+        resp = self._post(
+            '/api/v1/bookings', payload, headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        error = resp.json()['error']
+        self.assertEqual(error['code'], 'VALIDATION_ERROR')
+        self.assertEqual(set(error['details']['fields']), {
+            'payment_online_enabled', 'payment_pay_at_business_enabled',
+            'payment_options', 'payment_available', 'payment_status',
+        })
+        self.assertEqual(self.Booking.search_count([
+            ('customer_id', '=', self.customer.id),
+        ]), 0)
+        # Even without unknown fields, online remains unavailable by default.
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(payment_option='online'),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(
+            resp.json()['error']['code'], 'PAYMENT_OPTION_NOT_AVAILABLE')
+
+    def test_dto_expired_hold_inactive_preserves_pending_payment_status(self):
+        expired = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=1)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=expired,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            f'/api/v1/bookings/{booking.id}',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'pending_payment')
+        self.assertEqual(data['payment_option'], 'online')
+        self.assertEqual(data['payment_status'], 'pending')
+        self.assertFalse(data['hold_active'])
+        self.assertTrue(data['hold_expires_at'].endswith('Z'))
+        self.assertTrue(data['cancellation_eligible'])
+        self.assertFalse(data['reschedule_eligible'])
+        listed = self._get(
+            '/api/v1/bookings', headers=self._bearer(access_token)).json()
+        item = listed['data']['items'][0]
+        self.assertEqual(item['status'], 'pending_payment')
+        self.assertFalse(item['hold_active'])
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'pending_payment')
+
+    def test_dto_hold_active_exact_expiry_boundary_and_repeated_reads(self):
+        boundary = datetime(2030, 1, 1, 10, 0, 0)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=boundary,
+            payment_status='pending', payment_option='online')
+        result = self.BookingService._booking_result(booking)
+        cases = (
+            ('before', boundary - timedelta(seconds=1), True),
+            ('equal', boundary, False),
+            ('after', boundary + timedelta(seconds=1), False),
+        )
+        currency_patch = patch(
+            'odoo.addons.knk_appointment_booking.controllers.'
+            'booking_controller._currency_code', return_value='USD')
+        for label, now_value, expected in cases:
+            with self.subTest(case=label), patch.object(
+                    fields.Datetime, 'now', return_value=now_value), \
+                    currency_patch:
+                for _repeat in range(2):
+                    record_data = _booking_dto_from_record(booking)
+                    result_data = _booking_dto_from_result(result)
+                    for data in (record_data, result_data):
+                        self.assertEqual(data['hold_active'], expected)
+                        self.assertEqual(data['status'], 'pending_payment')
+                        self.assertEqual(
+                            data['hold_expires_at'], '2030-01-01T10:00:00Z')
+                        self.assertEqual(data['payment_option'], 'online')
+                        self.assertEqual(data['payment_status'], 'pending')
+                booking.invalidate_recordset()
+                self.assertEqual(booking.booking_status, 'pending_payment')
+                self.assertEqual(booking.hold_expires_at, boundary)
+                self.assertEqual(booking.payment_status, 'pending')
+
+    def test_dto_pay_at_business_no_hold(self):
+        _session, access_token = self._create_access_token()
+        resp = self._post(
+            '/api/v1/bookings', self._make_booking_payload(),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'pending_confirmation')
+        self.assertEqual(data['payment_option'], 'pay_at_business')
+        self.assertEqual(data['payment_status'], 'unpaid')
+        self.assertFalse(data['hold_active'])
+        self.assertIsNone(data['hold_expires_at'])
+        self.assertIsNone(data['payment_reference'])
+
+    def test_dto_zero_payable_null_payment_option_no_hold(self):
+        free_service = self.Service.create({
+            'name': 'Free Consultation',
+            'code': 'FREE001',
+            'business_id': self.business.id,
+            'duration': 30,
+            'slot_interval': 30,
+            'buffer_before': 0,
+            'buffer_after': 0,
+            'price': 0.0,
+            'booking_enabled': True,
+            'active': True,
+            'staff_ids': [(6, 0, [self.staff.id])],
+        })
+        _session, access_token = self._create_access_token()
+        payload = {
+            'business_id': self.business.id,
+            'service_id': free_service.id,
+            'appointment_date': self.TEST_DATE.isoformat(),
+            'start_time': self.TEST_START,
+        }
+        resp = self._post(
+            '/api/v1/bookings', payload, headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        data = resp.json()['data']
+        self.assertEqual(data['status'], 'pending_confirmation')
+        self.assertIsNone(data['payment_option'])
+        self.assertEqual(data['payment_status'], 'unpaid')
+        self.assertFalse(data['hold_active'])
+        self.assertIsNone(data['hold_expires_at'])
+        self.assertIsNone(data['payment_reference'])
+        self.assertEqual(data['total_amount'], '0.00')
+        detail = self._get(
+            f"/api/v1/bookings/{data['booking_id']}",
+            headers=self._bearer(access_token)).json()['data']
+        self.assertIsNone(detail['payment_option'])
+        self.assertFalse(detail['hold_active'])
+        self.assertIsNone(detail['hold_expires_at'])
+
+    def test_dto_no_replayed_or_private_payment_fields(self):
+        _session, access_token = self._create_access_token()
+        headers = dict(self._bearer(access_token))
+        headers['Idempotency-Key'] = 'g1e2-dto-whitelist'
+        payload = self._make_booking_payload()
+        first = self._post('/api/v1/bookings', payload, headers=headers)
+        replay = self._post('/api/v1/bookings', payload, headers=headers)
+        self.assertEqual(first.status_code, 201)
+        self.assertEqual(replay.status_code, 200)
+        booking_id = first.json()['data']['booking_id']
+        detail = self._get(
+            f'/api/v1/bookings/{booking_id}', headers=self._bearer(access_token))
+        listed = self._get(
+            '/api/v1/bookings', headers=self._bearer(access_token))
+        expected_keys = {
+            'booking_id', 'booking_number', 'business_id', 'business_name',
+            'service_id', 'service_name', 'staff_id', 'staff_name', 'status',
+            'payment_option', 'payment_status', 'payment_reference',
+            'reconciliation_required', 'total_amount', 'currency', 'date',
+            'start_time', 'end_time', 'timezone', 'start_datetime_utc',
+            'end_datetime_utc', 'hold_active', 'hold_expires_at',
+            'cancellation_eligible', 'reschedule_eligible',
+            'cancellation_reason', 'rescheduled_from_id', 'created_at',
+            'updated_at',
+        }
+        payloads = [
+            first.json()['data'], replay.json()['data'],
+            detail.json()['data'], listed.json()['data']['items'][0],
+        ]
+        forbidden = {
+            'replayed', 'paid_confirmed_by_id', 'paid_confirmed_at',
+            'provider_order_id', 'provider_payment_id', 'razorpay_key_id',
+            'razorpay_key_secret', 'razorpay_webhook_secret',
+            'merchant_account_id', 'payment_attempts', 'customer_id',
+        }
+        for data in payloads:
+            self.assertEqual(set(data.keys()), expected_keys)
+            self.assertFalse(forbidden.intersection(data.keys()))
+        for response in (first, replay, detail, listed):
+            self.assertNotIn('replayed', response.text)
+            self.assertNotIn('razorpay', response.text.lower())
+            self.assertNotIn('paid_confirmed_by', response.text)
+
+    # ------------------------------------------------------------------
+    # WP2-E-5-G-1e-2 — status_group=upcoming visibility
+    # ------------------------------------------------------------------
+
+    def test_upcoming_lists_confirmed(self):
+        booking = self._create_booking_in_state('confirmed')
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()['data']['items']
+        self.assertEqual([item['booking_id'] for item in items], [booking.id])
+        self.assertEqual(items[0]['status'], 'confirmed')
+        self.assertFalse(items[0]['hold_active'])
+
+    def test_upcoming_lists_pending_confirmation(self):
+        booking = self._create_booking_in_state('pending_confirmation')
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()['data']['items']
+        self.assertEqual([item['booking_id'] for item in items], [booking.id])
+        self.assertEqual(items[0]['status'], 'pending_confirmation')
+        self.assertFalse(items[0]['hold_active'])
+
+    def test_upcoming_lists_pending_payment_with_active_hold(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()['data']['items']
+        self.assertEqual([item['booking_id'] for item in items], [booking.id])
+        self.assertEqual(items[0]['status'], 'pending_payment')
+        self.assertTrue(items[0]['hold_active'])
+        self.assertTrue(items[0]['cancellation_eligible'])
+        self.assertFalse(items[0]['reschedule_eligible'])
+
+    def test_upcoming_lists_pending_payment_with_expired_hold(self):
+        hold = datetime.now(UTC).replace(tzinfo=None) - timedelta(minutes=10)
+        booking = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online')
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()['data']['items']
+        self.assertEqual([item['booking_id'] for item in items], [booking.id])
+        self.assertEqual(items[0]['status'], 'pending_payment')
+        self.assertFalse(items[0]['hold_active'])
+        self.assertTrue(items[0]['hold_expires_at'].endswith('Z'))
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'pending_payment')
+
+    def test_upcoming_excludes_past_pending_payment_even_if_hold_expired(self):
+        now_naive = datetime.now(UTC).replace(tzinfo=None)
+        local_yesterday = (
+            datetime.now(UTC).astimezone(ZoneInfo('Asia/Kolkata')).date()
+            - timedelta(days=1))
+        start_dt = datetime.combine(local_yesterday, datetime.min.time()) \
+            + timedelta(hours=10)
+        booking = self._create_booking_in_state(
+            'pending_payment',
+            hold_expires_at=now_naive - timedelta(hours=1),
+            payment_status='pending', payment_option='online',
+            start_datetime=start_dt)
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['items'], [])
+        past = self._get(
+            '/api/v1/bookings?status_group=past',
+            headers=self._bearer(access_token))
+        self.assertEqual(past.status_code, 200)
+        past_items = past.json()['data']['items']
+        self.assertEqual([item['booking_id'] for item in past_items],
+                         [booking.id])
+        self.assertEqual(past_items[0]['status'], 'pending_payment')
+        self.assertFalse(past_items[0]['hold_active'])
+        booking.invalidate_recordset()
+        self.assertEqual(booking.booking_status, 'pending_payment')
+
+    def test_upcoming_ownership_isolation(self):
+        own = self._create_booking_in_state('confirmed')
+        hold = datetime.now(UTC).replace(tzinfo=None) + timedelta(minutes=10)
+        other = self._create_booking_in_state(
+            'pending_payment', hold_expires_at=hold,
+            payment_status='pending', payment_option='online',
+            customer=self.customer_b)
+        _session_a, token_a = self._create_access_token()
+        _session_b, token_b = self._create_access_token(
+            customer=self.customer_b)
+        resp_a = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(token_a))
+        resp_b = self._get(
+            '/api/v1/bookings?status_group=upcoming',
+            headers=self._bearer(token_b))
+        self.assertEqual(resp_a.status_code, 200)
+        self.assertEqual(resp_b.status_code, 200)
+        ids_a = [item['booking_id'] for item in resp_a.json()['data']['items']]
+        ids_b = [item['booking_id'] for item in resp_b.json()['data']['items']]
+        self.assertEqual(ids_a, [own.id])
+        self.assertEqual(ids_b, [other.id])
+        self.assertNotIn(other.id, ids_a)
+        self.assertNotIn(own.id, ids_b)
+
+    # ------------------------------------------------------------------
+    # WP2-E-5-G-1e — status_group=past contract
+    # ------------------------------------------------------------------
+
+    def test_past_and_upcoming_use_documented_date_boundary(self):
+        boundary = datetime(2030, 1, 1, 10, 0, 0)
+        past_newest = self._create_booking_in_state(
+            'confirmed', start_datetime=boundary - timedelta(seconds=1))
+        past_completed = self._create_booking_in_state(
+            'completed', start_datetime=boundary - timedelta(hours=1))
+        past_cancelled = self._create_booking_in_state(
+            'cancelled', start_datetime=boundary - timedelta(days=1))
+        at_boundary = self._create_booking_in_state(
+            'confirmed', start_datetime=boundary)
+        future_confirmed = self._create_booking_in_state(
+            'confirmed', start_datetime=boundary + timedelta(seconds=1))
+        future_cancelled = self._create_booking_in_state(
+            'cancelled', start_datetime=boundary + timedelta(hours=1))
+        _session, _session_key, access_token = (
+            self.SessionService.create_session(
+                self.customer, now=boundary, token=self.TOKEN))
+        with patch.object(fields.Datetime, 'now', return_value=boundary):
+            past_resp = self._get(
+                '/api/v1/bookings?status_group=past',
+                headers=self._bearer(access_token))
+            upcoming_resp = self._get(
+                '/api/v1/bookings?status_group=upcoming',
+                headers=self._bearer(access_token))
+        self.assertEqual(past_resp.status_code, 200)
+        self.assertEqual(upcoming_resp.status_code, 200)
+        past_ids = [
+            item['booking_id']
+            for item in past_resp.json()['data']['items']]
+        upcoming_ids = [
+            item['booking_id']
+            for item in upcoming_resp.json()['data']['items']]
+        self.assertEqual(
+            past_ids,
+            [past_newest.id, past_completed.id, past_cancelled.id])
+        self.assertEqual(
+            upcoming_ids, [future_confirmed.id, at_boundary.id])
+        self.assertNotIn(at_boundary.id, past_ids)
+        self.assertNotIn(past_newest.id, upcoming_ids)
+        # Future terminal/cancelled bookings are neither upcoming nor past.
+        self.assertNotIn(future_cancelled.id, upcoming_ids)
+        self.assertNotIn(future_cancelled.id, past_ids)
+
+    def test_past_pagination_status_filter_and_ownership_isolation(self):
+        base = datetime(2029, 6, 1, 10, 0, 0)
+        oldest = self._create_booking_in_state(
+            'confirmed', start_datetime=base - timedelta(days=3))
+        middle = self._create_booking_in_state(
+            'completed', start_datetime=base - timedelta(days=2))
+        newest = self._create_booking_in_state(
+            'cancelled', start_datetime=base - timedelta(days=1))
+        other = self._create_booking_in_state(
+            'completed', customer=self.customer_b,
+            start_datetime=base - timedelta(hours=1))
+        _session_a, _key_a, token_a = self.SessionService.create_session(
+            self.customer, now=base, token=self.TOKEN)
+        _session_b, _key_b, token_b = self.SessionService.create_session(
+            self.customer_b, now=base, token=self.TOKEN)
+        with patch.object(fields.Datetime, 'now', return_value=base):
+            page = self._get(
+                '/api/v1/bookings?status_group=past&limit=2&offset=1',
+                headers=self._bearer(token_a))
+            filtered = self._get(
+                '/api/v1/bookings?status_group=past&status=completed',
+                headers=self._bearer(token_a))
+            isolated = self._get(
+                '/api/v1/bookings?status_group=past',
+                headers=self._bearer(token_b))
+            invalid = self._get(
+                '/api/v1/bookings?status_group=invalid',
+                headers=self._bearer(token_a))
+        self.assertEqual(page.status_code, 200)
+        page_data = page.json()['data']
+        self.assertEqual(page_data['total'], 3)
+        self.assertEqual(page_data['limit'], 2)
+        self.assertEqual(page_data['offset'], 1)
+        self.assertEqual(
+            [item['booking_id'] for item in page_data['items']],
+            [middle.id, oldest.id])
+        self.assertNotIn(newest.id,
+                         [item['booking_id'] for item in page_data['items']])
+        self.assertEqual(filtered.status_code, 200)
+        filtered_data = filtered.json()['data']
+        self.assertEqual(filtered_data['total'], 1)
+        self.assertEqual(
+            [item['booking_id'] for item in filtered_data['items']],
+            [middle.id])
+        self.assertEqual(isolated.status_code, 200)
+        isolated_data = isolated.json()['data']
+        self.assertEqual(isolated_data['total'], 1)
+        self.assertEqual(
+            [item['booking_id'] for item in isolated_data['items']],
+            [other.id])
+        self.assertNotIn(other.id,
+                         [item['booking_id'] for item in page_data['items']])
+        self.assertEqual(invalid.status_code, 422)
+        invalid_body = invalid.json()
+        self.assertEqual(invalid_body['error']['code'], 'VALIDATION_ERROR')
+        self.assertEqual(
+            invalid_body['error']['request_id'],
+            invalid_body['meta']['request_id'])
+
+    def test_upcoming_shortcut_route_not_exposed(self):
+        _session, access_token = self._create_access_token()
+        resp = self._get(
+            '/api/v1/bookings/upcoming',
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 404)

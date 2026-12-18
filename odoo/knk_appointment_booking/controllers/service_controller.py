@@ -19,6 +19,8 @@ Business-wise isolation: services are always scoped to the requested
 business; services belonging to unrelated businesses are never returned.
 """
 
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
 from odoo import http
 from odoo.http import request
 
@@ -27,13 +29,26 @@ from .api_base import (APIError, error_response, generate_request_id,
                        success_response)
 from .api_base import log_unexpected_exception
 
+_MONEY_QUANTUM = Decimal('0.01')
+
+
+def _money_str(value):
+    """Format a monetary value as a decimal string with two fraction digits."""
+    if value is None:
+        value = 0
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, TypeError, ValueError):
+        amount = Decimal('0')
+    return format(amount.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP), 'f')
+
 
 def _service_item(service):
     """Return the documented public DTO for a service in list responses.
 
-    Fields per PRD §4.3 / API_SPEC §4.4.  ``price`` is returned as a plain
-    number (WP1 decision; decimal-string representation is a PROPOSAL
-    awaiting approval).  ``image_url`` is null in v1.
+    Fields per PRD §4.3 / API_SPEC §4.4.  ``price`` is a decimal string with
+    two fraction digits and currency is an ISO code.  ``image_url`` is null
+    in v1.
     """
     return {
         'id': service.id,
@@ -44,7 +59,7 @@ def _service_item(service):
         'description': service.description or False,
         'image_url': None,
         'duration_minutes': service.duration or 0,
-        'price': float(service.price or 0.0),
+        'price': _money_str(service.price),
         'currency': service.currency_id.name or False,
         'online_booking_enabled': bool(service.booking_enabled),
     }
@@ -66,6 +81,8 @@ def _service_detail(service):
         'booking_instructions': service.business_id.booking_instructions or False,
         'cancellation_policy': service.business_id.cancellation_policy or False,
         'location': service.location or False,
+        'payment_options': service.business_id._get_effective_payment_options(
+            service=service),
     })
     return item
 

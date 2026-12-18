@@ -37,7 +37,8 @@ from .api_base import log_unexpected_exception
 ACCESS_TOKEN_TTL_SECONDS = 1800
 
 # Documented booking status groups for the list endpoint
-STATUS_GROUP_UPCOMING = ('confirmed', 'pending_confirmation')
+STATUS_GROUP_UPCOMING = (
+    'confirmed', 'pending_confirmation', 'pending_payment')
 
 # Customer action eligibility by booking status (PRD §7.1/§7.2, D2/D3)
 CANCELLABLE_STATUSES = ('confirmed', 'pending_confirmation', 'pending_payment')
@@ -46,7 +47,7 @@ RESCHEDULABLE_STATUSES = ('confirmed', 'pending_confirmation')
 # Allowed booking create body fields
 BOOKING_CREATE_FIELDS = {
     'business_id', 'service_id', 'staff_id', 'appointment_date',
-    'start_time', 'customer_notes', 'answers',
+    'start_time', 'customer_notes', 'answers', 'payment_option',
 }
 
 # Allowed booking cancel body fields
@@ -172,11 +173,14 @@ def _booking_dto_from_result(result):
     """
     status = result['status']
     hold_expires_at = result.get('hold_expires_at')
+    hold_expires_dt = (
+        fields.Datetime.to_datetime(hold_expires_at)
+        if isinstance(hold_expires_at, str) else hold_expires_at)
     now_naive = fields.Datetime.to_datetime(fields.Datetime.now())
     hold_active = (
         status == 'pending_payment'
-        and hold_expires_at is not None
-        and hold_expires_at > now_naive
+        and hold_expires_dt is not None
+        and hold_expires_dt > now_naive
     )
     tz_name = result.get('timezone') or 'UTC'
     return {
@@ -236,12 +240,28 @@ def _resolve_business_service(business_id, service_id, request_id):
     return business, service
 
 
+def _validate_staff_id(staff_id):
+    """Validate an optional JSON staff id (positive integer or null)."""
+    if staff_id is None:
+        return None
+    if (isinstance(staff_id, bool) or not isinstance(staff_id, int)
+            or staff_id <= 0):
+        raise APIError(
+            'VALIDATION_ERROR',
+            'Invalid staff_id.',
+            http_status=422,
+            details={'fields': {'staff_id': 'Must be a positive integer.'}},
+        )
+    return staff_id
+
+
 def _resolve_staff(staff_id, business, service, request_id):
     """Fetch and validate an optional staff member for booking creation."""
-    if not staff_id:
+    staff_id = _validate_staff_id(staff_id)
+    if staff_id is None:
         return None
     Staff = request.env['appointment.staff'].sudo()
-    staff = Staff.browse(int(staff_id))
+    staff = Staff.browse(staff_id)
     if (not staff.exists() or not staff.active
             or not staff.booking_enabled
             or staff.business_id.id != business.id
@@ -361,6 +381,7 @@ class BookingController(http.Controller):
                     customer_notes=customer_notes,
                     idempotency_context={'key': idempotency_key},
                     answers=answers,
+                    payment_option=body.get('payment_option'),
                 )
             except BookingServiceError as exc:
                 if exc.code in ('IDEMPOTENCY_CONFLICT',
@@ -368,9 +389,14 @@ class BookingController(http.Controller):
                                 'SLOT_UNAVAILABLE',
                                 'BOOKING_CONFLICT'):
                     status = 409
-                elif exc.code == 'BOOKING_NOT_FOUND':
+                elif exc.code in ('BOOKING_NOT_FOUND',
+                                  'BUSINESS_NOT_AVAILABLE',
+                                  'SERVICE_NOT_AVAILABLE'):
                     status = 404
-                elif exc.code == 'VALIDATION_ERROR':
+                elif exc.code == 'BOOKING_ACCESS_DENIED':
+                    status = 403
+                elif exc.code in ('VALIDATION_ERROR', 'PAYMENT_REQUIRED',
+                                  'PAYMENT_OPTION_NOT_AVAILABLE'):
                     status = 422
                 else:
                     status = 400
@@ -411,17 +437,20 @@ class BookingController(http.Controller):
 
             if status:
                 domain = domain + [('booking_status', '=', status)]
-            if status_group == 'upcoming':
-                now_utc = fields.Datetime.now()
-                domain = domain + [
-                    ('booking_status', 'in', STATUS_GROUP_UPCOMING),
-                    ('start_datetime', '>=',
-                     fields.Datetime.to_string(now_utc)),
-                ]
-            elif status_group:
-                raise APIError('VALIDATION_ERROR',
-                               'Unsupported status_group: %s' % status_group,
-                               http_status=422)
+            if status_group:
+                now_str = fields.Datetime.to_string(fields.Datetime.now())
+                if status_group == 'upcoming':
+                    domain = domain + [
+                        ('booking_status', 'in', STATUS_GROUP_UPCOMING),
+                        ('start_datetime', '>=', now_str),
+                    ]
+                elif status_group == 'past':
+                    domain = domain + [('start_datetime', '<', now_str)]
+                else:
+                    raise APIError(
+                        'VALIDATION_ERROR',
+                        'Unsupported status_group: %s' % status_group,
+                        http_status=422)
 
             bookings = Booking.search(domain,
                                       order='start_datetime desc, id desc',
@@ -465,6 +494,9 @@ class BookingController(http.Controller):
             if exc.code == 'BOOKING_NOT_FOUND':
                 return error_response(exc.code, exc.message, request_id,
                                       status=404)
+            if exc.code == 'BOOKING_ACCESS_DENIED':
+                return error_response(exc.code, exc.message, request_id,
+                                      status=403)
             log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',
@@ -512,8 +544,12 @@ class BookingController(http.Controller):
                                 'CANCELLATION_REASON_REQUIRED'):
                     code = 'VALIDATION_ERROR'
                     status = 422
-                elif exc.code == 'BOOKING_NOT_FOUND':
+                elif exc.code in ('BOOKING_NOT_FOUND',
+                                  'BUSINESS_NOT_AVAILABLE',
+                                  'SERVICE_NOT_AVAILABLE'):
                     status = 404
+                elif exc.code == 'BOOKING_ACCESS_DENIED':
+                    status = 403
                 elif exc.code in ('CANCELLATION_DEADLINE_PASSED',
                                   'VALIDATION_ERROR'):
                     status = 422
@@ -568,13 +604,7 @@ class BookingController(http.Controller):
                                'valid date (YYYY-MM-DD) and time (HH:MM).',
                                http_status=422)
 
-            staff_id = body.get('staff_id')
-            staff = None
-            if staff_id is not None:
-                if not isinstance(staff_id, int) or not staff_id:
-                    raise APIError('VALIDATION_ERROR',
-                                   'Invalid staff_id.',
-                                   http_status=422)
+            staff_id = _validate_staff_id(body.get('staff_id'))
 
             BookingService = request.env['appointment.booking.service'].sudo()
             Booking = request.env['appointment.booking'].sudo()
@@ -587,7 +617,7 @@ class BookingController(http.Controller):
             if staff_id is not None:
                 business = booking.business_id
                 service = booking.service_id
-                staff_rec = Staff.browse(int(staff_id))
+                staff_rec = Staff.browse(staff_id)
                 if (not staff_rec.exists() or not staff_rec.active
                         or not staff_rec.booking_enabled
                         or staff_rec.business_id.id != business.id
@@ -605,8 +635,12 @@ class BookingController(http.Controller):
                 code = exc.code
                 if exc.code in ('SLOT_UNAVAILABLE', 'BOOKING_CONFLICT'):
                     status = 409
-                elif exc.code == 'BOOKING_NOT_FOUND':
+                elif exc.code in ('BOOKING_NOT_FOUND',
+                                  'BUSINESS_NOT_AVAILABLE',
+                                  'SERVICE_NOT_AVAILABLE'):
                     status = 404
+                elif exc.code == 'BOOKING_ACCESS_DENIED':
+                    status = 403
                 elif exc.code in ('RESCHEDULE_NOT_ALLOWED',
                                   'VALIDATION_ERROR',
                                   'INVALID_BOOKING_STATUS'):
@@ -624,6 +658,9 @@ class BookingController(http.Controller):
             if exc.code == 'BOOKING_NOT_FOUND':
                 return error_response(exc.code, exc.message, request_id,
                                       status=404)
+            if exc.code == 'BOOKING_ACCESS_DENIED':
+                return error_response(exc.code, exc.message, request_id,
+                                      status=403)
             log_unexpected_exception(exc, request_id)
             return map_service_error(
                 APIError('INTERNAL_ERROR', 'An unexpected error occurred.',

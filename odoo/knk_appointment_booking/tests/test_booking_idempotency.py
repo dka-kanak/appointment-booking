@@ -175,6 +175,72 @@ class TestAppointmentBookingIdempotency(TransactionCase):
             ('id', '=', result['booking_id']), ('customer_id', '=', self.customer.id),
         ]), 1)
 
+    def test_replay_helper_rejects_foreign_customer_and_service_scope(self):
+        with patch.object(type(self.Booking), '_reserve_atomic',
+                          side_effect=self._reserve_fixture_booking):
+            first = self._create('replay-scope-key')
+        booking = self.Booking.browse(first['booking_id'])
+        with self.assertRaises(BookingServiceError) as error:
+            self.ServiceLayer._replay_completed_booking(
+                booking, self.other_customer, self.business, self.service)
+        self.assertEqual(error.exception.code, 'BOOKING_NOT_FOUND')
+        foreign_service = self.env['appointment.service'].browse(999999999)
+        with self.assertRaises(BookingServiceError) as error:
+            self.ServiceLayer._replay_completed_booking(
+                booking, self.customer, self.business, foreign_service)
+        self.assertEqual(error.exception.code, 'BOOKING_NOT_FOUND')
+
+    def test_failed_validation_does_not_consume_key_for_valid_retry(self):
+        with self.assertRaises(BookingServiceError) as error:
+            self.ServiceLayer._create_booking(
+                self.customer, self.business, self.service,
+                date(2027, 1, 10), '25:00', staff=self.staff,
+                idempotency_context='validation-not-consumed')
+        self.assertEqual(error.exception.code, 'VALIDATION_ERROR')
+        self.assertFalse(self.Request.search([
+            ('key', '=', 'validation-not-consumed'),
+        ]))
+        with patch.object(type(self.Booking), '_reserve_atomic',
+                          side_effect=self._reserve_fixture_booking) as reserve:
+            result = self._create('validation-not-consumed')
+        self.assertEqual(reserve.call_count, 1)
+        self.assertTrue(self.Booking.browse(result['booking_id']).exists())
+        request = self.Request.search([
+            ('key', '=', 'validation-not-consumed'),
+        ])
+        self.assertEqual((len(request), request.state), (1, 'completed'))
+
+    def test_same_key_cannot_replay_another_business_booking(self):
+        other_business = self.Business.create({
+            'name': 'Other Idempotency Business', 'booking_enabled': True,
+            'timezone': 'UTC',
+        })
+        other_service = self.Service.create({
+            'name': 'Other Idempotency Service',
+            'business_id': other_business.id,
+            'duration': 30, 'booking_enabled': True,
+        })
+        other_staff = self.Staff.create({
+            'name': 'Other Idempotency Staff',
+            'business_id': other_business.id,
+        })
+        other_service.write({'staff_ids': [(6, 0, [other_staff.id])]})
+        with patch.object(type(self.Booking), '_reserve_atomic',
+                          side_effect=self._reserve_fixture_booking) as reserve:
+            first = self._create('cross-business-key')
+            with self.assertRaises(BookingServiceError) as error:
+                self.ServiceLayer._create_booking(
+                    self.customer, other_business, other_service,
+                    date(2027, 1, 10), '11:00', staff=other_staff,
+                    idempotency_context='cross-business-key')
+        self.assertEqual(error.exception.code, 'IDEMPOTENCY_CONFLICT')
+        self.assertEqual(reserve.call_count, 1)
+        self.assertFalse(self.Booking.search([
+            ('business_id', '=', other_business.id),
+        ]))
+        self.assertEqual(self.Booking.browse(first['booking_id']).business_id,
+                         self.business)
+
     def test_idempotency_records_reject_generic_orm_mutation(self):
         with self.assertRaises(AccessError):
             self.Request.create({})
