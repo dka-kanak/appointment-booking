@@ -109,17 +109,24 @@ class AppointmentDeviceService(models.AbstractModel):
 
     @api.model
     def update_device(self, device, device_name=None, app_version=None,
-                      now=None, token=None):
+                      platform=None, now=None, token=None):
         """Update non-secret metadata on one owned device.
 
-        The token, hash and platform are not changed here; use
-        :meth:`rotate_token` for token changes.
+        The token and hash are not changed here; use :meth:`rotate_token`
+        for token changes. ``platform``, when supplied, must be a
+        supported Selection value; the internal write always uses the
+        device model's own sentinel (never a caller-supplied token from
+        another model), keeping the service the sole write path.
         """
         Device = self._device_model()
         TOKEN = Device._INTERNAL_TOKEN
         device.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         values = {}
+        if platform is not None:
+            if platform not in ('ios', 'android'):
+                raise ValidationError(_('The device platform is invalid.'))
+            values['platform'] = platform
         if device_name is not None:
             values['device_name'] = device_name or False
         if app_version is not None:

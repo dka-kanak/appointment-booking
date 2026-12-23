@@ -134,8 +134,8 @@ class AppointmentDevice(models.Model):
     platform = fields.Selection(
         [('ios', 'iOS'), ('android', 'Android')],
         required=True, index=True, copy=False,
-        help="Mobile platform. Phase 1 accepts iOS only; Android is reserved "
-             "for Phase 2.")
+        help="Mobile platform. Android is the first-release platform; "
+             "iOS is accepted for the later iOS rollout.")
     device_token_hash = fields.Char(
         required=True, size=64, index=True, copy=False,
         groups='base.group_system',

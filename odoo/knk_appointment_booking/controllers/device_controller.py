@@ -30,8 +30,10 @@ from .api_base import (APIError, error_response, generate_request_id,
                        success_response)
 from .api_base import log_unexpected_exception
 
-# Phase 1 accepts iOS only; Android is reserved for Phase 2.
-ALLOWED_PLATFORMS = {'ios'}
+# Android is the first-release platform (Mobile Rollout Phase 1); iOS is
+# accepted for compatibility with the later iOS rollout. Values mirror the
+# appointment.device Selection field, which is the canonical allowlist.
+ALLOWED_PLATFORMS = {'android', 'ios'}
 
 # Device metadata fields that may be updated through PUT/PATCH /devices/{id}.
 UPDATABLE_DEVICE_FIELDS = {'device_name', 'app_version', 'platform'}
@@ -179,15 +181,14 @@ class DeviceController(http.Controller):
                                'No updatable fields provided.',
                                http_status=422)
 
+            # Platform updates route through the device service, which owns
+            # the device model's internal-token sentinel. Never call the
+            # model's _write_internal from here with another model's token.
             DeviceService.update_device(
                 device, device_name=updates.get('device_name'),
                 app_version=updates.get('app_version'),
+                platform=updates.get('platform'),
                 token=session._INTERNAL_TOKEN)
-
-            if 'platform' in updates:
-                device._write_internal(
-                    {'platform': updates['platform']},
-                    token=session._INTERNAL_TOKEN)
 
             device.invalidate_recordset()
             return success_response(_device_dto(device), request_id,

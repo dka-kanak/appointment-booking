@@ -111,16 +111,29 @@ class TestDeviceController(HttpCase):
         self.assertNotIn('device_token_hash', str(body))
         self.assertNotIn('encrypted_device_token', str(body))
 
-    def test_register_device_android_phase2_rejected(self):
-        """Phase 1 accepts iOS only."""
+    def test_register_device_android_accepted(self):
+        """Android is the first-release platform and must be accepted."""
         _session, access_token = self._create_access_token()
         resp = self._post('/api/v1/devices',
                           self._make_device_payload(platform='android'),
                           headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.status_code, 201)
         body = resp.json()
-        self.assertEqual(body['error']['code'],
-                         'DEVICE_PLATFORM_UNSUPPORTED')
+        self.assertEqual(body['data']['platform'], 'android')
+        self.assertTrue(body['data']['registered'])
+        self.assertNotIn('device_token', str(body))
+
+    def test_register_device_unsupported_and_missing_platform_rejected(self):
+        _session, access_token = self._create_access_token()
+        for payload in (self._make_device_payload(platform='windows'),
+                        self._make_device_payload(platform=''),
+                        {'device_token': DEVICE_TOKEN}):
+            with self.subTest(payload=payload):
+                resp = self._post('/api/v1/devices', payload,
+                                  headers=self._bearer(access_token))
+                self.assertEqual(resp.status_code, 422)
+                self.assertEqual(resp.json()['error']['code'],
+                                 'DEVICE_PLATFORM_UNSUPPORTED')
 
     def test_register_device_missing_token(self):
         _session, access_token = self._create_access_token()
@@ -220,13 +233,44 @@ class TestDeviceController(HttpCase):
         self.assertEqual(create_resp.status_code, 201)
         device_id = create_resp.json()['data']['device_id']
 
+        # android is a valid platform value (first-release): update succeeds.
         resp = self._put(f'/api/v1/devices/{device_id}',
                          {'platform': 'android'},
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['platform'], 'android')
+
+        # Back to iOS also succeeds (both values are supported platforms).
+        resp = self._put(f'/api/v1/devices/{device_id}',
+                         {'platform': 'ios'},
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['platform'], 'ios')
+
+        resp = self._put(f'/api/v1/devices/{device_id}',
+                         {'platform': 'windows'},
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertEqual(body['error']['code'],
                          'DEVICE_PLATFORM_UNSUPPORTED')
+
+    def test_device_internal_write_requires_device_token(self):
+        """Generic/internal writes without the device sentinel stay blocked."""
+        from odoo.exceptions import AccessError
+        _session, access_token = self._create_access_token()
+        create_resp = self._post('/api/v1/devices', self._make_device_payload(),
+                                 headers=self._bearer(access_token))
+        self.assertEqual(create_resp.status_code, 201)
+        device = self.DeviceModel.browse(create_resp.json()['data']['device_id'])
+        with self.assertRaises(AccessError):
+            device.write({'platform': 'android'})
+        with self.assertRaises(AccessError):
+            device._write_internal({'platform': 'android'})
+        with self.assertRaises(AccessError):
+            # Another model's sentinel is not the device model's token.
+            device._write_internal(
+                {'platform': 'android'}, token=_session._INTERNAL_TOKEN)
 
     def test_update_device_cross_customer_404(self):
         _session_a, access_token_a = self._create_access_token()
