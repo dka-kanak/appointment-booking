@@ -1,7 +1,7 @@
 # Development Plan — Appointment & Booking Management System
 
 > **Authority:** `docs/PRD.md` (esp. §3 architecture, §20 testing, §21 phases, §25 workflow) and `docs/API_SPECIFICATION.md` (API contract). This plan implements them; it does not change them. Items marked **PROPOSAL — approval required** need sign-off before the phase that depends on them starts.
-> **Stack:** Odoo 20 (Community-compatible) custom module `knk_appointment_booking` · Flutter iOS (Mobile Rollout Phase 1) · Android future (Mobile Rollout Phase 2) · Odoo is the single source of truth · REST prefix `/api/v1/`.
+> **Stack:** Odoo 20 (Community-compatible) custom module `knk_appointment_booking` · Flutter Android (Mobile Rollout Phase 1, first release) · iOS later rollout (future, shared Flutter codebase planned) · Odoo is the single source of truth · REST prefix `/api/v1/`.
 
 ---
 
@@ -9,8 +9,8 @@
 
 The PRD defines **two separate numbering schemes** (PRD §21, clarified Step 2). Both are preserved; neither is renumbered.
 
-- **Internal Development Phases 1–7** (PRD §21): Odoo Foundation → Booking Engine → Odoo UI → API Development → (iOS) UI → Integration → Final QA.
-- **Mobile Rollout Phases** (PRD §21): **Rollout 1 = iOS first release**, **Rollout 2 = Android (future)**.
+- **Internal Development Phases 1–7** (PRD §21): Odoo Foundation → Booking Engine → Odoo UI → API Development → (Android) UI → Integration → Final QA.
+- **Mobile Rollout Phases** (PRD §21): **Rollout 1 = Android first release (Flutter)**, **later rollout = iOS (future, shared Flutter codebase planned)**.
 
 This plan's **Stages 1–11** are the delivery sequence. Mapping:
 
@@ -21,12 +21,12 @@ This plan's **Stages 1–11** are the delivery sequence. Mapping:
 | 3. Business/service/staff management | Master data models + Odoo UI for them | Phase 1 (cont.) + Phase 3 – Odoo UI (partial) | — |
 | 4. Availability & booking engine | Services logic, transactional booking | Phase 2 – Booking Engine | — |
 | 5. REST API & authentication | `/api/v1/` controllers, OTP/tokens | Phase 4 – API Development | Enables Rollout 1 |
-| 6. Notifications & payments | APNs transport, notifications; payment delivered via §16 payment stages (A–F) | Phase 4/6 (cont.) | Rollout 1 (APNs); FCM later |
+| 6. Notifications & payments | FCM transport (Android), notifications; payment delivered via §16 payment stages (A–F) | Phase 4/6 (cont.) | Rollout 1 (FCM); APNs later |
 | 7. Odoo testing & security verification | Test suite green, security review | Phase 3 (completion) + Phase 7 – Final QA (backend part) | Rollout 1 (backend-ready) |
-| 8. Flutter iOS application | iPhone app (Xcode) | Phase 5 – iOS UI | **Rollout 1** |
-| 9. iOS–Odoo integration & E2E testing | Connected app, E2E journeys | Phase 6 – Integration + Phase 7 (mobile part) | Rollout 1 |
-| 10. Production readiness & iOS release | Production MVP | Phase 7 deliverable | **Rollout 1 release** |
-| 11. Android future rollout | Flutter Android + FCM | Future work after internal Phase 7 | **Rollout 2** |
+| 8. Flutter Android application | Android app (Android Studio/SDK) | Phase 5 – Android UI | **Rollout 1** |
+| 9. Android–Odoo integration & E2E testing | Connected app, E2E journeys | Phase 6 – Integration + Phase 7 (mobile part) | Rollout 1 |
+| 10. Production readiness & Android release | Production MVP | Phase 7 deliverable | **Rollout 1 release** |
+| 11. iOS future rollout | Flutter iOS + APNs (shared codebase) | Future work after internal Phase 7 | **Later rollout** |
 
 > Sequencing note: PRD internal Phase 3 (Odoo UI) is split across Stages 3 and 7 (master-data screens early, full dashboard/reports completed and verified in Stage 7). The PRD numbering itself is unchanged.
 
@@ -70,7 +70,7 @@ Groups (Administrator, Business Owner/Manager, Staff, Customer — PRD §13) →
 - **Unit/service tests (TransactionCase):** availability computation, double-booking prevention, cancellation/rescheduling policies, slot generation, payment state machine and payment-status transition protection (generic ORM write rejection, Mark as Paid concurrency/idempotency), notification dedup.
 - **API tests (HttpCase):** every endpoint — auth flows (OTP expiry/attempts, refresh rotation/reuse, logout revocation), authorization (other-customer access → 404), business isolation, validation, error contracts, idempotency replay.
 - **Edge cases (PRD §18):** same-slot race, leave/inactive/closed, past dates, timezone mismatch, duplicate taps, payment failure, underpayment, payment-after-hold-expiry, Mark as Paid replays, timeouts.
-- **Mobile (Stages 8–9):** Flutter widget/unit tests + Xcode-run integration on Simulator and physical iPhone.
+- **Mobile (Stages 8–9):** Flutter widget/unit tests + Android Studio-run integration on Emulator and physical Android device.
 - A phase is **not** complete until its tests pass (PRD §25 workflow rule 9).
 
 ### 2.5 Database safety & environments
@@ -92,7 +92,7 @@ Groups (Administrator, Business Owner/Manager, Staff, Customer — PRD §13) →
 - **Objective:** Freeze the design basis so later stages implement an approved contract, not interpretations.
 - **Scope:** This plan + `API_SPECIFICATION.md`; resolve §12 decisions; confirm Enterprise-independence and module name/deps (core: `base, contacts, calendar, resource, mail, portal`; `website` optional — PRD §3.2).
 - **Dependencies:** PRD (complete), Step-1 audit findings.
-- **Tasks:** review API_SPEC proposals (§12); decide mobile auth parameters; confirm business-isolation model (shared DB + record rules vs per-business DB — PRD §12 leaves this open); confirm iOS-first scope.
+- **Tasks:** review API_SPEC proposals (§12); decide mobile auth parameters; confirm business-isolation model (shared DB + record rules vs per-business DB — PRD §12 leaves this open); confirm Android-first scope.
 - **Deliverables:** approved API_SPEC + this plan (decisions recorded in §12).
 - **Acceptance criteria:** every §12 decision either approved or explicitly deferred with owner; no open contradiction with PRD.
 - **Testing requirements:** none (documentation stage) — consistency checklist in §11.
@@ -196,13 +196,13 @@ work.
 
 ## 8. Stage 6 — Notifications and payment integration
 
-- **Objective:** Push delivery (APNs) + modular payments. *(PRD Internal Phases 4/6)*
-- **Scope:** `appointment.device`, `appointment.notification`, `appointment.notification.delivery` models; `appointment.device.service`, `appointment.notification.service`, `appointment.notification.delivery.service` services; device/notification controllers (register/update/deregister, list/detail/read/read-all); reminder and delivery cron jobs; booking event integration hooks (create/cancel/reschedule → notification + pending delivery within same transaction); APNs transport mock for testing. **Payment implementation is split out of Stage 6** and sequenced in §16 (stages A–F): Stage 6 covers notifications only; payment model/configuration, Pay at Business + Mark as Paid, the Razorpay spike, Razorpay integration, and payment security/migration testing are separate stages per §16. The core payment state machine + initiation/status/verify/webhook endpoints are no longer claimed as a Stage 6 deliverable and are not scheduled before their §16 stage dependencies are met.
+- **Objective:** Push delivery (FCM for Android Rollout 1; APNs deferred to the later iOS rollout) + modular payments. *(PRD Internal Phases 4/6)*
+- **Scope:** `appointment.device`, `appointment.notification`, `appointment.notification.delivery` models; `appointment.device.service`, `appointment.notification.service`, `appointment.notification.delivery.service` services; device/notification controllers (register/update/deregister, list/detail/read/read-all); reminder and delivery cron jobs; booking event integration hooks (create/cancel/reschedule → notification + pending delivery within same transaction); FCM transport mock for testing (APNs adapter deferred to the later iOS rollout). **Payment implementation is split out of Stage 6** and sequenced in §16 (stages A–F): Stage 6 covers notifications only; payment model/configuration, Pay at Business + Mark as Paid, the Razorpay spike, Razorpay integration, and payment security/migration testing are separate stages per §16. The core payment state machine + initiation/status/verify/webhook endpoints are no longer claimed as a Stage 6 deliverable and are not scheduled before their §16 stage dependencies are met.
 - **Dependencies:** Stage 5; device-token encryption key from `KNK_ABOOK_DEVICE_TOKEN_SECRET` environment variable (never `ir.config_parameter`, never committed).
-- **Tasks:** server-side device-token lifecycle (register/update/deregister per API_SPEC §6.6); notification creation with event-key deduplication; delivery record creation, claim, mark-sent/mark-failed; booking-event notification hooks; reminder cron with delivery tracking; mock APNs transport (no live provider calls).
-- **Deliverables:** device registration/update/deregister endpoints; notification list/detail/read/read-all endpoints; booking event → notification/outbox integration; reminder + delivery processing cron; APNs transport proven by automated/unit tests with mocked transport. *(Real-device APNs delivery is verified later — Stages 8–9 — once the Flutter app exists; no physical iPhone is required in this stage.)*
+- **Tasks:** server-side device-token lifecycle (register/update/deregister per API_SPEC §6.6); notification creation with event-key deduplication; delivery record creation, claim, mark-sent/mark-failed; booking-event notification hooks; reminder cron with delivery tracking; mock FCM transport (no live provider calls).
+- **Deliverables:** device registration/update/deregister endpoints; notification list/detail/read/read-all endpoints; booking event → notification/outbox integration; reminder + delivery processing cron; FCM transport proven by automated/unit tests with mocked transport. *(Real-device FCM delivery is verified later — Stages 8–9 — once the Flutter Android app exists; no physical device is required in this stage.)*
 - **Acceptance criteria:** no duplicate reminders; notification dedup by event key; delivery claim concurrency safe (one worker per delivery); push failure does not roll back booking or invalidate in-app notification; no live provider calls.
-- **Testing requirements:** HttpCase device controller tests; HttpCase notification controller tests; TransactionCase encryption round-trip/nonce-uniqueness/wrong-key/tampering tests; TransactionCase device concurrency/ownership tests; TransactionCase delivery state-machine tests; TransactionCase concurrent delivery worker claim tests; TransactionCase transactional outbox rollback/commit tests; TransactionCase reminder cron tests. Real iOS device-token registration and end-to-end APNs delivery verification are deferred to Stages 8–9, when the Flutter application exists.
+- **Testing requirements:** HttpCase device controller tests; HttpCase notification controller tests; TransactionCase encryption round-trip/nonce-uniqueness/wrong-key/tampering tests; TransactionCase device concurrency/ownership tests; TransactionCase delivery state-machine tests; TransactionCase concurrent delivery worker claim tests; TransactionCase transactional outbox rollback/commit tests; TransactionCase reminder cron tests. Real Android device-token registration and end-to-end FCM delivery verification are deferred to Stages 8–9, when the Flutter Android application exists.
 - **Completion conditions:** device+notification acceptance tests green; no live provider calls.
 
 ## 9. Stage 7 — Odoo backend testing and security verification
@@ -216,21 +216,21 @@ work.
 - **Testing requirements:** entire TransactionCase + HttpCase suites; manual security checklist execution recorded.
 - **Completion conditions:** **checkpoint review** — go/no-go for mobile connection.
 
-## 10. Stage 8 — Flutter iOS application
+## 10. Stage 8 — Flutter Android application
 
-- **Objective:** Native-feeling iPhone app for Mobile Rollout Phase 1. *(PRD Internal Phase 5)* **Planning only in this document; no Flutter files in earlier stages.**
-- **Scope:** Flutter/Dart, Material 3 custom theme + iOS-native UX (PRD §5.1), feature-based structure (PRD §16.2): splash/onboarding/auth(OTP)/home/explore/services/staff/availability/booking/payments/My Bookings/notifications/profile; secure storage (iOS Keychain); APNs registration; Xcode build/run/test on Simulator + physical iPhone; **state management decision (Riverpod vs Bloc — PRD §16.2, §12)**.
+- **Objective:** Native-feeling Android app for Mobile Rollout Phase 1 (first release). *(PRD Internal Phase 5)* **Planning only in this document; no Flutter files in earlier stages. No mobile implementation has started.**
+- **Scope:** Flutter/Dart, Material 3 custom theme + Android-native UX (PRD §5.1), feature-based structure (PRD §16.2): splash/onboarding/auth(OTP)/home/explore/services/staff/availability/booking/payments/My Bookings/notifications/profile; Android secure storage; FCM registration; Android Studio/Android SDK build/run/test on Emulator + physical Android device; **state management decision (Riverpod vs Bloc — PRD §16.2, §12)**.
 - **Dependencies:** Stage 7 go-ahead (API stable); API_SPEC contract frozen.
-- **Tasks:** implement screens/flows (PRD §5.3–5.15, §6 flow) against API_SPEC; loading/empty/error states; swipe-back/safe-area/notch handling; date/time pickers iOS-style where appropriate.
-- **Deliverables:** TestFlight-capable iOS build running against `abook20_test` API.
+- **Tasks:** implement screens/flows (PRD §5.3–5.15, §6 flow) against API_SPEC; loading/empty/error states; platform-back/safe-area handling; date/time pickers Android-style where appropriate.
+- **Deliverables:** Android build running against `abook20_test` API.
 - **Acceptance criteria:** full customer journey (register→browse→book→pay-as-required→cancel/reschedule→notifications) completable in-app; no cached-availability-as-guaranteed behaviour.
-- **Testing requirements:** Flutter unit/widget tests; Xcode UI/integration tests on Simulator + device; **real-device APNs verification begins here**: register the physical iPhone's APNs token via `POST /devices` (API_SPEC §6.1) and verify sandbox push delivery to that device.
-- **Completion conditions:** iOS app feature-complete against API_SPEC v1.
+- **Testing requirements:** Flutter unit/widget tests; Android Studio UI/integration tests on Emulator + device; **real-device FCM verification begins here**: register the physical Android device's FCM token via `POST /devices` (API_SPEC §6.1) and verify FCM push delivery to that device.
+- **Completion conditions:** Android app feature-complete against API_SPEC v1.
 
-## 11. Stage 9 — iOS–Odoo integration and end-to-end testing
+## 11. Stage 9 — Android–Odoo integration and end-to-end testing
 
 - **Objective:** Prove the connected system. *(PRD Internal Phase 6 + Phase 7 mobile part)*
-- **Scope:** end-to-end journeys (PRD §20 integration list: Odoo↔iOS sync both directions, cancel/reschedule sync, reminder→push), concurrent-booking test (two devices, same slot), payment E2E in provider test mode incl. webhook only after §16 stage E (Pay at Business E2E does not depend on Razorpay), offline/retry behaviour, timezone cases, and **end-to-end APNs delivery verification on a physical iPhone** (device-token registration §6.1 → booking/payment/reminder events → push received; token rotation §6.2 and removal on logout §6.3 also exercised here).
+- **Scope:** end-to-end journeys (PRD §20 integration list: Odoo↔Android sync both directions, cancel/reschedule sync, reminder→push), concurrent-booking test (two devices, same slot), payment E2E in provider test mode incl. webhook only after §16 stage E (Pay at Business E2E does not depend on Razorpay), offline/retry behaviour, timezone cases, and **end-to-end FCM delivery verification on a physical Android device** (device-token registration §6.1 → booking/payment/reminder events → push received; token rotation §6.2 and removal on logout §6.3 also exercised here).
 - **Dependencies:** Stages 6–8.
 - **Tasks:**scripted E2E suite; defect fix loop (fixes land in owning stage's code, retest full suite); performance smoke (availability/list endpoints under fixture load — PRD §19).
 - **Deliverables:** E2E test report; known-defect list (empty or accepted).
@@ -238,25 +238,25 @@ work.
 - **Testing requirements:** E2E + regression of Stages 4–8 suites.
 - **Completion conditions:** **checkpoint review** — release decision for Stage 10.
 
-## 12. Stage 10 — Production readiness and iOS release
+## 12. Stage 10 — Production readiness and Android release
 
 - **Objective:** Ship Mobile Rollout Phase 1. *(PRD Internal Phase 7 deliverable)*
 - **Scope:** production environment (separate DB/host — §2.5), HTTPS/TLS, backups, config (no secrets in code), App Store submission (Apple Developer Program, signing, privacy nutrition labels, review), Razorpay live-mode cutover only after §16 stage E/F are complete and the §16 stage D spike has passed (each business uses its own Razorpay merchant credentials — no shared platform settlement), monitoring/logging, support/rollback runbook.
 - **Dependencies:** Stage 9 checkpoint go.
 - **Tasks:** prod provisioning; data-migration plan (fresh prod vs `abook20_test` is disposable — production starts clean unless a seed/migration is approved); release checklist (PRD §22 verbatim); staged rollout plan.
-- **Deliverables:** production Odoo + released iOS MVP; operational runbook.
+- **Deliverables:** production Odoo + released Android MVP; operational runbook.
 - **Acceptance criteria:** PRD §22 checklist fully ticked on production-like environment; rollback tested.
 - **Testing requirements:** prod-config smoke tests; upgrade test from release candidate.
-- **Completion conditions:** iOS release live/approved; **checkpoint review** before any Android work.
+- **Completion conditions:** Android release live/approved; **checkpoint review** before any iOS work.
 
-## 13. Stage 11 — Android future rollout (Mobile Rollout Phase 2)
+## 13. Stage 11 — iOS future rollout (later rollout)
 
-- **Objective:** Android app **after** iOS release. Future scope only — not current implementation.
-- **Scope:** Flutter Android target reusing the same platform-agnostic codebase/API; FCM transport added behind the platform-independent notification layer (API_SPEC §6); Android secure storage; Play Store release process.
-- **Dependencies:** Stage 10 complete; explicit instruction to start (Android is postponed per PRD §21 until then).
-- **Tasks/Deliverables/Acceptance:** mirror Stage 8–10 for Android/FCM/Play; acceptance = same PRD §22 journeys on Android with zero backend/API changes required.
-- **Testing requirements:** Android device matrix + FCM delivery verification.
-- **Completion conditions:** Android release approved as its own checkpoint.
+- **Objective:** iOS app **after** Android release. Future scope only — not current implementation.
+- **Scope:** Flutter iOS target reusing the same shared Flutter codebase and platform-agnostic API; APNs transport added behind the platform-independent notification layer (API_SPEC §6); iOS secure storage (Keychain); App Store release process. Subject to separate planning and approval.
+- **Dependencies:** Stage 10 complete; explicit instruction to start (iOS is postponed per PRD §21 until then).
+- **Tasks/Deliverables/Acceptance:** mirror Stage 8–10 for iOS/APNs/App Store; acceptance = same PRD §22 journeys on iOS with zero backend/API changes required.
+- **Testing requirements:** iOS device matrix + APNs delivery verification (Xcode required at that stage).
+- **Completion conditions:** iOS release approved as its own checkpoint.
 
 ---
 
@@ -265,8 +265,8 @@ work.
 Checked against PRD before finalizing this plan:
 
 - ✅ API endpoints cover all mobile workflows (auth/OTP, browse, availability, booking lifecycle, notifications/devices, payments incl. webhook) — API_SPEC §§3–7 trace PRD §§5–10.
-- ✅ Every PRD §21 internal phase appears in Stages 2–10; Mobile Rollout 1 (iOS) = Stages 8–10, Rollout 2 (Android) = Stage 11 only.
-- ✅ Payment/notification architecture identical in both documents: platform-independent notification logic, APNs now/FCM later. Payment architecture is now the FINAL policy in PRD §9 / API_SPEC §7 and the §16 stage sequence (two options only; Razorpay Option A without `payment_razorpay`; native `payment.transaction` for online only; Pay at Business with no transaction/collection ledger; independent booking/payment status; 10-minute configurable hold; server-side verification, per-business isolation).
+- ✅ Every PRD §21 internal phase appears in Stages 2–10; Mobile Rollout 1 (Android) = Stages 8–10, later iOS rollout = Stage 11 only.
+- ✅ Payment/notification architecture identical in both documents: platform-independent notification logic, FCM now (Android)/APNs later (iOS). Payment architecture is now the FINAL policy in PRD §9 / API_SPEC §7 and the §16 stage sequence (two options only; Razorpay Option A without `payment_razorpay`; native `payment.transaction` for online only; Pay at Business with no transaction/collection ledger; independent booking/payment status; 10-minute configurable hold; server-side verification, per-business isolation).
 - ✅ Core module has **no Enterprise dependency** (deps §2.1); optional integrations separate (PRD §3.2 pattern); `website` optional.
 - ✅ Database isolation (`abook20_test`, own process) and untouched existing DBs/instance stated (§2.5).
 - ✅ Unresolved decisions are listed, not silently resolved by editing the PRD (§15 below). PRD itself untouched in Step 2.
@@ -331,7 +331,7 @@ The core payment contract is frozen in PRD §§4, 7, 9 and API_SPEC §§4–5, 7
 
 ### WP2-E-5 Step 2 — Final Payment API contract freeze (contract frozen; Gate 2 APPROVED; implementation not authorized)
 
-Documentation-only contract freeze completed (including the Step 2A correction pass): `docs/API_SPECIFICATION.md` contains the frozen approved contract for the exact payment API — route inventory and decisions (§7.0), `POST /payments/initiate` (§7.1), single `GET /payments/{payment_reference}` status read (§7.2), Payment DTO (§7.3), `POST /payments/verify` (§7.4), provider webhook `POST /payments/webhook/appointment_razorpay/{route_token}` (§7.5), Booking DTO (§5.10), consolidated error mapping (§1.6) and iOS contract behavior (§7.9). The frozen contract uses the consistent `reconciliation_required` field in Booking and Payment DTOs; a stable `payment_reference` lifecycle that never silently overwrites/rebinds an existing intent reference after cancellation, late payment or reconciliation and preserves historical bindings; initiate status semantics (`201` durable intent + bound provider order, `202` durable non-terminal states including `provider_request_in_progress`/`outcome_unknown`, `200` replay/current terminal state, `409 IDEMPOTENCY_IN_PROGRESS` only when existing operation state cannot safely be returned); verification semantics (`422 PAYMENT_NOT_VERIFIABLE` for invalid/inconsistent/incomplete/unverifiable provider evidence, `200 Payment DTO payment_status: failed` for authoritative provider-confirmed failure) with explicit contract test expectations; and webhook malformed-event distinction (`400` invalid signature/unknown route with no raw-body persistence, valid signature + malformed/unmatched event durably quarantined/recorded before `200`, `503` when durable storage is unavailable/capacity exhausted). The redundant booking payment-history endpoint is removed; Mark as Paid and manual reconciliation remain internal-only; no refund/Pay-at-Business collection endpoints exist.
+Documentation-only contract freeze completed (including the Step 2A correction pass): `docs/API_SPECIFICATION.md` contains the frozen approved contract for the exact payment API — route inventory and decisions (§7.0), `POST /payments/initiate` (§7.1), single `GET /payments/{payment_reference}` status read (§7.2), Payment DTO (§7.3), `POST /payments/verify` (§7.4), provider webhook `POST /payments/webhook/appointment_razorpay/{route_token}` (§7.5), Booking DTO (§5.10), consolidated error mapping (§1.6) and mobile-client contract behavior (§7.9). The frozen contract uses the consistent `reconciliation_required` field in Booking and Payment DTOs; a stable `payment_reference` lifecycle that never silently overwrites/rebinds an existing intent reference after cancellation, late payment or reconciliation and preserves historical bindings; initiate status semantics (`201` durable intent + bound provider order, `202` durable non-terminal states including `provider_request_in_progress`/`outcome_unknown`, `200` replay/current terminal state, `409 IDEMPOTENCY_IN_PROGRESS` only when existing operation state cannot safely be returned); verification semantics (`422 PAYMENT_NOT_VERIFIABLE` for invalid/inconsistent/incomplete/unverifiable provider evidence, `200 Payment DTO payment_status: failed` for authoritative provider-confirmed failure) with explicit contract test expectations; and webhook malformed-event distinction (`400` invalid signature/unknown route with no raw-body persistence, valid signature + malformed/unmatched event durably quarantined/recorded before `200`, `503` when durable storage is unavailable/capacity exhausted). The redundant booking payment-history endpoint is removed; Mark as Paid and manual reconciliation remain internal-only; no refund/Pay-at-Business collection endpoints exist.
 
 **Dependencies and gates:** Gate 2 (API/contract approval): **APPROVED** per explicit Product Owner engagement record (frozen contract; not re-requested). Gate 3 (technical verification with evidence): **PASS** — combined M0 + E5 governance acceptance recorded 2026-12-18 (evidence acceptance only; E5 documentation reconciliation executed 2026-12-18); provider runtime items remain E7-B post-Gate-4 verification (E7-A official-documentation review complete 2026-12-18; E7-B not started), and Group D conditions are deliberately not invented in the contract. Gate 4 (implementation authorization): **NOT GRANTED**. Implementation dependencies: Group B shared model/configuration/security; passing Group D evidence; approved Gate 2 contract; verified provider assumptions; separate Group E authorization (including any package/credential/runtime-test authorization). Contract text must not be silently changed during implementation; any change re-enters review.
 
@@ -354,6 +354,6 @@ Documentation-only contract freeze completed (including the Step 2A correction p
 - Groups D/E use provider test mode only; no live Razorpay calls in development/testing; any runtime verification requires separate written authorization and credentials policy.
 - Group B preserves all legacy advance fields, historical `partially_paid`/`refunded` values and existing hold data and behavior (PRD §9.9). No guessed backfills, historical status reclassification or dropped columns.
 
-**Next work plan (ordered, minimal):** (1) close source-level technical verification gaps (read-only: native payment paths, locking, outbox/isolation, provider assumptions/guards) — source-level verification report complete, findings remain to be cleared; (2) prepare exact test cases for native Odoo transaction paths, webhook/idempotency/concurrency, using the Step 2 contract; (3) perform approved isolated runtime verification only after separate authorization (including provider webhook header/signature/event-schema/retry/rotation checks); (4) obtain governance acceptance of the M0 evidence package and E5 documentation reconciliation executed 2026-12-18 (Gate 2 already **APPROVED**; do not re-request); (5) request separate Gate 4 implementation authorization; (6) complete backend payment integration and API before mobile work. Do not begin mobile-specific implementation without notifying the Product Owner first (Xcode will be installed before iOS stage).
+**Next work plan (ordered, minimal):** (1) close source-level technical verification gaps (read-only: native payment paths, locking, outbox/isolation, provider assumptions/guards) — source-level verification report complete, findings remain to be cleared; (2) prepare exact test cases for native Odoo transaction paths, webhook/idempotency/concurrency, using the Step 2 contract; (3) perform approved isolated runtime verification only after separate authorization (including provider webhook header/signature/event-schema/retry/rotation checks); (4) obtain governance acceptance of the M0 evidence package and E5 documentation reconciliation executed 2026-12-18 (Gate 2 already **APPROVED**; do not re-request); (5) request separate Gate 4 implementation authorization; (6) complete backend payment integration and API before mobile work. Do not begin mobile-specific implementation without notifying the Product Owner first (Android Studio/Android SDK will be installed before the Android stage; Xcode only before a later iOS stage).
 
 *End of plan. No Group E implementation starts until Group D passes, API/contract approval is granted, technical verification evidence is accepted and separate implementation authorization is issued.*

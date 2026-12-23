@@ -9,6 +9,7 @@
 - **Initial review (historical):** Decision register prepared as read-only input; D1–D20 were **PENDING** at that time; no file changes were made. Current status: D1–D20 **APPROVED**; see the current gate table in §1 below.
 - **Decision closure and documentation reconciliation:** Product Owner delegated the pending MVP decisions. D1–D20 are recorded as **APPROVED** and reconciled into `docs/PRD.md`, `docs/API_SPECIFICATION.md`, and `docs/DEVELOPMENT_PLAN.md`. This canonical document preserves the prior register structure; no separate decision file previously existed in the repository.
 - **2026-12-18 — Combined M0 + E5 governance acceptance (Gate 3):** The Product Owner accepts `WP2-E-5_M0_GATE_3_EVIDENCE_CLOSURE_PACKAGE.md` together with `WP2-E-5_E5_DOCUMENTATION_RECONCILIATION_AND_GATE_3_REASSESSMENT.md` as the formal Gate 3 evidence baseline. This acceptance covers the M0 architecture/native-lifecycle guard design, security/sandbox/credential/execution policies, E7-A official Razorpay documentation review, D1–D20 frozen decisions, E5 documentation reconciliation, and combined Gate 3 traceability. It is acceptance of documented evidence only — **not** a claim that payment implementation, provider integration, or runtime verification is complete, and **not** Gate 4 authorization. Recorded in `WP2-E-5_M0_E5_COMBINED_GOVERNANCE_ACCEPTANCE_AND_GATE_3_FINAL_VERDICT.md`. Gate 3 is therefore **PASS**; Gate 4 remains **NOT GRANTED**.
+- **2026-12-18 — Gate 4 conditional implementation approval:** The Product Owner approves Gate 4 with conditions per `WP2-E-5_GATE_4_IMPLEMENTATION_AUTHORIZATION_PACKAGE.md`. This authorizes M2–M5 local implementation and mocked-provider development/testing within the bounded scope defined in that package. Gate 4 is **APPROVED WITH CONDITIONS**. E7-B Razorpay test-mode verification and all database operations remain separately unauthorized and require explicit written approval. No Git commits or pushes are authorized.
 
 ---
 
@@ -19,7 +20,7 @@
 | 1. Product Owner decision approval | **APPROVED — D1–D20** | Product policy/security decisions recorded in this document. Does not approve API wording, technical evidence, or implementation. |
 | 2. API/contract approval | **APPROVED** | Approved by explicit Product Owner approval recorded earlier in the engagement record; exact DTO fields, error-code names, envelopes, and contract wording are frozen in `docs/API_SPECIFICATION.md`. This does not grant Gate 4 implementation authorization. |
 | 3. Technical verification with evidence | **PASS** | Product Owner governance acceptance of the combined M0 + E5 evidence baseline recorded 2026-12-18 (see revision history above and `WP2-E-5_M0_E5_COMBINED_GOVERNANCE_ACCEPTANCE_AND_GATE_3_FINAL_VERDICT.md`); E5 documentation reconciliation executed 2026-12-18. This is pre-implementation evidence acceptance only. Provider test-mode runtime behavior remains E7-B post-Gate-4 verification. |
-| 4. Explicit implementation authorization | **NOT GRANTED** | No authorization for source-code changes, migrations, packages, provider calls, credentials, runtime tests, integrations, Git commits, or pushes. See the Gate 4 readiness checklist in §7 of the M0 evidence package. |
+| 4. Explicit implementation authorization | **APPROVED WITH CONDITIONS — IMPLEMENTATION AUTHORIZED WITH BOUNDARIES** | Authorizes M2–M5 local implementation and mocked-provider development/testing per `WP2-E-5_GATE_4_IMPLEMENTATION_AUTHORIZATION_PACKAGE.md`. E7-B Razorpay test-mode verification, database operations (migrations, module upgrades, any DB writes), and Git commits/pushes remain separately unauthorized and require explicit written approval. No provider calls, credentials, or production access. |
 
 **Rule:** approval or completion of one gate never implies any other gate.
 
@@ -58,7 +59,7 @@ These are the preserved Product Owner baseline policies; this document does not 
 
 | ID | Approved Product Owner decision | Status | Implementation / contract note |
 |---|---|---|---|
-| **D1** | Maintain four independent gates: Product Owner decisions, API/contract approval, technical verification, and implementation authorization. | **APPROVED** | No gate implies another. Gate 2 (API/contract) is **APPROVED**; Gate 3 is **PASS** (combined M0 + E5 governance acceptance recorded 2026-12-18; evidence acceptance only); Gate 4 (implementation) remains **NOT GRANTED**. |
+| **D1** | Maintain four independent gates: Product Owner decisions, API/contract approval, technical verification, and implementation authorization. | **APPROVED** | No gate implies another. Gate 2 (API/contract) is **APPROVED**; Gate 3 is **PASS** (combined M0 + E5 governance acceptance recorded 2026-12-18; evidence acceptance only); Gate 4 (implementation) is **APPROVED WITH CONDITIONS** (M2–M5 local implementation and mocked-provider testing authorized; E7-B, database operations, Git commits/pushes remain separately unauthorized). |
 | **D2** | Customers may cancel their own `pending_payment` booking whether its hold is active or expired. Cancellation reason is mandatory. Repeated cancellation is idempotent. | **APPROVED** | Payment status is not automatically changed; no automatic refund; later verified success follows D5/D6. |
 | **D3** | Rescheduling `pending_payment` bookings is prohibited in the MVP. | **APPROVED** | Preserve existing reschedule rules for confirmed/pending_confirmation only. |
 | **D4** | Verified payment success after hold expiry requires manual reconciliation. Never automatically confirm the booking, even if the slot currently appears available. | **APPROVED** | Record verified payment truth/evidence; no automatic refund. |
@@ -143,13 +144,15 @@ None of these items is passed by Product Owner decision approval. The tracker wo
 - Group D conditions remain unresolved; the spike has not passed.
 - Provider receipt idempotency, order lookup/zero-result proof, and payment-ID uniqueness scope remain UNVERIFIED; design must fail closed (`outcome_unknown`, no automatic second order, immutable local binding).
 - Native Odoo payment paths, B1 locking order, durable outbox recovery, webhook routing/secret handling, and reconciliation guards remain unverified and unimplemented.
-- API/contract approval (Gate 2) is **APPROVED** and exact DTO fields, envelopes, and stable error-code names are frozen in `docs/API_SPECIFICATION.md`; implementing that contract still requires Gate 4, which is **NOT GRANTED**.
-- Explicit implementation authorization is not granted.
+- API/contract approval (Gate 2) is **APPROVED** and exact DTO fields, envelopes, and stable error-code names are frozen in `docs/API_SPECIFICATION.md`; implementing that contract now has Gate 4 **APPROVED WITH CONDITIONS** for local implementation and mocked-provider testing.
+- Explicit implementation authorization is **APPROVED WITH CONDITIONS** per `WP2-E-5_GATE_4_IMPLEMENTATION_AUTHORIZATION_PACKAGE.md`. Scope: M2–M5 local implementation and mocked-provider testing only. E7-B, database operations, and Git operations remain separately unauthorized.
 
 ### 6.2 Runtime verification required
 
-- All items in §5, including isolated provider test-mode verification only after separate written authorization and credentials policy.
+- All items in §5, including isolated provider test-mode verification (E7-B) only after separate written authorization and credentials policy.
 - Source-level gap closure and test-case preparation must precede runtime verification.
+- E7-B requires separate explicit Product Owner authorization covering credentials, provider calls, test account/environment, and permitted operations.
+- Database operations (migrations, module upgrades, any DB writes) require separate explicit Product Owner authorization before execution.
 
 ### 6.3 Deferred non-MVP enhancements
 
@@ -161,13 +164,59 @@ None of these items is passed by Product Owner decision approval. The tracker wo
 
 1. **Close source-level technical verification gaps:** inspect and record native Odoo payment paths, locking order, outbox/isolation design, provider lookup/idempotency assumptions, and guard requirements. No runtime/provider calls.
 2. **Prepare exact test cases:** native `payment.transaction` paths, webhook signature/retry/rotation/quarantine, API/payment idempotency, concurrency/locking, crash recovery, business/account/environment isolation, and reconciliation.
-3. **Perform isolated runtime verification only after separate authorization:** provider test mode only; no live calls or production database writes.
-4. ~~**Finalize and approve the API contract**~~ — **done:** Gate 2 is **APPROVED** (explicit Product Owner approval in the engagement record); exact DTOs, error codes, envelopes, idempotency responses, and webhook semantics are frozen in `docs/API_SPECIFICATION.md` and are not re-requested. Combined M0 + E5 governance acceptance is recorded 2026-12-18 (Gate 3 **PASS**; evidence acceptance only); the remaining governance action is separate Gate 4 implementation authorization, which is **NOT GRANTED**.
-5. **Request separate Group E implementation authorization:** written scope covering code, migrations, packages, tests, credentials, and Git operations.
-6. **Complete backend payment integration and API before mobile work:** do not begin mobile-specific implementation without notifying the Product Owner first.
+3. **Begin M2–M5 local implementation and mocked-provider testing** per Gate 4 conditional approval (`WP2-E-5_GATE_4_IMPLEMENTATION_AUTHORIZATION_PACKAGE.md`):
+   - M2: configuration, provider implementation, credential architecture and business isolation.
+   - M3: durable payment intent, immutable binding, API foundations and mocked-provider behavior.
+   - M4: webhook implementation, outbox, quarantine, native Odoo lifecycle guards and controlled payment-truth transition.
+   - M5: reconciliation, late/cancelled payment handling, audit and final local implementation evidence.
+4. **Preserve all safety boundaries:**
+   - No Razorpay dashboard access, Test Mode credentials, or real API calls (E7-B remains separately unauthorized).
+   - No database writes, migrations, or module upgrades (separate explicit approval required).
+   - No Git commits, pushes, or broad staging (separate explicit approval required).
+   - Work in small logical milestones; preserve all pre-existing modified/untracked files.
+5. **Complete backend payment integration and API before mobile work:** do not begin mobile-specific implementation without notifying the Product Owner first.
 
 ---
 
 ## 8. Exact next Product Owner action
 
-Review this reconciled decision document and the updated PRD/API/Development Plan for accuracy. Gate 2 (API/contract approval) is already **APPROVED** and must not be re-requested. Combined M0 + E5 governance acceptance is recorded 2026-12-18 (Gate 3 **PASS**; evidence acceptance only, not implementation). The next separate action is preparation of a Gate 4 authorization recommendation/package; Gate 4 remains **NOT GRANTED** — no provider calls, credentials, database operations, or implementation are authorized by Gate 3 PASS. E7-B runtime verification remains post-Gate-4 work.
+Review this reconciled decision document and the updated PRD/API/Development Plan for accuracy. Gate 2 (API/contract approval) is already **APPROVED** and must not be re-requested. Combined M0 + E5 governance acceptance is recorded 2026-12-18 (Gate 3 **PASS**; evidence acceptance only, not implementation). Gate 4 is **APPROVED WITH CONDITIONS** per `WP2-E-5_GATE_4_IMPLEMENTATION_AUTHORIZATION_PACKAGE.md`, authorizing M2–M5 local implementation and mocked-provider testing with the following mandatory conditions:
+
+### A. Razorpay E7-B remains separately unauthorized
+- No Razorpay dashboard access or configuration.
+- No Test Mode credentials.
+- No real Razorpay API calls or webhook delivery.
+- E7-B requires separate explicit written Product Owner authorization.
+- M5 may prepare E7-B test scenarios and implementation, but must not execute provider-dependent verification without that separate approval.
+- Live/production credentials and provider calls remain prohibited.
+
+### B. Database operations remain separately unauthorized
+- Migration/schema code may be authored as part of implementation.
+- Applying migrations or Odoo module upgrades/installations requires separate explicit written approval.
+- This includes `abook20_e2_base` on port 5434.
+- No database writes, upgrades, migrations, installation, or DB-backed test execution until separately approved.
+- Port 5432 and all protected databases remain prohibited.
+- Before any subsequently approved E2 operation, fresh verification of PostgreSQL PID, data directory, socket, port and database identity is mandatory.
+
+### C. Git operations require separate approval
+- Work must preserve all pre-existing modified and untracked files.
+- No broad staging.
+- No `git add .` or `git add -A`.
+- No commits, pushes, resets, rebases, merges, stashes, cleanup or branch changes without separate explicit Product Owner approval.
+- Implementation should be divided into small logical milestones and reviewed before checkpoint commits.
+
+### D. Frozen decisions remain unchanged
+- D1–D20 remain frozen.
+- No partial payments, advances, refunds, shared platform merchant accounts or stock `payment_razorpay` dependency.
+- No automatic confirmation after expired holds.
+- No automatic reopening of cancelled bookings after late payment.
+- Payment truth and booking confirmation must remain separate.
+
+### E. Existing safety and regression requirements
+- Existing Mark as Paid behavior remains restricted to `pay_at_business`.
+- Existing regression suite must remain green; baseline must be freshly verified before implementation.
+- All 19 native Odoo lifecycle guard paths require evidence.
+- Full regression, security, concurrency, webhook recovery and reconciliation evidence must be delivered before final acceptance.
+- Gate 4 approval does not mean M2, M3, M4 or M5 are completed or passed.
+
+The next separate governance actions are: (1) separate explicit approval for E7-B Razorpay test-mode verification when M5 preparation is complete; (2) separate explicit approval for database operations when migration code is ready; (3) separate explicit approval for Git commits/pushes at implementation checkpoints.

@@ -2,7 +2,7 @@
 
 > **Status:** v1 contract derived from `docs/PRD.md` (authoritative; PRD §10, §8, §9, §11–13, §17–19). Core payment policy (§§4–5) was frozen in WP2-E-5-E3 under PRD §9. Group E product/security decisions D1–D20 are approved in `docs/WP2-E-5_GROUP_E_PRODUCT_OWNER_DECISION_DOCUMENT.md` and reconciled here. **WP2-E-5 Step 2 payment API contract text is frozen in §7 (with booking DTOs in §5.10 and error matrix in §1.6): exact routes, request/response DTOs, stable error-code names, idempotency, failure/ambiguous outcomes and webhook behavior are specified.** Gate 2 (API/contract approval): **APPROVED** per explicit Product Owner engagement record; the frozen contract text is approved. Gate 3 (technical verification with evidence): **PASS** (Product Owner governance acceptance 2026-12-18 of combined M0 + E5 evidence baseline; E5 reconciliation executed 2026-12-18). Gate 4 (implementation authorization): **NOT GRANTED**. Group D historical status remains **EXECUTED READ-ONLY — READY WITH CONDITIONS — NOT PASSED**; provider runtime guarantees remain subject to E7-B authorized test-mode verification (E7-A official-documentation review complete 2026-12-18; E7-B not started).
 > Values marked **“PROPOSAL — approval required”** are technical defaults *not* stated in the PRD and must be approved before implementation. Everything else traces to the PRD section noted. Payment contract items explicitly frozen in §7 are no longer proposals; Gate 2 (API/contract approval) for that frozen text is **APPROVED**, while Gate 4 implementation authorization remains **NOT GRANTED**.
-> Owner: Odoo 20 custom module `knk_appointment_booking`. Mobile client: Flutter (iOS first release; Android future rollout). Odoo is the single source of truth.
+> Owner: Odoo 20 custom module `knk_appointment_booking`. Mobile client: Flutter (Android first release; iOS later rollout). Odoo is the single source of truth.
 
 ---
 
@@ -562,25 +562,25 @@ The booking create response, `GET /bookings` items, `GET /bookings/{booking_id}`
 
 ## 6. Notifications and device registration
 
-Notification **business logic is platform-independent** (PRD §8.2, clarified Step 2 review): types, templates/content, scheduling/reminders, delivery-status tracking and retries live above the delivery layer. Delivery transports: **APNs (iOS, Mobile Rollout Phase 1)** and **FCM (Android, Mobile Rollout Phase 2, future)**. APNs/FCM payload formats are transport details and must not leak into booking/notification rules. Email + in-app notifications exist independently of push (PRD §8.2).
+Notification **business logic is platform-independent** (PRD §8.2, clarified Step 2 review): types, templates/content, scheduling/reminders, delivery-status tracking and retries live above the delivery layer. Delivery transports: **FCM (Android, Mobile Rollout Phase 1)** and **APNs (iOS, later rollout, future)**. APNs/FCM payload formats are transport details and must not leak into booking/notification rules. Email + in-app notifications exist independently of push (PRD §8.2).
 
 ### 6.1 `POST /devices` — Register device token
 
 - **Auth:** Customer. **Body:**
 
 ```json
-{ "platform": "ios", "device_token": "<apns-token>", "device_name": "iPhone 15", "app_version": "1.0.0" }
+{ "platform": "android", "device_token": "<fcm-token>", "device_name": "Android Phone", "app_version": "1.0.0" }
 ```
 
-`platform` ∈ `ios` (Phase 1) — `android` accepted only when Mobile Rollout Phase 2 ships (**PROPOSAL:** reject unknown platforms with `422` until then).
-- **Response (201):** `{ "data": { "device_id": 7, "platform": "ios" }, "meta": { "request_id": "<opaque-request-id>" } }`.
+`platform` ∈ `android` (Mobile Rollout Phase 1) — `ios` accepted only when the later iOS rollout ships (**PROPOSAL:** reject unknown platforms with `422` until then).
+- **Response (201):** `{ "data": { "device_id": 7, "platform": "android" }, "meta": { "request_id": "<opaque-request-id>" } }`.
 - **Errors:** `401 INVALID_ACCESS_TOKEN`, `409 DEVICE_TOKEN_CONFLICT` (token already registered to another customer; ownership is never transferred), `422 VALIDATION_ERROR`, `500 INTERNAL_ERROR` (encryption not configured — fail closed, §6.6).
 - **Business rules:** One token per device record; re-registering the same token for the same customer updates the record (no duplicates). Token stored server-side only for delivery; never logged in plaintext (§8).
 
 ### 6.2 `PUT /devices/{device_id}` — Update device token / metadata
 
 - **Auth:** Customer (own device). **Body:** any of `{ "device_token", "device_name", "app_version", "platform" }`.
-- **Use when:** APNs token rotates. Response: updated device record. **Errors:** `404 NOT_FOUND` (not own device).
+- **Use when:** push token rotates. Response: updated device record. **Errors:** `404 NOT_FOUND` (not own device).
 
 ### 6.3 `DELETE /devices/{device_id}` — Remove device token
 
@@ -628,7 +628,7 @@ Notification **business logic is platform-independent** (PRD §8.2, clarified St
 
 **Reminder cron.** Runs on a bounded interval; creates reminder notifications (24h/2h/30min before appointment) for confirmed/pending bookings only. Cancelled, rejected, no-show, and other terminal bookings are excluded. Deduplicated by event key. Never modifies booking lifecycle state.
 
-**APNs / FCM boundary.** Phase 1 = iOS (APNs). Android/FCM = Phase 2 (future). The notification business logic is platform-independent; APNs/FCM are transport details handled by a thin adapter layer behind the delivery service. No live provider calls in this stage; APNs credentials come from environment configuration only when a future approved integration stage begins.
+**FCM / APNs boundary.** Phase 1 = Android (FCM). iOS/APNs = later rollout (future, when the iOS phase is approved). The notification business logic is platform-independent; FCM/APNs are transport details handled by a thin adapter layer behind the delivery service. No live provider calls in this stage; push credentials come from environment configuration only when a future approved integration stage begins.
 
 ---
 
@@ -841,7 +841,7 @@ Automatic refunds and refund workflows are **removed from the active MVP** (PRD 
 - **Evidence:** every action requires append-only audit evidence including resolver identity/role, timestamp, disposition, rationale, verified provider event/order/payment identifiers, exact amount/currency, business/account/environment and evidence reference/hash; never store secrets or raw credentials.
 - **Outcomes:** late/cancelled-booking verified payments preserve payment truth against the original booking; booking remains cancelled/not auto-confirmed. No automatic refund, reopening, slot reclamation or rebinding. Dispositions and exact UI/permission implementation remain subject to technical verification and implementation authorization.
 
-### 7.9 Mobile client behavior contract (iOS; contract only — no app design/implementation)
+### 7.9 Mobile client behavior contract (Android-first; contract only — no app design/implementation)
 
 The server is authoritative for booking status, payment status, amount, currency, hold expiry, eligibility and reconciliation. The client must never compute authoritative amounts/status or treat a provider SDK return/callback as proof of payment.
 
@@ -870,7 +870,7 @@ The server is authoritative for booking status, payment status, amount, currency
 
 ### 8.2 Token handling
 
-- Access tokens: opaque, random, ≥128-bit entropy, stored **hashed** server-side, transmitted only over TLS, kept in iOS Keychain on device; never in logs, URLs, or analytics (PRD §17.16). Refresh tokens: opaque signed generation tokens tied to a `(session_key, generation)` pair; only the hash is stored server-side. Rotation + reuse-revocation (§3.3); logout revokes (§3.4).
+- Access tokens: opaque, random, ≥128-bit entropy, stored **hashed** server-side, transmitted only over TLS, kept in Android secure storage on device (iOS Keychain in the later iOS rollout); never in logs, URLs, or analytics (PRD §17.16). Refresh tokens: opaque signed generation tokens tied to a `(session_key, generation)` pair; only the hash is stored server-side. Rotation + reuse-revocation (§3.3); logout revokes (§3.4).
 - No tokens/keys embedded in the Flutter app (PRD §17.13); provider secrets server-side only.
 
 ### 8.3 OTP brute-force prevention & rate limiting
@@ -894,7 +894,7 @@ The server is authoritative for booking status, payment status, amount, currency
 ### 8.6 Transport & platform
 
 - HTTPS mandatory in production (PRD §17.1); `proxy_mode`/TLS termination is a deployment concern (Development Plan Stage 10), not an API change.
-- iOS Phase 1 / Android future is a client transport concern only: APNs vs FCM device tokens (§6) — API business logic stays platform-independent (PRD §8.2/§21).
+- Android first release / iOS later rollout is a client transport concern only: FCM vs APNs device tokens (§6) — API business logic stays platform-independent (PRD §8.2/§21).
 
 ### 8.7 Refresh-token signing keys (WP2-D-B)
 
