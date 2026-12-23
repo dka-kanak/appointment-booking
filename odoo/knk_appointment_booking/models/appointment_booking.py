@@ -72,6 +72,7 @@ class AppointmentBooking(models.Model):
     _ATOMIC_WRITE_TOKEN = object()
     _LIFECYCLE_WRITE_TOKEN = object()
     _MARK_AS_PAID_TOKEN = object()
+    _ONLINE_PAYMENT_TOKEN = object()
     _PAYMENT_OPTION_VALUES = frozenset({'online', 'pay_at_business'})
     _PAYMENT_HOLD_DEFAULT_MINUTES = 10
     _PAYMENT_HOLD_MIN_MINUTES = 1
@@ -726,6 +727,98 @@ class AppointmentBooking(models.Model):
                     "The Mark as Paid audit fields are already recorded and "
                     "cannot be overwritten."))
         return super().write(vals)
+
+    def _write_online_payment_truth(self, vals, *, token=None):
+        """Write verified online-payment truth (M3 lifecycle, PRD §9.1/§9.6).
+
+        Only ``_apply_verified_online_outcome`` may call this hook with the
+        private token. Allowed writes are exactly: paid-only (late/cancelled
+        reconciliation), paid+confirmation status, or failed-only. Native
+        payment state alone never reaches here; the payment integration must
+        have completed signature + provider verification under lock first.
+        """
+        if token is not self._ONLINE_PAYMENT_TOKEN:
+            raise AccessError(_(
+                "Online payment writes are only available to the verified "
+                "payment transition."))
+        keys = set(vals)
+        allowed_combos = (
+            {'payment_status'},
+            {'payment_status', 'booking_status'},
+        )
+        if keys not in allowed_combos \
+                or vals.get('payment_status') not in {'paid', 'failed'}:
+            raise AccessError(_(
+                "The online payment transition may only record verified "
+                "paid/failed truth (and, on timely success, confirmation)."))
+        if 'booking_status' in vals and (
+                vals['payment_status'] != 'paid'
+                or vals['booking_status'] not in {'confirmed', 'pending_confirmation'}):
+            raise AccessError(_(
+                "Only a timely verified success may confirm a booking."))
+        for record in self:
+            if record.payment_option != 'online':
+                raise AccessError(_(
+                    "Online payment truth requires the online payment option."))
+        return super().write(vals)
+
+    def _apply_verified_online_outcome(self, outcome):
+        """Apply a *verified* provider outcome to this booking (M3).
+
+        ``outcome`` is one of ``paid_confirm`` (timely success on an active
+        hold: marks paid and confirms per business confirmation mode),
+        ``paid_reconcile`` (late/cancelled success: marks paid only, booking
+        status preserved for manual reconciliation), or ``failed``
+        (authoritative provider failure: marks failed only). The booking
+        row is locked and eligibility rechecked under the lock; repeats of
+        an already-recorded outcome are no-ops. Caller must have completed
+        signature/provider/business binding verification before calling.
+        """
+        self.ensure_one()
+        if outcome not in {'paid_confirm', 'paid_reconcile', 'failed'}:
+            raise AccessError(_("Unknown online payment outcome."))
+        self._lock_booking_row()
+        if not self.exists():
+            raise AccessError(_("Booking is unavailable."))
+        if outcome == 'paid_confirm':
+            now = fields.Datetime.to_datetime(fields.Datetime.now())
+            hold = fields.Datetime.to_datetime(self.hold_expires_at) \
+                if self.hold_expires_at else None
+            if self.booking_status != 'pending_payment' or not hold or hold <= now:
+                raise AccessError(_(
+                    "Timely confirmation requires an active pending-payment "
+                    "hold; use the reconciliation outcome instead."))
+            if self.payment_status == 'paid':
+                return True
+            if self.payment_status not in {'unpaid', 'pending'}:
+                raise AccessError(_("Booking payment state cannot be confirmed."))
+            mode = self.sudo().business_id.confirmation_mode
+            new_status = 'confirmed' if mode == 'auto' else 'pending_confirmation'
+            self._write_online_payment_truth({
+                'payment_status': 'paid', 'booking_status': new_status,
+            }, token=self._ONLINE_PAYMENT_TOKEN)
+        elif outcome == 'paid_reconcile':
+            if self.payment_status == 'paid':
+                return True
+            if self.payment_status not in {'unpaid', 'pending', 'failed'}:
+                raise AccessError(_("Booking payment state cannot be reconciled."))
+            self._write_online_payment_truth(
+                {'payment_status': 'paid'}, token=self._ONLINE_PAYMENT_TOKEN)
+        else:  # failed
+            if self.payment_status == 'failed':
+                return True
+            if self.payment_status == 'paid':
+                raise AccessError(_("A paid booking cannot be marked failed."))
+            self._write_online_payment_truth(
+                {'payment_status': 'failed'}, token=self._ONLINE_PAYMENT_TOKEN)
+        # Internal audit note only: post as sudo so a customer-session
+        # caller without mail-post rights cannot fail the (already
+        # verified) payment transition. Record/company context unchanged;
+        # message contains no payment data beyond the fixed outcome text.
+        self.sudo().message_post(
+            body=_("Online payment outcome recorded after server verification."),
+            subtype_xmlid='mail.mt_note')
+        return True
 
     # --- Mark as Paid (controlled payment transition, PRD §9.3) --------
     def _is_authorized_to_mark_as_paid(self, user=None):

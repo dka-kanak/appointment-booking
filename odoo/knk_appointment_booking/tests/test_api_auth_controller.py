@@ -18,6 +18,7 @@ from odoo.tests.common import HttpCase
 from ..services.auth_security import (
     build_refresh_token, build_refresh_token_v2, get_legacy_v1_secret,
     hash_token)
+from .otp_delivery_fixture import patch_disposable_otp_delivery
 
 T0 = datetime(2027, 1, 1, 12, 0, 0)
 MOBILE = '+919876543210'
@@ -31,6 +32,9 @@ class TestAuthController(HttpCase):
         super().setUpClass()
         cls.SessionService = cls.env['appointment.session.service']
         cls.OtpService = cls.env['appointment.otp.service']
+        cls._delivery_patcher = patch_disposable_otp_delivery(cls.OtpService)
+        cls._delivery_patcher.start()
+        cls.addClassCleanup(cls._delivery_patcher.stop)
         cls.SessionModel = cls.env['appointment.auth.session']
         cls.RefreshModel = cls.env['appointment.refresh.token']
         cls.Partner = cls.env['res.partner']

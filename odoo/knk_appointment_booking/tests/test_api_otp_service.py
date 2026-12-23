@@ -42,6 +42,7 @@ from ..services.auth_security import (
     OTP_DELIVERY_PARAM,
     is_otp_delivery_enabled,
 )
+from .otp_delivery_fixture import patch_disposable_otp_delivery
 
 
 T0 = datetime(2027, 1, 1, 12, 0, 0)
@@ -56,6 +57,9 @@ class TestAppointmentOtPService(TransactionCase):
         super().setUpClass()
         cls.Service = cls.env['appointment.otp.service']
         cls.Otp = cls.env['appointment.otp.challenge']
+        cls._delivery_patcher = patch_disposable_otp_delivery(cls.Service)
+        cls._delivery_patcher.start()
+        cls.addClassCleanup(cls._delivery_patcher.stop)
         cls.customer = cls.env['res.partner'].create({'name': 'OTP Customer'})
         cls.TOKEN = type(cls.Otp)._INTERNAL_TOKEN
         cls.env['ir.config_parameter'].sudo().set_str(AUTH_SECRET_PARAM, SECRET)
