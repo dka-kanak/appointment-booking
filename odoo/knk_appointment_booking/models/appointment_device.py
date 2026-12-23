@@ -39,6 +39,13 @@ DEVICE_TOKEN_MIN_KEY_BYTES = 32
 DEVICE_TOKEN_KEY_VERSION = 1
 DEVICE_TOKEN_NONCE_BYTES = 12
 
+#: Exact PostgreSQL index name for the global uniqueness constraint on
+#: ``appointment.device.device_token_hash`` (table ``appointment_device`` +
+#: UniqueIndex key ``device_token_hash_uniq`` via Odoo's ``full_name``).
+#: Only this exact name is mapped to the registration conflict; any other
+#: or unidentified unique violation is re-raised untouched.
+DEVICE_TOKEN_HASH_UNIQUE_INDEX = 'appointment_device_device_token_hash_uniq'
+
 
 class DeviceTokenError(Exception):
     """Device token encryption material is missing, invalid or unsafe."""
@@ -105,10 +112,25 @@ def decrypt_device_token(stored):
         return None
 
 
+def normalize_device_token(raw_token):
+    """Return the canonical, normalized form of a device push token.
+
+    A single rule (leading/trailing whitespace stripped) is applied at the
+    ONE place every hash, lock derivation and encryption depends on, so that
+    registration and rotation derive the same hash and the same advisory-lock
+    identity for equivalent input.  No other normalization is applied and no
+    case folding is performed (opaque push tokens are case-sensitive).
+    """
+    if not isinstance(raw_token, str):
+        raise ValidationError(_('The device token is invalid.'))
+    return raw_token.strip()
+
+
 def hash_device_token(raw_token):
     """Return the SHA-256 digest of a normalized device push token."""
     import hashlib
-    return hashlib.sha256(raw_token.encode('utf-8')).hexdigest()
+    normalized = normalize_device_token(raw_token)
+    return hashlib.sha256(normalized.encode('utf-8')).hexdigest()
 
 
 class AppointmentDevice(models.Model):
@@ -212,8 +234,9 @@ class AppointmentDevice(models.Model):
             raise ValidationError(_('The device platform is invalid.'))
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
 
-        token_hash = hash_device_token(raw_token)
-        encrypted = encrypt_device_token(raw_token)
+        normalized_token = normalize_device_token(raw_token)
+        token_hash = hash_device_token(normalized_token)
+        encrypted = encrypt_device_token(normalized_token)
 
         # Serialize duplicate-token registration so concurrent requests
         # cannot both insert the same token hash.
@@ -224,8 +247,14 @@ class AppointmentDevice(models.Model):
         self.env.cr.execute(
             'SELECT pg_advisory_xact_lock(%s)', [lock_key])
 
-        existing = self.search([('device_token_hash', '=', token_hash)],
-                               limit=1)
+        # Search across ALL rows: the global unique index on
+        # device_token_hash is not conditional on ``active``, so a
+        # soft-deactivated row still owns its digest. Without active_test=False
+        # a deactivated row would be missed here and the insert below would
+        # hit the unique index instead of reactivating (same customer) or
+        # failing closed (another customer).
+        existing = self.with_context(active_test=False).search(
+            [('device_token_hash', '=', token_hash)], limit=1)
         if existing:
             if existing.customer_id != customer:
                 # Same physical device registered by a different customer:
@@ -233,7 +262,7 @@ class AppointmentDevice(models.Model):
                 raise ValidationError(
                     _('This device is already registered to another customer.'))
             # Same customer re-registering: update metadata, keep the row.
-            existing._write_internal({
+            return self._create_device_write(existing, {
                 'platform': platform,
                 'encrypted_device_token': encrypted,
                 'encryption_key_version': DEVICE_TOKEN_KEY_VERSION,
@@ -243,10 +272,9 @@ class AppointmentDevice(models.Model):
                 'revoked_at': False,
                 'revoke_reason': False,
                 'last_used_at': now,
-            }, token=token)
-            return existing, False
+            }, token=token), False
 
-        device = super().create({
+        device = self._create_device_write(None, {
             'customer_id': customer.id,
             'platform': platform,
             'device_token_hash': token_hash,
@@ -257,8 +285,42 @@ class AppointmentDevice(models.Model):
             'active': True,
             'registered_at': now,
             'last_used_at': now,
-        })
+        }, token=token)
         return device, True
+
+    def _create_device_write(self, existing, values, token=None):
+        """Perform the registration write inside a savepoint backstop.
+
+        The advisory lock serializes concurrent registrations for the same
+        token hash, but a concurrent rotation (or a transaction whose snapshot
+        predates a commit) can still make the write hit the global unique
+        index.  Roll back to the savepoint and map ONLY the token-hash unique
+        index violation to the documented registration conflict
+        (``ValidationError`` -> 409 at the controller); any other or
+        unidentified unique violation re-raises untouched so it cannot be
+        misclassified.
+        """
+        import psycopg2
+        try:
+            with self.env.cr.savepoint():
+                if existing is not None:
+                    existing._write_internal(values, token=token)
+                    existing.invalidate_recordset()
+                    return existing
+                return super(AppointmentDevice, self).create(values)
+        except psycopg2.errors.UniqueViolation as exc:
+            diag = getattr(exc, 'diag', None)
+            constraint = (diag.constraint_name or '') if diag else ''
+            if constraint != DEVICE_TOKEN_HASH_UNIQUE_INDEX:
+                raise
+            if existing is not None:
+                existing.invalidate_recordset()
+            # Raise the same conflict message the service maps to the
+            # documented 409 DEVICE_TOKEN_CONFLICT so the race backstop
+            # produces identical registration-conflict behavior.
+            raise ValidationError(
+                _('This device is already registered to another customer.')
+            ) from None
 
     @api.model
     def _rotate_token(self, device, raw_token, now=None, token=None):
@@ -267,20 +329,26 @@ class AppointmentDevice(models.Model):
         Returns the new device token hash.  The old token is no longer usable
         after a successful rotation.  The caller must ensure the device
         belongs to the correct customer before calling.
+
+        Rotation preserves ``active``, ``revoked_at`` and ``revoke_reason``
+        exactly: it never reactivates a deregistered device.  Explicit
+        reactivation happens only via re-registration (_create_device).
+        Hash and ciphertext are written in one internal write within the
+        caller's transaction, so they can never diverge; any failure before
+        commit leaves the old token fully valid.
         """
         self._check_internal(token)
         device.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         if not device.exists():
             raise ValidationError(_('The device is invalid.'))
-        token_hash = hash_device_token(raw_token)
-        encrypted = encrypt_device_token(raw_token)
+        normalized_token = normalize_device_token(raw_token)
+        token_hash = hash_device_token(normalized_token)
+        encrypted = encrypt_device_token(normalized_token)
         device._write_internal({
             'device_token_hash': token_hash,
             'encrypted_device_token': encrypted,
             'encryption_key_version': DEVICE_TOKEN_KEY_VERSION,
-            'revoked_at': False,
-            'revoke_reason': False,
             'last_used_at': now,
         }, token=token)
         return token_hash

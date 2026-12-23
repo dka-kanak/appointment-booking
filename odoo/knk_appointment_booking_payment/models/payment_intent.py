@@ -12,6 +12,7 @@ auto-confirms, reopens, reclaims or rebinds.
 import hashlib
 import json
 import logging
+import uuid
 from datetime import timezone
 
 from odoo import _, api, fields, models
@@ -26,6 +27,9 @@ from ..services.payment_lifecycle import (
     new_intent_payment_available,
     replay_token_for_state,
     request_fingerprint,
+    RECONCILIATION_DISPOSITIONS,
+    RECONCILIATION_TERMINAL_DISPOSITIONS,
+    reconciliation_eligible,
     success_disposition,
     WEBHOOK_LEASE_SECONDS,
     WEBHOOK_MAX_ATTEMPTS,
@@ -169,6 +173,15 @@ class AppointmentRazorpayPaymentIntent(models.Model):
     verify_fingerprint = fields.Char(copy=False, groups=".")
     reconciliation_required = fields.Boolean(default=False, copy=False)
     failure_code = fields.Char(copy=False)
+    reconciliation_disposition = fields.Selection(
+        [(value, value.replace("_", " ").title()) for value in (
+            "record_payment_received", "keep_booking_cancelled_payment_received",
+            "retain_unresolved", "quarantine_unbound_payment",
+            "escalate_admin", "mark_unresolvable")],
+        copy=False, readonly=True)
+    reconciled_by_id = fields.Many2one(
+        "res.users", copy=False, readonly=True, ondelete="restrict")
+    reconciled_at = fields.Datetime(copy=False, readonly=True)
 
     _payment_reference_uniq = models.Constraint(
         "UNIQUE(payment_reference)", "Payment references must be unique.")
@@ -596,6 +609,19 @@ class AppointmentRazorpayPaymentIntent(models.Model):
             return intent, "outcome_unknown"
         return intent, ("paid_confirm" if disposition == "confirm" else "paid_reconcile")
 
+    def action_open_reconciliation(self):
+        """Open the internal reconciliation wizard for this intent (M5)."""
+        self.ensure_one()
+        return {
+            "type": "ir.actions.act_window",
+            "name": "Reconcile Payment Case",
+            "res_model": "appointment.razorpay.reconciliation.wizard",
+            "view_mode": "form",
+            "target": "new",
+            "context": {"default_intent_id": self.id,
+                        "default_idempotency_key": uuid.uuid4().hex},
+        }
+
     # ------------------------------------------------------------- webhook
     @api.model
     def process_webhook_payload(self, route, payload):
@@ -879,3 +905,235 @@ class AppointmentRazorpayWebhookEvent(models.Model):
             if event._process_claimed_event(now=now, owner=owner):
                 processed += 1
         return processed
+
+
+class AppointmentRazorpayReconciliationAudit(models.Model):
+    """Append-only manual-reconciliation audit evidence (M5, PRD §9.6).
+
+    Records are created only by ``resolve_case`` (via ``super().create`` on
+    a sudo recordset, mirroring the credential-audit pattern); generic
+    create/write/unlink/copy are denied. No secrets are ever stored here:
+    provider identifiers, exact amount/currency and an evidence reference
+    only.
+    """
+    _name = "appointment.razorpay.reconciliation.audit"
+    _description = "Razorpay Reconciliation Audit Evidence"
+    _order = "create_date desc, id desc"
+    _check_company_auto = True
+
+    intent_id = fields.Many2one(
+        "appointment.razorpay.payment.intent", index=True,
+        ondelete="restrict", check_company=True, copy=False)
+    webhook_event_id = fields.Many2one(
+        "appointment.razorpay.webhook.event", index=True,
+        ondelete="restrict", check_company=True, copy=False)
+    booking_id = fields.Many2one(
+        "appointment.booking", index=True, ondelete="restrict",
+        check_company=True, copy=False)
+    business_id = fields.Many2one(
+        "appointment.business", required=True, index=True,
+        ondelete="restrict", check_company=True, copy=False)
+    company_id = fields.Many2one(
+        "res.company", related="business_id.company_id", store=True,
+        readonly=True, index=True, copy=False)
+    provider_id = fields.Many2one(
+        "payment.provider", required=True, index=True,
+        ondelete="restrict", check_company=True, copy=False)
+    disposition = fields.Selection(
+        [(value, value.replace("_", " ").title()) for value in RECONCILIATION_DISPOSITIONS],
+        required=True, readonly=True, index=True, copy=False)
+    rationale = fields.Text(required=True, readonly=True, copy=False)
+    resolver_id = fields.Many2one(
+        "res.users", required=True, readonly=True, ondelete="restrict", copy=False)
+    resolver_role = fields.Selection(
+        [("admin", "System Administrator"), ("manager", "Business Manager")],
+        required=True, readonly=True, copy=False)
+    amount = fields.Monetary(required=True, readonly=True, copy=False,
+                             currency_field="currency_id")
+    currency_id = fields.Many2one(
+        "res.currency", required=True, readonly=True, ondelete="restrict", copy=False)
+    provider_order_id = fields.Char(readonly=True, copy=False)
+    provider_payment_id = fields.Char(readonly=True, copy=False)
+    environment = fields.Selection(
+        [("test", "Test"), ("live", "Live")], required=True, readonly=True, copy=False)
+    evidence_reference = fields.Char(required=True, readonly=True, copy=False)
+    idempotency_key = fields.Char(required=True, readonly=True, copy=False)
+
+    _one_subject = models.Constraint(
+        "CHECK((intent_id IS NOT NULL AND webhook_event_id IS NULL) OR "
+        "(intent_id IS NULL AND webhook_event_id IS NOT NULL))",
+        "A reconciliation audit must identify exactly one intent or webhook event.")
+    _intent_key_uniq = models.UniqueIndex(
+        "(intent_id, idempotency_key) WHERE intent_id IS NOT NULL",
+        "A reconciliation idempotency key may be used only once per intent.")
+    _event_key_uniq = models.UniqueIndex(
+        "(webhook_event_id, idempotency_key) WHERE webhook_event_id IS NOT NULL",
+        "A reconciliation idempotency key may be used only once per webhook event.")
+
+    @api.constrains("intent_id", "webhook_event_id", "business_id", "provider_id")
+    def _check_subject_scope(self):
+        for audit in self:
+            subject = audit.intent_id or audit.webhook_event_id
+            if not subject or audit.business_id != subject.business_id \
+                    or audit.provider_id != subject.provider_id:
+                raise ValidationError(_("Reconciliation audit scope is invalid."))
+
+    @api.model_create_multi
+    def create(self, vals_list):
+        if vals_list:
+            raise AccessError(_("Reconciliation audit records are service-managed."))
+        return super().create(vals_list)
+
+    def write(self, vals):
+        if vals:
+            raise AccessError(_("Reconciliation audit records are append-only."))
+        return super().write(vals)
+
+    def unlink(self):
+        if self:
+            raise UserError(_("Reconciliation audit history cannot be deleted."))
+        return super().unlink()
+
+    def copy_data(self, default=None):
+        raise UserError(_("Reconciliation audit records cannot be copied."))
+
+    @api.model
+    def resolve_case(self, *, intent=None, webhook_event=None, disposition,
+                     rationale, idempotency_key, evidence_reference):
+        """Resolve one reconciliation case atomically with audit evidence.
+
+        Authorization is enforced here (not only in views): System
+        Administrators may act on any business; assigned Business
+        Managers only on their own business; Staff/Portal/public callers
+        are denied. Locks follow staff -> booking -> intent ->
+        transaction. The payment binding, provider order/payment IDs and
+        booking status are never mutated by resolution.
+        """
+        if bool(intent) == bool(webhook_event):
+            raise ValidationError(_("Exactly one reconciliation subject is required."))
+        if not disposition or disposition not in RECONCILIATION_DISPOSITIONS:
+            raise ValidationError(_("Reconciliation disposition is invalid."))
+        if not rationale or not str(rationale).strip():
+            raise ValidationError(_("Reconciliation rationale is required."))
+        if not idempotency_key or not str(idempotency_key).strip():
+            raise ValidationError(_("Reconciliation idempotency key is required."))
+        if not evidence_reference or not str(evidence_reference).strip():
+            raise ValidationError(_("Reconciliation evidence reference is required."))
+        subject = intent or webhook_event
+        business = subject.business_id
+        provider = subject.provider_id
+        user = self.env.user
+        is_admin = user.has_group("base.group_system")
+        is_manager = (user.has_group("knk_appointment_booking.group_appointment_manager")
+                      and user in business.manager_user_ids)
+        if not (is_admin or is_manager):
+            raise AccessError(_("You are not authorized to reconcile payments."))
+        if not is_admin:
+            business.with_env(self.env(su=False)).check_access("read")
+        Intent = self.env["appointment.razorpay.payment.intent"]
+        if intent:
+            Intent._lock_staff_booking(intent.booking_id)
+            _lock_row(self.env, intent._table, intent.id)
+            if intent.transaction_id:
+                _lock_row(self.env, "payment_transaction", intent.transaction_id.id)
+            intent.invalidate_recordset()
+            subject = intent
+        else:
+            _lock_row(self.env, webhook_event._table, webhook_event.id)
+            if webhook_event.booking_id:
+                Intent._lock_staff_booking(webhook_event.booking_id)
+            webhook_event.invalidate_recordset()
+            subject = webhook_event
+        domain = ([("intent_id", "=", subject.id)] if intent
+                  else [("webhook_event_id", "=", subject.id)])
+        existing = self.sudo().search(domain + [("idempotency_key", "=", idempotency_key)], limit=1)
+        if existing:
+            return existing
+        if intent and intent.reconciliation_disposition \
+                in RECONCILIATION_TERMINAL_DISPOSITIONS:
+            raise UserError(_("This payment case is already resolved."))
+        if not reconciliation_eligible(
+                disposition,
+                payment_status=intent.payment_status if intent else None,
+                booking_status=intent.booking_id.booking_status if intent else None,
+                failure_code=intent.failure_code if intent else None,
+                has_intent=bool(intent), has_event=bool(webhook_event),
+                event_state=webhook_event.state if webhook_event else None):
+            raise ValidationError(_("Disposition is not eligible for this case."))
+        now = fields.Datetime.now()
+        if intent:
+            values = {
+                "reconciliation_disposition": disposition,
+                "reconciled_by_id": user.id,
+                "reconciled_at": fields.Datetime.to_string(now),
+            }
+            if disposition in RECONCILIATION_TERMINAL_DISPOSITIONS:
+                values["reconciliation_required"] = False
+            intent.sudo().write(values)
+            amount = intent.amount
+            currency = intent.currency_id
+            order_id = intent.provider_order_id or False
+            payment_id = intent.provider_payment_id or False
+            booking = intent.booking_id
+            environment = intent.environment
+        else:
+            try:
+                entity = (json.loads(webhook_event.raw_body or "{}")
+                          .get("payload", {}).get("payment", {}).get("entity", {}))
+            except (ValueError, TypeError):
+                entity = {}
+            amount = (entity.get("amount") or 0) / 100.0
+            currency = self.env["res.currency"].search(
+                [("name", "=", entity.get("currency") or "")], limit=1) or business.currency_id
+            order_id = entity.get("order_id") or False
+            payment_id = entity.get("id") or False
+            booking = webhook_event.booking_id
+            environment = webhook_event.environment
+        Audit = self.sudo().with_context({})
+        created = super(AppointmentRazorpayReconciliationAudit, Audit).create({
+            "intent_id": intent.id if intent else False,
+            "webhook_event_id": webhook_event.id if webhook_event else False,
+            "booking_id": booking.id if booking else False,
+            "business_id": business.id,
+            "provider_id": provider.id,
+            "disposition": disposition,
+            "rationale": rationale,
+            "resolver_id": user.id,
+            "resolver_role": "admin" if is_admin else "manager",
+            "amount": amount or 0,
+            "currency_id": currency.id if currency else business.currency_id.id,
+            "provider_order_id": order_id,
+            "provider_payment_id": payment_id,
+            "environment": environment,
+            "evidence_reference": evidence_reference,
+            "idempotency_key": idempotency_key,
+        })
+        return created.with_env(self.env(su=False))
+
+
+class AppointmentRazorpayReconciliationWizard(models.TransientModel):
+    _name = "appointment.razorpay.reconciliation.wizard"
+    _description = "Reconcile Razorpay Payment Case"
+
+    intent_id = fields.Many2one(
+        "appointment.razorpay.payment.intent", required=True, ondelete="cascade")
+    disposition = fields.Selection(
+        [(value, value.replace("_", " ").title()) for value in RECONCILIATION_DISPOSITIONS],
+        required=True)
+    rationale = fields.Text(required=True)
+    evidence_reference = fields.Char(required=True)
+    idempotency_key = fields.Char(required=True, default=lambda self: uuid.uuid4().hex)
+
+    def action_resolve(self):
+        self.ensure_one()
+        self.env["appointment.razorpay.reconciliation.audit"].resolve_case(
+            intent=self.intent_id, disposition=self.disposition,
+            rationale=self.rationale, idempotency_key=self.idempotency_key,
+            evidence_reference=self.evidence_reference)
+        return {
+            "type": "ir.actions.act_window",
+            "res_model": "appointment.razorpay.payment.intent",
+            "res_id": self.intent_id.id,
+            "view_mode": "form",
+            "target": "current",
+        }

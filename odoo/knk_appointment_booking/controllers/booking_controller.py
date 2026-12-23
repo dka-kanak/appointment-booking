@@ -61,8 +61,10 @@ BOOKING_RESCHEDULE_FIELDS = {
 # Allowed booking list query params
 BOOKING_LIST_PARAMS = {'status_group', 'status', 'limit', 'offset'}
 
-# Booking source for API-created bookings
-BOOKING_SOURCE_API = 'website'
+# Booking source for mobile-API-created bookings: server-derived constant
+# (PRD §4.7 enum; never client-supplied — the create allow-list excludes it).
+# Phase 1 mobile client is Android; iOS derivation is future scope.
+BOOKING_SOURCE_API = 'android'
 
 
 def _reject_unknown_body_fields(body, allowed):
@@ -117,7 +119,7 @@ def _local_time_str(dt, tz_name):
     return dt_utc.astimezone(tz).strftime('%H:%M')
 
 
-def _booking_dto_from_record(booking):
+def _booking_dto_from_record(booking, include_answers=False):
     """Transform a booking record into the public Booking DTO (§5.10).
 
     Money values are decimal strings; currency is an ISO code; datetimes
@@ -134,7 +136,7 @@ def _booking_dto_from_record(booking):
         and hold_expires_at > now_naive
     )
     tz_name = booking.booking_timezone or 'UTC'
-    return {
+    dto = {
         'booking_id': booking.id,
         'booking_number': booking.name,
         'business_id': booking.business_id.id,
@@ -146,6 +148,10 @@ def _booking_dto_from_record(booking):
         'status': status,
         'payment_option': booking.payment_option or None,
         'payment_status': booking.payment_status,
+        # D-T0-11 narrow freeze: no-intent/Pay-at-Business values are
+        # null/false. Intent-backed resolution is deferred to the
+        # separately authorized future online-payment release (E7-B);
+        # values here must not be read as intent-derived.
         'payment_reference': None,
         'reconciliation_required': False,
         'total_amount': _decimal_str(booking.total_amount),
@@ -165,6 +171,13 @@ def _booking_dto_from_record(booking):
         'created_at': _utc_z(booking.create_date),
         'updated_at': _utc_z(booking.write_date),
     }
+    if include_answers:
+        dto['answers'] = [
+            {'question_id': answer.question_id.id,
+             'value': answer.get_typed_value()}
+            for answer in booking.answer_ids
+        ]
+    return dto
 
 
 def _booking_dto_from_result(result):
@@ -195,6 +208,10 @@ def _booking_dto_from_result(result):
         'status': status,
         'payment_option': result.get('payment_option') or None,
         'payment_status': result['payment_status'],
+        # D-T0-11 narrow freeze: no-intent/Pay-at-Business values are
+        # null/false. Intent-backed resolution is deferred to the
+        # separately authorized future online-payment release (E7-B);
+        # values here must not be read as intent-derived.
         'payment_reference': None,
         'reconciliation_required': False,
         'total_amount': _decimal_str(result['total_amount']),
@@ -339,7 +356,8 @@ class BookingController(http.Controller):
                                'customer_notes must be a string.',
                                http_status=422)
 
-            # Answers: accept [{question_id, value}] list or {question_id: value} dict
+            # Answers: canonical [{question_id, value}] list form only
+            # (generic typed `value` per question type; dict form rejected).
             answers_input = body.get('answers', {})
             if answers_input is None:
                 answers_input = {}
@@ -354,12 +372,13 @@ class BookingController(http.Controller):
                             'Each answer must have question_id and value.',
                             http_status=422)
                     answers[str(item['question_id'])] = item['value']
-            elif isinstance(answers_input, dict):
-                answers = answers_input
             else:
                 raise APIError('VALIDATION_ERROR',
-                               'answers must be an object or array.',
-                               http_status=422)
+                               'answers must be an array of '
+                               '{question_id, value} objects.',
+                               http_status=422,
+                               details={'fields': {'answers': 'Must be an '
+                                          'array of {question_id, value}.'}})
 
             # Idempotency-Key header is required on POST /bookings
             # (API_SPEC §1.10); validate before reaching the service.
@@ -457,12 +476,10 @@ class BookingController(http.Controller):
                                       limit=limit, offset=offset)
             total = Booking.search_count(domain)
 
-            return success_response({
-                'items': [_booking_dto_from_record(b) for b in bookings],
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-            }, request_id, status=200)
+            return success_response(
+                [_booking_dto_from_record(b) for b in bookings],
+                request_id, status=200,
+                pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net
@@ -488,8 +505,9 @@ class BookingController(http.Controller):
             BookingService = request.env['appointment.booking.service'].sudo()
             booking = BookingService._get_owned_booking(customer, booking_id)
 
-            return success_response(_booking_dto_from_record(booking),
-                                    request_id, status=200)
+            return success_response(
+                _booking_dto_from_record(booking, include_answers=True),
+                request_id, status=200)
         except BookingServiceError as exc:
             if exc.code == 'BOOKING_NOT_FOUND':
                 return error_response(exc.code, exc.message, request_id,

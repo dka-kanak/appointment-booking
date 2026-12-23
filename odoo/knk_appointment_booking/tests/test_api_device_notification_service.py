@@ -56,6 +56,33 @@ from ..services.appointment_notification_service import (
 from ..services.appointment_notification_delivery_service import (
     AppointmentNotificationDeliveryService)
 
+class _FakeDiag:
+    """Minimal psycopg2 ``exc.diag`` stand-in for unit-level mapping tests."""
+
+    def __init__(self, constraint_name):
+        self.constraint_name = constraint_name
+
+
+class _FakeUniqueViolation(psycopg2.errors.UniqueViolation):
+    """A UniqueViolation carrying a controllable ``constraint_name``.
+
+    Used ONLY to exercise the service's constraint-name mapping logic.
+    It does NOT prove real PostgreSQL diagnostic behavior.
+    """
+
+    def __init__(self, constraint_name, with_diag=True):
+        super().__init__('duplicate key value violates unique constraint')
+        self._fake_diag = _FakeDiag(constraint_name) if with_diag else None
+
+    @property
+    def diag(self):
+        return self._fake_diag
+
+
+def _make_unique_violation(constraint_name, with_diag=True):
+    return _FakeUniqueViolation(constraint_name, with_diag=with_diag)
+
+
 T0 = datetime(2027, 1, 1, 12, 0, 0)
 TEST_ENCRYPTION_SECRET = 's' * 32  # 32 bytes for AES-256-GCM
 TEST_RAW_TOKEN = 'aaaa' * 32  # fake push token, never a real secret
@@ -252,6 +279,323 @@ class TestDeviceService(TransactionCase):
         # Old token no longer decrypts to the stored ciphertext.
         decrypted = decrypt_device_token(device.encrypted_device_token)
         self.assertEqual(decrypted, new_token)
+
+    def test_rotate_token_same_token_on_own_row_allowed(self):
+        """Self-exclusion: a device may rotate to its own current token."""
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        before = device.device_token_hash
+        new_hash = self.Service.rotate_token(
+            device, TEST_RAW_TOKEN, token=self.Device._INTERNAL_TOKEN)
+        device.invalidate_recordset()
+        self.assertEqual(new_hash, before)
+        self.assertEqual(self.Device.search_count([
+            ('device_token_hash', '=', before),
+        ]), 1)
+
+    def test_rotate_token_cross_customer_conflict_raises_409(self):
+        """A token owned by another customer is a controlled 409 conflict."""
+        dev_a, _ca, _ra = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        other_token = 'bbbb' * 32
+        self.Service.register_device(
+            self.customer_b, 'ios', other_token,
+            token=self.Device._INTERNAL_TOKEN)
+        before = dev_a.device_token_hash
+        with self.assertRaises(DeviceServiceError) as ctx:
+            self.Service.rotate_token(
+                dev_a, other_token,
+                token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
+        dev_a.invalidate_recordset()
+        self.assertEqual(dev_a.device_token_hash, before)
+
+    def test_rotate_token_same_customer_other_device_conflict(self):
+        """A token on another row of the same customer also conflicts."""
+        dev_a, _ca, _ra = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        other_token = 'bbbb' * 32
+        self.Service.register_device(
+            self.customer, 'ios', other_token,
+            token=self.Device._INTERNAL_TOKEN)
+        before = dev_a.device_token_hash
+        with self.assertRaises(DeviceServiceError) as ctx:
+            self.Service.rotate_token(
+                dev_a, other_token,
+                token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
+        dev_a.invalidate_recordset()
+        self.assertEqual(dev_a.device_token_hash, before)
+
+    def test_rotate_token_conflicts_with_deactivated_row(self):
+        """A soft-deactivated row still owns its digest (global index)."""
+        dev_a, _ca, _ra = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        dev_b, _cb, _rb = self.Service.register_device(
+            self.customer, 'ios', 'bbbb' * 32,
+            token=self.Device._INTERNAL_TOKEN)
+        self.Service.deregister_device(
+            dev_b, reason='logout', token=self.Device._INTERNAL_TOKEN)
+        before = dev_a.device_token_hash
+        with self.assertRaises(DeviceServiceError) as ctx:
+            self.Service.rotate_token(
+                dev_a, 'bbbb' * 32,
+                token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        dev_a.invalidate_recordset()
+        self.assertEqual(dev_a.device_token_hash, before)
+
+    def test_rotate_token_preserves_lifecycle_state(self):
+        """Rotation never reactivates or clears revocation metadata."""
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        revoke_at = fields.Datetime.to_datetime(T0)
+        self.Service.deregister_device(
+            device, reason='logout', now=revoke_at,
+            token=self.Device._INTERNAL_TOKEN)
+        device.invalidate_recordset()
+        revoked_at = device.revoked_at
+        self.assertFalse(device.active)
+        self.Service.rotate_token(
+            device, 'bbbb' * 32,
+            token=self.Device._INTERNAL_TOKEN)
+        device.invalidate_recordset()
+        self.assertFalse(device.active)
+        self.assertEqual(device.revoked_at, revoked_at)
+        self.assertEqual(device.revoke_reason, 'logout')
+
+    def test_rotate_token_requires_internal_token(self):
+        """Ownership guard: a foreign sentinel cannot rotate a device."""
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        with self.assertRaises(AccessError):
+            self.Device._rotate_token(
+                device, 'bbbb' * 32, token=object())
+
+    def test_register_after_rotation_conflict_is_sequential_not_concurrent(
+            self):
+        """Sequential register-after-rotate: the later operation conflicts.
+
+        This is a SEQUENTIAL check within a single test transaction, NOT a true
+        PostgreSQL concurrency test (no overlapping transactions, no contention
+        on the advisory lock). It verifies that once a token hash is committed
+        on one device, a subsequent registration of the same token observes a
+        controlled conflict and the global uniqueness invariant (one hash ->
+        at most one row) holds. True runtime concurrency remains outstanding
+        and requires separately authorized DB testing.
+
+        Independent cursors and manual commits are not necessary: this test is
+        sequential, so every fixture is created inside the normal
+        TransactionCase test transaction and rolled back automatically at test
+        teardown. No persistent records remain after the test.
+        """
+        cust_a = self.env['res.partner'].create({
+            'name': 'T5 Sequential A %s' % uuid4().hex})
+        cust_b = self.env['res.partner'].create({
+            'name': 'T5 Sequential B %s' % uuid4().hex})
+        initial_token = uuid4().hex + uuid4().hex
+        novel_token = uuid4().hex + uuid4().hex
+
+        DeviceService = self.env['appointment.device.service']
+        Device = self.env['appointment.device']
+
+        # Customer A registers the initial token.
+        dev_a = DeviceService.register_device(
+            cust_a, 'ios', initial_token,
+            token=Device._INTERNAL_TOKEN)[0]
+
+        # Rotation moves the device to a new token.
+        DeviceService.rotate_token(
+            dev_a, novel_token,
+            token=Device._INTERNAL_TOKEN)
+
+        # Customer B registering the same rotated token must conflict.
+        with self.assertRaises(DeviceServiceError) as ctx:
+            DeviceService.register_device(
+                cust_b, 'ios', novel_token,
+                token=Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
+
+        # Invariant: exactly one row owns the novel token hash.
+        owners = Device.with_context(active_test=False).search_count([
+            ('device_token_hash', '=', hash_device_token(novel_token)),
+        ])
+        self.assertEqual(owners, 1)
+
+        # The rotation owner is intact; the losing registration created
+        # nothing.
+        lost = Device.with_context(active_test=False).search_count([
+            ('customer_id', '=', cust_b.id),
+        ])
+        self.assertEqual(lost, 0)
+        dev_a.invalidate_recordset()
+        self.assertTrue(dev_a.exists())
+        self.assertEqual(dev_a.device_token_hash,
+                         hash_device_token(novel_token))
+
+    def test_rotate_unique_violation_expected_index_maps_to_409(self):
+        """A UniqueViolation on the token-hash index maps to 409.
+
+        Mocked at the model write boundary to force the exact diagnostic;
+        this proves the mapping logic only (not PostgreSQL runtime behavior).
+        """
+        from unittest import mock
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        new_token = 'cccc' * 32
+        exc = _make_unique_violation(
+            'appointment_device_device_token_hash_uniq')
+        with mock.patch.object(
+                type(self.Device), '_rotate_token',
+                side_effect=exc):
+            with self.assertRaises(DeviceServiceError) as ctx:
+                self.Service.rotate_token(
+                    device, new_token, token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
+        device.invalidate_recordset()
+        self.assertEqual(device.device_token_hash,
+                         hash_device_token(TEST_RAW_TOKEN))
+
+    def test_rotate_unique_violation_other_index_reraises(self):
+        """A UniqueViolation on another index is NOT a token conflict."""
+        from unittest import mock
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        exc = _make_unique_violation('some_other_unique_index')
+        with mock.patch.object(
+                type(self.Device), '_rotate_token',
+                side_effect=exc):
+            with self.assertRaises(psycopg2.errors.UniqueViolation):
+                self.Service.rotate_token(
+                    device, 'cccc' * 32,
+                    token=self.Device._INTERNAL_TOKEN)
+
+    def test_rotate_unique_violation_missing_diag_reraises(self):
+        """No diagnostic information -> the original error propagates."""
+        from unittest import mock
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        exc = _make_unique_violation(None, with_diag=False)
+        with mock.patch.object(
+                type(self.Device), '_rotate_token',
+                side_effect=exc):
+            with self.assertRaises(psycopg2.errors.UniqueViolation):
+                self.Service.rotate_token(
+                    device, 'cccc' * 32,
+                    token=self.Device._INTERNAL_TOKEN)
+
+    def test_rotate_unique_violation_empty_constraint_name_reraises(self):
+        """An empty constraint name -> the original error propagates."""
+        from unittest import mock
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', TEST_RAW_TOKEN,
+            token=self.Device._INTERNAL_TOKEN)
+        exc = _make_unique_violation('')
+        with mock.patch.object(
+                type(self.Device), '_rotate_token',
+                side_effect=exc):
+            with self.assertRaises(psycopg2.errors.UniqueViolation):
+                self.Service.rotate_token(
+                    device, 'cccc' * 32,
+                    token=self.Device._INTERNAL_TOKEN)
+
+    def test_register_unique_violation_race_maps_to_conflict(self):
+        """Registration race backstop: exact index -> documented conflict."""
+        from unittest import mock
+        exc = _make_unique_violation(
+            'appointment_device_device_token_hash_uniq')
+        from odoo import models as _odoo_models
+        with mock.patch.object(
+                _odoo_models.BaseModel, 'create', side_effect=exc):
+            with self.assertRaises(DeviceServiceError) as ctx:
+                self.Service.register_device(
+                    self.customer, 'ios', TEST_RAW_TOKEN,
+                    token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
+        # Nothing partially created.
+        self.assertEqual(self.Device.with_context(
+            active_test=False).search_count([
+                ('device_token_hash', '=',
+                 hash_device_token(TEST_RAW_TOKEN)),
+            ]), 0)
+
+    def test_register_unique_violation_other_index_reraises(self):
+        """Registration: a UniqueViolation on another index re-raises."""
+        from unittest import mock
+        exc = _make_unique_violation('some_other_unique_index')
+        from odoo import models as _odoo_models
+        with mock.patch.object(
+                _odoo_models.BaseModel, 'create', side_effect=exc):
+            with self.assertRaises(psycopg2.errors.UniqueViolation):
+                self.Service.register_device(
+                    self.customer, 'ios', TEST_RAW_TOKEN,
+                    token=self.Device._INTERNAL_TOKEN)
+
+    def test_register_unique_violation_missing_diag_reraises(self):
+        """Registration: missing diagnostic info re-raises untouched."""
+        from unittest import mock
+        exc = _make_unique_violation(None, with_diag=False)
+        from odoo import models as _odoo_models
+        with mock.patch.object(
+                _odoo_models.BaseModel, 'create', side_effect=exc):
+            with self.assertRaises(psycopg2.errors.UniqueViolation):
+                self.Service.register_device(
+                    self.customer, 'ios', TEST_RAW_TOKEN,
+                    token=self.Device._INTERNAL_TOKEN)
+
+    def test_register_and_rotate_hash_and_lock_use_same_normalized_token(
+            self):
+        """Registration and rotation derive the same hash for padded input.
+
+        A padded registration stores hash(strip(token)); a padded rotation
+        to the SAME logical token must therefore derive the identical hash
+        and identical advisory-lock key (no whitespace-dependent divergence).
+        """
+        padded = '  ' + TEST_RAW_TOKEN + '  '
+        device, _created, _raw = self.Service.register_device(
+            self.customer, 'ios', padded,
+            token=self.Device._INTERNAL_TOKEN)
+        device.invalidate_recordset()
+        registered_hash = device.device_token_hash
+        self.assertEqual(registered_hash, hash_device_token(TEST_RAW_TOKEN))
+        # Rotation of the same device to the equivalent padded token is a
+        # self-exclusion no-op (same row) and must NOT change the hash.
+        rotated_hash = self.Service.rotate_token(
+            device, padded, token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(rotated_hash, registered_hash)
+        self.assertEqual(self.Device.search_count([
+            ('device_token_hash', '=', registered_hash),
+        ]), 1)
+        # A different row hitting the same logical token conflicts.
+        other, _c2, _r2 = self.Service.register_device(
+            self.customer, 'android', 'eeee' * 32,
+            token=self.Device._INTERNAL_TOKEN)
+        with self.assertRaises(DeviceServiceError) as ctx:
+            self.Service.rotate_token(
+                other, padded, token=self.Device._INTERNAL_TOKEN)
+        self.assertEqual(ctx.exception.code, 'DEVICE_TOKEN_CONFLICT')
+        self.assertEqual(ctx.exception.http_status, 409)
+
+    def test_hash_device_token_normalizes_whitespace(self):
+        """hash_device_token strips surrounding whitespace consistently."""
+        self.assertEqual(hash_device_token('  abc  '),
+                         hash_device_token('abc'))
+        self.assertEqual(hash_device_token('abc'),
+                         hash_device_token('abc'))
 
     def test_deregister_soft_deactivates(self):
         device, _created, _raw = self.Service.register_device(

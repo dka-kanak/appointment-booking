@@ -801,6 +801,25 @@ class TestPaymentLifecycleIntegration(TransactionCase):
                 "provider_id": self.provider.id,
             }])
 
+    def test_webhook_event_staff_and_portal_denied(self):
+        # M4 cron ACL fix regression: only System (cron user) may access
+        # webhook events; plain internal/portal users remain denied.
+        from odoo.exceptions import AccessError
+        event = self._make_accepted_unknown_event("pay_acl_1")
+        staff_user = new_test_user(self.env, login="wh_acl_staff_plain")
+        portal_user = new_test_user(
+            self.env, login="wh_acl_portal", groups="base.group_portal")
+        for user in (staff_user, portal_user):
+            with self.subTest(user=user.login):
+                with self.assertRaises(AccessError):
+                    self.env(user=user)["appointment.razorpay.webhook.event"].search([
+                        ("id", "=", event.id)])
+        # System group (cron user class) retains read/write access.
+        admin_env = self.env(user=self.env.ref("base.user_admin"))
+        found = admin_env["appointment.razorpay.webhook.event"].sudo().search([
+            ("id", "=", event.id)])
+        self.assertEqual(found.id, event.id)
+
     def test_webhook_stale_owner_rejected_after_reclaim(self):
         # M4 hardening: worker A loses its lease to worker B; A's later
         # processing attempt must be rejected without touching the row,
@@ -907,6 +926,222 @@ class TestPaymentLifecycleIntegration(TransactionCase):
         self.assertEqual(claimed_ids.count(event.id), 1, claimed_ids)
         event.invalidate_recordset()
         self.assertEqual(event.state, "quarantined")
+
+    # -------------------------------------------------- M5 reconciliation
+    def _audit(self):
+        return self.env["appointment.razorpay.reconciliation.audit"]
+
+    def _late_paid_intent(self, *, cancelled=False):
+        booking = self._make_booking()
+        intent_model = self.env["appointment.razorpay.payment.intent"]
+        intent, _ = intent_model.initiate_for_booking(
+            booking, self.customer, f"recon-{uuid.uuid4().hex[:8]}",
+            adapter=MockRazorpayAdapter())
+        if cancelled:
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET booking_status='cancelled' WHERE id=%s",
+                [booking.id])
+            booking.invalidate_recordset()
+        else:
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET hold_expires_at=%s WHERE id=%s",
+                [fields.Datetime.to_string(datetime.now() - timedelta(minutes=5)),
+                 booking.id])
+            booking.invalidate_recordset()
+        signature = checkout_signature(intent.provider_order_id, "pay_recon_1", MOCK_SECRET)
+        adapter = MockRazorpayAdapter(payments={"pay_recon_1": ProviderPayment(
+            "pay_recon_1", intent.provider_order_id,
+            _amount_minor(intent.amount, intent.currency_id),
+            intent.currency_id.name, "captured")})
+        verified, token = intent_model.verify_for_customer(
+            intent.payment_reference, self.customer, intent.provider_order_id,
+            "pay_recon_1", signature, f"recon-verify-{uuid.uuid4().hex[:8]}",
+            adapter=adapter)
+        self.assertEqual(token, "paid_reconcile")
+        self.assertTrue(verified.reconciliation_required)
+        return booking, verified
+
+    def test_reconciliation_record_payment_received_by_manager(self):
+        from odoo.exceptions import AccessError as _AE  # noqa: F401
+        booking, intent = self._late_paid_intent()
+        audit = self._audit().with_env(self.env(user=self.manager)).resolve_case(
+            intent=intent, disposition="record_payment_received",
+            rationale="Provider payment verified; late receipt recorded.",
+            idempotency_key="recon-key-1", evidence_reference="EV-100")
+        self.assertEqual(audit.intent_id.id, intent.id)
+        self.assertEqual(audit.disposition, "record_payment_received")
+        self.assertEqual(audit.resolver_role, "manager")
+        self.assertEqual(audit.amount, intent.amount)
+        self.assertEqual(audit.provider_payment_id, "pay_recon_1")
+        intent.invalidate_recordset()
+        booking.invalidate_recordset()
+        self.assertFalse(intent.reconciliation_required)
+        self.assertEqual(intent.reconciliation_disposition, "record_payment_received")
+        self.assertEqual(booking.booking_status, "pending_payment")  # never auto-confirmed
+        self.assertEqual(intent.provider_payment_id, "pay_recon_1")  # binding untouched
+
+    def test_reconciliation_keep_cancelled_and_retain_then_record(self):
+        booking, intent = self._late_paid_intent(cancelled=True)
+        audit_model = self._audit().with_env(self.env(user=self.manager))
+        retained = audit_model.resolve_case(
+            intent=intent, disposition="retain_unresolved",
+            rationale="Awaiting provider evidence review.",
+            idempotency_key="recon-retain-1", evidence_reference="EV-200")
+        intent.invalidate_recordset()
+        self.assertTrue(intent.reconciliation_required)  # case stays open
+        audit = audit_model.resolve_case(
+            intent=intent, disposition="keep_booking_cancelled_payment_received",
+            rationale="Verified payment on cancelled booking; kept cancelled.",
+            idempotency_key="recon-keep-1", evidence_reference="EV-201")
+        self.assertEqual(audit.resolver_role, "manager")
+        intent.invalidate_recordset()
+        booking.invalidate_recordset()
+        self.assertFalse(intent.reconciliation_required)
+        self.assertEqual(booking.booking_status, "cancelled")  # never reopened
+        self.assertEqual(intent.payment_status, "paid")
+
+    def test_reconciliation_idempotent_replay_and_terminal_conflict(self):
+        booking, intent = self._late_paid_intent()
+        audit_model = self._audit().with_env(self.env(user=self.manager))
+        first = audit_model.resolve_case(
+            intent=intent, disposition="record_payment_received",
+            rationale="Verified late receipt.", idempotency_key="recon-dup-1",
+            evidence_reference="EV-300")
+        replay = audit_model.resolve_case(
+            intent=intent, disposition="record_payment_received",
+            rationale="Verified late receipt.", idempotency_key="recon-dup-1",
+            evidence_reference="EV-300")
+        self.assertEqual(replay.id, first.id)
+        self.assertEqual(self._audit().sudo().search_count([
+            ("intent_id", "=", intent.id)]), 1)
+        from odoo.exceptions import UserError
+        with self.assertRaises(UserError):
+            audit_model.resolve_case(
+                intent=intent, disposition="mark_unresolvable",
+                rationale="Changed my mind.", idempotency_key="recon-dup-2",
+                evidence_reference="EV-301")
+
+    def test_reconciliation_staff_denied_and_cross_business_denied(self):
+        from odoo.exceptions import AccessError
+        _booking, intent = self._late_paid_intent()
+        staff_user = new_test_user(self.env, login="recon_staff_plain")
+        with self.assertRaises(AccessError):
+            self._audit().with_env(self.env(user=staff_user)).resolve_case(
+                intent=intent, disposition="record_payment_received",
+                rationale="x", idempotency_key="recon-staff-1",
+                evidence_reference="EV-400")
+        other_manager = new_test_user(
+            self.env, login="recon_other_manager",
+            groups="knk_appointment_booking.group_appointment_manager")
+        other_business = self.env["appointment.business"].create({
+            "name": "Recon Other Business",
+            "manager_user_ids": [(6, 0, [other_manager.id])], "timezone": "UTC"})
+        with self.assertRaises(AccessError):
+            self._audit().with_env(self.env(user=other_manager)).resolve_case(
+                intent=intent, disposition="record_payment_received",
+                rationale="x", idempotency_key="recon-other-1",
+                evidence_reference="EV-401")
+        # System Administrator may escalate cross-business/exceptional cases.
+        admin_audit = self._audit().resolve_case(
+            intent=intent, disposition="escalate_admin",
+            rationale="Exceptional review requested.",
+            idempotency_key="recon-admin-1", evidence_reference="EV-402")
+        self.assertEqual(admin_audit.resolver_role, "admin")
+        intent.invalidate_recordset()
+        self.assertTrue(intent.reconciliation_required)  # escalate keeps case open
+
+    def test_reconciliation_quarantine_event_and_audit_append_only(self):
+        from odoo.exceptions import AccessError, UserError
+        event = self._make_accepted_unknown_event("pay_recon_q1")
+        self.env["appointment.razorpay.webhook.event"].run_webhook_worker_once(
+            owner="test-worker")
+        event.invalidate_recordset()
+        self.assertEqual(event.state, "quarantined")
+        audit = self._audit().with_env(self.env(user=self.manager)).resolve_case(
+            webhook_event=event, disposition="quarantine_unbound_payment",
+            rationale="Signed event cannot be bound safely.",
+            idempotency_key="recon-q-1", evidence_reference="EV-500")
+        self.assertEqual(audit.webhook_event_id.id, event.id)
+        self.assertFalse(audit.intent_id)
+        with self.assertRaises(AccessError):
+            audit.write({"rationale": "tamper"})
+        with self.assertRaises(UserError):
+            audit.unlink()
+        with self.assertRaises(AccessError):
+            self._audit().create({
+                "business_id": self.business.id, "provider_id": self.provider.id,
+                "disposition": "retain_unresolved", "rationale": "forged",
+                "resolver_id": self.manager.id, "resolver_role": "manager",
+                "amount": 1.0, "currency_id": self.env.company.currency_id.id,
+                "environment": "test", "evidence_reference": "EV-FORGED",
+                "idempotency_key": "recon-forged-1"})
+
+    def test_native_state_writes_denied_each_transition(self):
+        # M4 carry-forward: every native state write on the appointment
+        # transaction is denied (capture/partial/validation/cancel/done).
+        from odoo.exceptions import AccessError
+        booking = self._make_booking()
+        intent, _ = self.env["appointment.razorpay.payment.intent"].initiate_for_booking(
+            booking, self.customer, "init-native-states", adapter=MockRazorpayAdapter())
+        tx = intent.transaction_id
+        for state in ("pending", "authorized", "done", "cancel", "error"):
+            with self.subTest(state=state):
+                with self.assertRaises(AccessError):
+                    self.env["payment.transaction"].browse(tx.id).write({"state": state})
+
+    def test_webhook_cron_trigger_processes_accepted_event(self):
+        # M4 carry-forward: the actual scheduled cron path (not a direct
+        # model call) processes a committed accepted event.
+        from odoo.sql_db import db_connect as _dbc
+        suffix = uuid.uuid4().hex[:8]
+        cr_setup = _dbc(self.env.cr.dbname).cursor()
+        event_id = None
+        try:
+            set_connection_timeouts(cr_setup)
+            env1 = api.Environment(cr_setup, SUPERUSER_ID, {})
+            manager = new_test_user(
+                env1, login=f"cron_manager_{suffix}",
+                groups="knk_appointment_booking.group_appointment_manager")
+            business = env1["appointment.business"].create({
+                "name": f"Cron Business {suffix}",
+                "manager_user_ids": [(6, 0, [manager.id])], "timezone": "UTC",
+                "payment_online_enabled": True})
+            menv = env1(user=manager)
+            provider = menv["payment.provider"]._provision_appointment_provider(
+                menv["appointment.business"].browse(business.id), environment="test")
+            credential = menv["appointment.razorpay.credential"]._create_pending(
+                menv["appointment.business"].browse(business.id),
+                menv["payment.provider"].browse(provider.id), "test",
+                MOCK_KID, MOCK_SECRET, MOCK_WEBHOOK)
+            credential.verify_with_adapter(MockRazorpayAdapter())
+            credential._activate_verified_candidate(
+                expected_active_id=None, now=datetime.now(timezone.utc))
+            route_result = menv["appointment.razorpay.webhook.route"]._provision_route(
+                menv["appointment.business"].browse(business.id),
+                menv["payment.provider"].browse(provider.id), "test")
+            route = menv["appointment.razorpay.webhook.route"].sudo().browse(
+                route_result.route_id)
+            import json as _json
+            payload = {"event": "payment.captured", "payload": {"payment": {"entity": {
+                "id": "pay_cron_1", "order_id": "order_unknown_cron",
+                "amount": 49900, "currency": "INR", "status": "captured"}}}}
+            event, _ = env1["appointment.razorpay.webhook.event"].accept_verified(
+                route=route, credential=credential.sudo(),
+                raw_body=_json.dumps(payload).encode(), payload=payload)
+            event_id = event.id
+            cr_setup.commit()
+        finally:
+            cr_setup.close()
+        cron = self.env.ref("knk_appointment_booking_payment.cron_process_webhook_events")
+        cron.method_direct_trigger()
+        check_cr = _dbc(self.env.cr.dbname).cursor()
+        try:
+            check_cr.execute(
+                "SELECT state FROM appointment_razorpay_webhook_event WHERE id = %s",
+                [event_id])
+            self.assertEqual(check_cr.fetchone()[0], "quarantined")
+        finally:
+            check_cr.close()
 
 
 from psycopg2.errors import UniqueViolation  # noqa: E402

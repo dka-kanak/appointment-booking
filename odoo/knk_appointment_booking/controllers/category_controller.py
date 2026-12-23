@@ -35,7 +35,7 @@ def _category_item(category):
         'id': category.id,
         'name': category.name,
         'display_sequence': category.sequence or 10,
-        'image_url': None,
+        'image_url': ('/web/image/appointment.service.category/%s/image' % category.id) if category.image else None,
     }
 
 
@@ -65,9 +65,11 @@ class CategoryController(http.Controller):
                 [('business_id', '=', business.id), ('active', '=', True)],
                 order='sequence, name, id',
             )
-            return success_response({
-                'items': [_category_item(c) for c in categories],
-            }, request_id, status=200)
+            items = [_category_item(c) for c in categories]
+            return success_response(
+                items, request_id, status=200,
+                pagination={'limit': len(items), 'offset': 0,
+                            'total': len(items)})
         except APIError as exc:
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,

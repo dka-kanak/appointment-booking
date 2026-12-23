@@ -205,7 +205,7 @@ class TestPublicReadController(HttpCase):
         self.assertIn('meta', body)
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertIn(self.business.id, ids)
         self.assertNotIn(self.inactive_business.id, ids)
@@ -270,7 +270,7 @@ class TestPublicReadController(HttpCase):
         resp = self._get('/api/v1/businesses?page=1')
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'UNSUPPORTED_PARAMETER')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     # ------------------------------------------------------------------
     # Group B — Category APIs
@@ -281,7 +281,7 @@ class TestPublicReadController(HttpCase):
             '/api/v1/businesses/%d/categories' % self.business.id)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertIn(self.category.id, ids)
         self.assertNotIn(self.inactive_category.id, ids)
@@ -298,7 +298,7 @@ class TestPublicReadController(HttpCase):
             '/api/v1/businesses/%d/categories' % self.business_b.id)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertNotIn(self.category.id, ids)
 
@@ -315,7 +315,7 @@ class TestPublicReadController(HttpCase):
             '/api/v1/services?business_id=%d' % self.business.id)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertIn(self.service.id, ids)
         self.assertNotIn(self.inactive_service.id, ids)
@@ -358,7 +358,7 @@ class TestPublicReadController(HttpCase):
         listed = self._get(
             '/api/v1/services?business_id=%d&limit=100' % self.business.id)
         self.assertEqual(listed.status_code, 200)
-        by_code = {item['code']: item for item in listed.json()['data']['items']}
+        by_code = {item['code']: item for item in listed.json()['data']}
         for code, _price, expected in cases:
             self.assertEqual(by_code[code]['price'], expected)
 
@@ -383,7 +383,8 @@ class TestPublicReadController(HttpCase):
         self.assertIn('buffer_before_minutes', data)
         self.assertIn('buffer_after_minutes', data)
         self.assertIn('slot_interval_minutes', data)
-        self.assertIn('advance_payment_type', data)
+        # Legacy advance field is storage-only; never in the public DTO.
+        self.assertNotIn('advance_payment_type', data)
         self.assertIn('location', data)
 
     def test_service_detail_payment_options_default(self):
@@ -480,7 +481,7 @@ class TestPublicReadController(HttpCase):
             '/api/v1/services/%d/staff' % self.service.id)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertIn(self.staff.id, ids)
         self.assertNotIn(self.inactive_staff.id, ids)
@@ -502,7 +503,7 @@ class TestPublicReadController(HttpCase):
             '/api/v1/staff?business_id=%d' % self.business.id)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertIn(self.staff.id, ids)
         self.assertNotIn(self.inactive_staff.id, ids)
@@ -530,7 +531,7 @@ class TestPublicReadController(HttpCase):
             '/api/v1/staff?business_id=%d' % self.business_b.id)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         ids = {item['id'] for item in items}
         self.assertNotIn(self.staff.id, ids)
 

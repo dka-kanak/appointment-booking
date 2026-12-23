@@ -54,13 +54,13 @@ def _service_item(service):
         'id': service.id,
         'business_id': service.business_id.id,
         'name': service.name,
-        'code': service.code or False,
+        'code': service.code or None,
         'category_id': service.category_id.id if service.category_id else None,
-        'description': service.description or False,
-        'image_url': None,
+        'description': service.description or None,
+        'image_url': ('/web/image/appointment.service/%s/image' % service.id) if service.image else None,
         'duration_minutes': service.duration or 0,
         'price': _money_str(service.price),
-        'currency': service.currency_id.name or False,
+        'currency': service.currency_id.name or None,
         'online_booking_enabled': bool(service.booking_enabled),
     }
 
@@ -69,7 +69,7 @@ def _service_detail(service):
     """Return the documented public DTO for a service detail response.
 
     PRD §4.3 fields plus §4.5 additions: buffer_before_minutes,
-    buffer_after_minutes, slot_interval_minutes, advance_payment_type,
+    buffer_after_minutes, slot_interval_minutes,
     booking_instructions, cancellation_policy, location.
     """
     item = _service_item(service)
@@ -77,10 +77,9 @@ def _service_detail(service):
         'buffer_before_minutes': service.buffer_before or 0,
         'buffer_after_minutes': service.buffer_after or 0,
         'slot_interval_minutes': service.slot_interval or 0,
-        'advance_payment_type': service.advance_payment_type or 'none',
-        'booking_instructions': service.business_id.booking_instructions or False,
-        'cancellation_policy': service.business_id.cancellation_policy or False,
-        'location': service.location or False,
+        'booking_instructions': service.business_id.booking_instructions or None,
+        'cancellation_policy': service.business_id.cancellation_policy or None,
+        'location': service.location or None,
         'payment_options': service.business_id._get_effective_payment_options(
             service=service),
     })
@@ -96,9 +95,10 @@ def _staff_item_for_service(staff):
     return {
         'id': staff.id,
         'name': staff.name,
-        'profile_image_url': None,
-        'specialization': False,
-        'experience_years': False,
+        'profile_image_url': ('/web/image/appointment.staff/%s/profile_image' % staff.id) if staff.profile_image else None,
+        'description': staff.description or None,
+        'specialization': None,
+        'experience_years': None,
         'booking_enabled': bool(staff.booking_enabled),
     }
 
@@ -129,11 +129,11 @@ class ServiceController(http.Controller):
             sort = kwargs.get('sort') or 'name'
             order = kwargs.get('order') or 'asc'
             if sort not in ('name', 'id', 'code', 'duration', 'price'):
-                raise APIError('INVALID_PAGINATION',
+                raise APIError('VALIDATION_ERROR',
                                'Unsupported sort field: %s' % sort,
                                http_status=422)
             if order not in ('asc', 'desc'):
-                raise APIError('INVALID_PAGINATION',
+                raise APIError('VALIDATION_ERROR',
                                'Unsupported sort order: %s' % order,
                                http_status=422)
 
@@ -153,12 +153,10 @@ class ServiceController(http.Controller):
                                       limit=limit, offset=offset)
             total = Service.search_count(domain)
 
-            return success_response({
-                'items': [_service_item(s) for s in services],
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-            }, request_id, status=200)
+            return success_response(
+                [_service_item(s) for s in services],
+                request_id, status=200,
+                pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,
@@ -231,9 +229,11 @@ class ServiceController(http.Controller):
                 lambda member: member.active
                 and member.booking_enabled
                 and member.business_id == service.business_id)
-            return success_response({
-                'items': [_staff_item_for_service(s) for s in eligible],
-            }, request_id, status=200)
+            items = [_staff_item_for_service(s) for s in eligible]
+            return success_response(
+                items, request_id, status=200,
+                pagination={'limit': len(items), 'offset': 0,
+                            'total': len(items)})
         except APIError as exc:
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,

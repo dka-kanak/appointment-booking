@@ -149,6 +149,46 @@ def webhook_claim_eligible(state, lease_until, next_attempt_at, now):
     return False
 
 
+RECONCILIATION_DISPOSITIONS = (
+    "record_payment_received",
+    "keep_booking_cancelled_payment_received",
+    "retain_unresolved",
+    "quarantine_unbound_payment",
+    "escalate_admin",
+    "mark_unresolvable",
+)
+RECONCILIATION_TERMINAL_DISPOSITIONS = frozenset({
+    "record_payment_received",
+    "keep_booking_cancelled_payment_received",
+    "quarantine_unbound_payment",
+    "mark_unresolvable",
+})
+
+
+def reconciliation_eligible(disposition, *, payment_status=None,
+                            booking_status=None, failure_code=None,
+                            has_intent=False, has_event=False,
+                            event_state=None):
+    """Pure eligibility gate for manual reconciliation dispositions (M5).
+
+    A disposition is eligible only for the case class it names; the
+    resolver service re-checks under lock before applying anything.
+    """
+    if disposition not in RECONCILIATION_DISPOSITIONS:
+        return False
+    if disposition == "record_payment_received":
+        return bool(has_intent and payment_status == "paid"
+                    and booking_status != "cancelled")
+    if disposition == "keep_booking_cancelled_payment_received":
+        return bool(has_intent and payment_status == "paid"
+                    and booking_status == "cancelled")
+    if disposition == "quarantine_unbound_payment":
+        return bool((has_event and event_state in {"quarantined", "conflict"})
+                    or (has_intent and failure_code == "binding_conflict"))
+    # retain_unresolved / escalate_admin / mark_unresolvable: any case.
+    return bool(has_intent or has_event)
+
+
 def webhook_ack_decision(*, signature_ok, route_known, already_seen,
                          storage_ok, matched, conflict):
     """Frozen acknowledgement table (API_SPEC §7.5) as a decision token."""

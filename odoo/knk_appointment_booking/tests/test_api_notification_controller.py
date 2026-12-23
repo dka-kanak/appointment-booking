@@ -109,7 +109,7 @@ class TestNotificationController(HttpCase):
         self.assertIn('meta', body)
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
-        items = body['data']['items']
+        items = body['data']
         self.assertEqual(len(items), 2)
         # Stable newest-first ordering.
         self.assertEqual(items[0]['id'], items[0]['id'])
@@ -127,7 +127,7 @@ class TestNotificationController(HttpCase):
         resp = self._get('/api/v1/notifications?unread_only=1',
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         ids = {item['id'] for item in items}
         self.assertIn(n2.id, ids)
         self.assertNotIn(n1.id, ids)
@@ -138,7 +138,7 @@ class TestNotificationController(HttpCase):
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 400)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_PAGINATION')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     def test_list_notifications_reject_page_params(self):
         _session, access_token = self._create_access_token()
@@ -146,7 +146,7 @@ class TestNotificationController(HttpCase):
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'UNSUPPORTED_PARAMETER')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     def test_list_notifications_cross_customer_isolation(self):
         _session_a, access_token_a = self._create_access_token()
@@ -161,7 +161,7 @@ class TestNotificationController(HttpCase):
         resp_b = self._get('/api/v1/notifications',
                            headers=self._bearer(access_token_b))
         self.assertEqual(resp_b.status_code, 200)
-        items_b = resp_b.json()['data']['items']
+        items_b = resp_b.json()['data']
         self.assertEqual(len(items_b), 1)
         self.assertEqual(items_b[0]['id'],
                          self._create_notification(
@@ -185,7 +185,7 @@ class TestNotificationController(HttpCase):
         self.assertEqual(resp.status_code, 200)
         data = resp.json()['data']
         self.assertEqual(data['id'], notification.id)
-        self.assertEqual(data['notification_type'], 'reminder')
+        self.assertEqual(data['type'], 'reminder')
         self.assertEqual(data['title'], 'Test Title')
         self.assertEqual(data['body'], 'Test Body')
         self.assertFalse(data['is_read'])

@@ -61,9 +61,17 @@ class AuthController(http.Controller):
         request_id = generate_request_id()
         try:
             body = parse_json_body()
+            _extra = set(body) - {'mobile_number'}
+            if _extra:
+                raise APIError('VALIDATION_ERROR',
+                               'Unknown field(s): %s.'
+                               % ', '.join(sorted(_extra)),
+                               http_status=422,
+                               details={'fields': {n: 'Unknown field.'
+                                                   for n in sorted(_extra)}})
             mobile_number = body.get('mobile_number')
             if not isinstance(mobile_number, str) or not mobile_number.strip():
-                raise APIError('INVALID_MOBILE_NUMBER',
+                raise APIError('VALIDATION_ERROR',
                                'A mobile number is required.',
                                http_status=422)
             ip_address = request.httprequest.remote_addr
@@ -96,15 +104,23 @@ class AuthController(http.Controller):
         request_id = generate_request_id()
         try:
             body = parse_json_body()
+            _extra = set(body) - {'mobile_number', 'otp', 'name'}
+            if _extra:
+                raise APIError('VALIDATION_ERROR',
+                               'Unknown field(s): %s.'
+                               % ', '.join(sorted(_extra)),
+                               http_status=422,
+                               details={'fields': {n: 'Unknown field.'
+                                                   for n in sorted(_extra)}})
             mobile_number = body.get('mobile_number')
             code = body.get('otp')
             name = body.get('name')
             if not isinstance(mobile_number, str) or not mobile_number.strip():
-                raise APIError('INVALID_MOBILE_NUMBER',
+                raise APIError('VALIDATION_ERROR',
                                'A mobile number is required.',
                                http_status=422)
             if not isinstance(code, str) or not code:
-                raise APIError('INVALID_OTP', 'An OTP code is required.',
+                raise APIError('VALIDATION_ERROR', 'An OTP code is required.',
                                http_status=422)
             OtpService = request.env['appointment.otp.service'].sudo()
             try:
@@ -121,7 +137,7 @@ class AuthController(http.Controller):
             if not customer:
                 # New registration: a name is required to create the partner.
                 if not isinstance(name, str) or not name.strip():
-                    raise APIError('INVALID_NAME',
+                    raise APIError('VALIDATION_ERROR',
                                    'A name is required for registration.',
                                    http_status=422)
                 customer = request.env['res.partner'].sudo().create({
@@ -169,12 +185,14 @@ class AuthController(http.Controller):
             return success_response({
                 'access_token': access_token,
                 'refresh_token': refresh_token,
-                'expires_in_seconds': ACCESS_TOKEN_TTL_SECONDS,
+                'token_type': 'Bearer',
+                'access_expires_in_seconds': ACCESS_TOKEN_TTL_SECONDS,
+                'refresh_expires_in_seconds': 2592000,
                 'customer': {
                     'id': customer.id,
                     'name': customer.name,
-                    'mobile_number': customer.phone or False,
-                    'email': customer.email or False,
+                    'mobile_number': customer.phone or None,
+                    'email': customer.email or None,
                 },
             }, request_id, status=200)
         except APIError as exc:
@@ -194,6 +212,15 @@ class AuthController(http.Controller):
     def refresh(self, **kwargs):
         request_id = generate_request_id()
         try:
+            if request.httprequest.content_length:
+                _body = parse_json_body()
+                if _body:
+                    raise APIError('VALIDATION_ERROR',
+                                   'Unknown field(s): %s.'
+                                   % ', '.join(sorted(_body)),
+                                   http_status=422,
+                                   details={'fields': {n: 'Unknown field.'
+                                                       for n in sorted(_body)}})
             refresh_token = resolve_refresh_token(request_id)
             SessionService = request.env['appointment.session.service'].sudo()
             RefreshModel = SessionService._refresh_model()
@@ -206,22 +233,24 @@ class AuthController(http.Controller):
                 return success_response({
                     'access_token': result['access_token'],
                     'refresh_token': result['refresh_token'],
-                    'expires_in_seconds': ACCESS_TOKEN_TTL_SECONDS,
+                    'token_type': 'Bearer',
+                    'access_expires_in_seconds': ACCESS_TOKEN_TTL_SECONDS,
+                    'refresh_expires_in_seconds': 2592000,
                 }, request_id, status=200)
             if outcome == RefreshModel.OUTCOME_INVALID:
-                raise APIError('INVALID_REFRESH_TOKEN',
+                raise APIError('UNAUTHENTICATED',
                                'Invalid or malformed refresh token.',
                                http_status=401)
             if outcome == RefreshModel.OUTCOME_EXPIRED:
-                raise APIError('EXPIRED_REFRESH_TOKEN',
+                raise APIError('TOKEN_EXPIRED',
                                'The refresh token has expired.',
                                http_status=401)
             if outcome == RefreshModel.OUTCOME_REVOKED:
-                raise APIError('REVOKED_REFRESH_TOKEN',
+                raise APIError('FORBIDDEN',
                                'The refresh token has been revoked.',
                                http_status=403)
             if outcome == RefreshModel.OUTCOME_REUSED:
-                raise APIError('REPLAY_DETECTED',
+                raise APIError('FORBIDDEN',
                                'Refresh token replay detected. Session '
                                'lineage revoked.',
                                http_status=403)
@@ -296,8 +325,8 @@ class AuthController(http.Controller):
             return success_response({
                 'id': customer.id,
                 'name': customer.name,
-                'mobile_number': customer.phone or False,
-                'email': customer.email or False,
+                'mobile_number': customer.phone or None,
+                'email': customer.email or None,
             }, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)
@@ -322,31 +351,46 @@ class AuthController(http.Controller):
             extra_fields = set(body) - UPDATABLE_PROFILE_FIELDS
             if extra_fields:
                 raise APIError(
-                    'INVALID_REQUEST',
+                    'VALIDATION_ERROR',
                     'Unsupported field(s): %s.'
                     % ', '.join(sorted(extra_fields)),
-                    http_status=422)
+                    http_status=422,
+                    details={'fields': {n: 'Unknown field.'
+                                        for n in sorted(extra_fields)}})
+            # PUT = full replacement (API_SPEC §3.7): both updatable fields
+            # must be present every time; email:null explicitly clears.
+            # PATCH = partial update: omitted fields unchanged.
+            if request.httprequest.method == 'PUT':
+                missing = UPDATABLE_PROFILE_FIELDS - set(body)
+                if missing:
+                    raise APIError(
+                        'VALIDATION_ERROR',
+                        'PUT requires all updatable fields: %s.'
+                        % ', '.join(sorted(missing)),
+                        http_status=422,
+                        details={'fields': {n: 'Required for PUT.'
+                                            for n in sorted(missing)}})
             updates = {}
             for field in UPDATABLE_PROFILE_FIELDS:
                 if field in body:
                     value = body[field]
                     if field == 'name':
                         if not isinstance(value, str) or not value.strip():
-                            raise APIError('INVALID_NAME',
+                            raise APIError('VALIDATION_ERROR',
                                            'Name must be a non-empty string.',
                                            http_status=422)
                         updates['name'] = value.strip()
                     elif field == 'email':
                         if value is not None and value != '':
                             if not isinstance(value, str) or '@' not in value:
-                                raise APIError('INVALID_EMAIL',
+                                raise APIError('VALIDATION_ERROR',
                                                'A valid email is required.',
                                                http_status=422)
                             updates['email'] = value.strip()
                         else:
                             updates['email'] = False
             if not updates:
-                raise APIError('NO_UPDATABLE_FIELDS',
+                raise APIError('VALIDATION_ERROR',
                                'No updatable fields provided.',
                                http_status=422)
             # Narrowly scoped sudo: the authenticated customer updates only
@@ -357,8 +401,8 @@ class AuthController(http.Controller):
             return success_response({
                 'id': customer.id,
                 'name': customer.name,
-                'mobile_number': customer.phone or False,
-                'email': customer.email or False,
+                'mobile_number': customer.phone or None,
+                'email': customer.email or None,
             }, request_id, status=200)
         except APIError as exc:
             return map_service_error(exc, request_id)

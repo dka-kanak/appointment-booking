@@ -36,12 +36,12 @@ def _business_list_item(business):
     return {
         'id': business.id,
         'name': business.name,
-        'logo_url': None,
-        'cover_image_url': None,
+        'logo_url': ('/web/image/appointment.business/%s/logo' % business.id) if business.logo else None,
+        'cover_image_url': ('/web/image/appointment.business/%s/cover_image' % business.id) if business.cover_image else None,
         'category': None,
-        'city': business.city or False,
+        'city': business.city or None,
         'timezone': business.timezone or 'UTC',
-        'currency': business.currency_id.name or False,
+        'currency': business.currency_id.name or None,
     }
 
 
@@ -55,32 +55,32 @@ def _business_detail(business):
     return {
         'id': business.id,
         'name': business.name,
-        'logo_url': None,
-        'cover_image_url': None,
+        'logo_url': ('/web/image/appointment.business/%s/logo' % business.id) if business.logo else None,
+        'cover_image_url': ('/web/image/appointment.business/%s/cover_image' % business.id) if business.cover_image else None,
         'category': None,
-        'city': business.city or False,
+        'city': business.city or None,
         'timezone': business.timezone or 'UTC',
-        'currency': business.currency_id.name or False,
-        'description': business.description or False,
-        'phone': business.phone or False,
-        'whatsapp_number': business.whatsapp_number or False,
-        'email': business.email or False,
-        'address': business.address or False,
-        'state': business.state_id.name or False,
-        'country': business.country_id.name or False,
-        'google_maps_url': business.google_maps_url or False,
-        'opening_hours': False,
-        'closing_hours': False,
+        'currency': business.currency_id.name or None,
+        'description': business.description or None,
+        'phone': business.phone or None,
+        'whatsapp_number': business.whatsapp_number or None,
+        'email': business.email or None,
+        'address': business.address or None,
+        'state': business.state_id.name or None,
+        'country': business.country_id.name or None,
+        'google_maps_url': business.google_maps_url or None,
+        'opening_hours': None,
+        'closing_hours': None,
         'booking_enabled': bool(business.booking_enabled),
         'advance_booking_limit': business.advance_booking_limit or 0,
         'minimum_booking_notice_minutes': business.minimum_booking_notice or 0,
         'default_buffer_minutes': business.default_buffer or 0,
         'confirmation_mode': business.confirmation_mode or 'manual',
-        'booking_instructions': business.booking_instructions or False,
-        'cancellation_policy': business.cancellation_policy or False,
-        'rescheduling_policy': business.reschedule_policy or False,
-        'terms_and_conditions': business.terms_and_conditions or False,
-        'privacy_policy': business.privacy_policy or False,
+        'booking_instructions': business.booking_instructions or None,
+        'cancellation_policy': business.cancellation_policy or None,
+        'rescheduling_policy': business.reschedule_policy or None,
+        'terms_and_conditions': business.terms_and_conditions or None,
+        'privacy_policy': business.privacy_policy or None,
         'payment_options': business._get_effective_payment_options(),
     }
 
@@ -106,11 +106,11 @@ class BusinessController(http.Controller):
             sort = kwargs.get('sort') or 'name'
             order = kwargs.get('order') or 'asc'
             if sort not in ('name', 'id'):
-                raise APIError('INVALID_PAGINATION',
+                raise APIError('VALIDATION_ERROR',
                                'Unsupported sort field: %s' % sort,
                                http_status=422)
             if order not in ('asc', 'desc'):
-                raise APIError('INVALID_PAGINATION',
+                raise APIError('VALIDATION_ERROR',
                                'Unsupported sort order: %s' % order,
                                http_status=422)
 
@@ -128,12 +128,10 @@ class BusinessController(http.Controller):
                                          limit=limit, offset=offset)
             total = Business.search_count(domain)
 
-            return success_response({
-                'items': [_business_list_item(b) for b in businesses],
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-            }, request_id, status=200)
+            return success_response(
+                [_business_list_item(b) for b in businesses],
+                request_id, status=200,
+                pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,

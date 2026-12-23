@@ -24,7 +24,15 @@ from odoo.exceptions import ValidationError
 
 from ..models.appointment_device import (
     DEVICE_TOKEN_ENV, encrypt_device_token, hash_device_token,
-    _device_encryption_key)
+    normalize_device_token, _device_encryption_key)
+
+#: Exact PostgreSQL index name for the global uniqueness constraint on
+#: ``appointment.device.device_token_hash``.  Derived from the model's
+#: ``UniqueIndex`` (key ``device_token_hash_uniq``) + table name
+#: ``appointment_device`` via Odoo's ``TableObject.full_name``.  Used to map
+#: ONLY this specific unique violation to a documented token conflict; any
+#: other (or unidentified) unique violation must propagate untouched.
+DEVICE_TOKEN_HASH_UNIQUE_INDEX = 'appointment_device_device_token_hash_uniq'
 
 
 class AppointmentDeviceService(models.AbstractModel):
@@ -146,12 +154,90 @@ class AppointmentDeviceService(models.AbstractModel):
 
         Returns the new device token hash.  The old token is no longer
         usable after a successful rotation.
+
+        Safety ordering: validate encryption key before any mutation;
+        acquire the SAME advisory-lock derivation used by registration
+        (keyed by the NEW token hash) plus a device-row lock; only then
+        check global uniqueness — a new token already held by any other
+        device row (any customer) fails with DEVICE_TOKEN_CONFLICT (409)
+        and no write; residual unique-index races map to the same 409.
+        Rotation preserves active/revoked state (never reactivates);
+        reactivation is POST re-registration only.
         """
         Device = self._device_model()
         TOKEN = Device._INTERNAL_TOKEN
         # Validate the encryption key before mutating.
         _device_encryption_key()
-        return Device._rotate_token(device, raw_token, now=now, token=TOKEN)
+        device.ensure_one()
+        if not isinstance(raw_token, str) or not raw_token.strip():
+            raise DeviceServiceError(
+                'VALIDATION_ERROR',
+                _('A device token is required.'),
+                http_status=422,
+            )
+        new_hash = hash_device_token(normalize_device_token(raw_token))
+        # Shared advisory-lock namespace with _create_device, keyed by the
+        # NEW token hash so concurrent register/rotate of the same token
+        # serialize on the same lock.
+        import hashlib
+        digest = hashlib.sha256(
+            f'device.token|{new_hash}'.encode('utf-8')).digest()
+        lock_key = int.from_bytes(digest[:8], 'big', signed=True)
+        self.env.cr.execute('SELECT pg_advisory_xact_lock(%s)', [lock_key])
+        self.env.cr.execute(
+            "SELECT id FROM appointment_device WHERE id = %s FOR UPDATE",
+            [device.id])
+        # Look across ALL rows (including soft-deactivated ones): the global
+        # unique index on device_token_hash is not conditional on ``active``,
+        # so a deactivated row still owns its digest. Using active_test=False
+        # keeps the pre-check consistent with the index — otherwise a
+        # deactivated row would slip past the check and surface as a raw
+        # unique-index error at flush time.
+        owner = Device.with_context(active_test=False).search(
+            [('device_token_hash', '=', new_hash)], limit=1)
+        # Exclude only the device row being updated: a token held by ANY
+        # other row — another customer's device, another device of the same
+        # customer, or a deactivated row — is a global-uniqueness conflict
+        # (409), never a silent transfer or an uncontrolled unique-index 500.
+        if owner and owner.id != device.id:
+            raise DeviceServiceError(
+                'DEVICE_TOKEN_CONFLICT',
+                _('This device token is already registered.'),
+                http_status=409,
+            )
+        # Residual race backstop: if a concurrent transaction commits the
+        # same hash after our snapshot search (REPEATABLE READ), the global
+        # unique index raises at write time. Catch ONLY a unique violation on
+        # the token-hash index — NOT the whole IntegrityError family (NOT
+        # NULL / CHECK / FK), which indicates unrelated defects and must stay
+        # distinguishable from a known token conflict. Roll back to the
+        # savepoint and map it to the same controlled 409; the old token
+        # stays intact.
+        import psycopg2
+        try:
+            with self.env.cr.savepoint():
+                return Device._rotate_token(
+                    device, normalize_device_token(raw_token), now=now,
+                    token=TOKEN)
+        except psycopg2.errors.UniqueViolation as exc:
+            diag = getattr(exc, 'diag', None)
+            constraint = (diag.constraint_name or '') if diag else ''
+            # Strict: map to the documented token conflict ONLY when the
+            # reported constraint name identifies the device-token-hash
+            # unique index.  A missing diagnostic, an empty name, or any
+            # other constraint must re-raise the original error untouched
+            # (never misclassify an unrelated unique violation as a token
+            # conflict).
+            if constraint != DEVICE_TOKEN_HASH_UNIQUE_INDEX:
+                raise
+            # The savepoint rolled the write back; drop the rolled-back
+            # values from the ORM cache so callers re-read the old token.
+            device.invalidate_recordset()
+            raise DeviceServiceError(
+                'DEVICE_TOKEN_CONFLICT',
+                _('This device token is already registered.'),
+                http_status=409,
+            ) from None
 
     # ------------------------------------------------------------------
     # Deregistration

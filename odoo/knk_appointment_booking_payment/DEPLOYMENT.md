@@ -43,3 +43,14 @@ Webhook events are durably accepted/quarantined/conflict-recorded before
 HTTP 200 (503 on storage failure, 400 on invalid signature/unknown route).
 Installing these models requires a separately approved module upgrade of
 `knk_appointment_booking_payment` only.
+
+Manual reconciliation (M5) is internal-only: Business Owner/Manager may
+resolve own-business cases, Staff/Portal have no authority, and System
+Administrators handle cross-business/exceptional cases. Every resolution
+writes an append-only audit record (resolver, role, disposition, mandatory
+rationale, provider identifiers, exact amount/currency, environment,
+evidence reference; never secrets) in the same transaction as the intent
+resolution fields. Reconciliation never rebinds a provider payment,
+creates a second provider order, reopens/reclaims a booking, or emits
+customer payment-success notifications. Online readiness remains
+fail-closed until E7-B is separately authorized and accepted.

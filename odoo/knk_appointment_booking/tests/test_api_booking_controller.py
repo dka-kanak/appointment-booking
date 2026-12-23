@@ -410,7 +410,7 @@ class TestBookingController(HttpCase):
         resp = self._post('/api/v1/bookings', self._make_booking_payload())
         self.assertEqual(resp.status_code, 401)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_ACCESS_TOKEN')
+        self.assertEqual(body['error']['code'], 'UNAUTHENTICATED')
 
     def test_create_booking_idempotency_replay(self):
         _session, access_token = self._create_access_token()
@@ -499,7 +499,7 @@ class TestBookingController(HttpCase):
         resp = self._get('/api/v1/bookings', headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        items = body['data']['items']
+        items = body['data']
         self.assertEqual(len(items), 1)
         self.assertIn('booking_id', items[0])
         self.assertNotIn('id', items[0])
@@ -518,7 +518,7 @@ class TestBookingController(HttpCase):
         # Customer B lists their bookings - should not see A's
         resp_b = self._get('/api/v1/bookings', headers=self._bearer(access_token_b))
         self.assertEqual(resp_b.status_code, 200)
-        items_b = resp_b.json()['data']['items']
+        items_b = resp_b.json()['data']
         self.assertEqual(len(items_b), 0)
 
     def test_list_bookings_pagination_defaults(self):
@@ -534,7 +534,7 @@ class TestBookingController(HttpCase):
         resp = self._get('/api/v1/bookings?page=1', headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'UNSUPPORTED_PARAMETER')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     def test_list_bookings_max_limit(self):
         _session, access_token = self._create_access_token()
@@ -542,7 +542,7 @@ class TestBookingController(HttpCase):
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 400)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_PAGINATION')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     def test_list_bookings_upcoming_filter(self):
         _session, access_token = self._create_access_token()
@@ -555,7 +555,7 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings?status_group=upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         self.assertEqual(len(items), 1)
 
     def test_list_bookings_missing_auth(self):
@@ -1432,9 +1432,9 @@ class TestBookingController(HttpCase):
         self.assertEqual(detail['hold_expires_at'], data['hold_expires_at'])
         listed = self._get(
             '/api/v1/bookings', headers=self._bearer(access_token)).json()
-        self.assertEqual(len(listed['data']['items']), 1)
-        self.assertEqual(listed['data']['items'][0]['payment_option'], 'online')
-        self.assertTrue(listed['data']['items'][0]['hold_active'])
+        self.assertEqual(len(listed['data']), 1)
+        self.assertEqual(listed['data'][0]['payment_option'], 'online')
+        self.assertTrue(listed['data'][0]['hold_active'])
 
     def test_cancel_rejects_unknown_body_fields(self):
         booking = self._create_booking_in_state('confirmed')
@@ -1480,7 +1480,7 @@ class TestBookingController(HttpCase):
         resp = self._get('/api/v1/bookings?status=cancelled',
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         self.assertEqual([item['booking_id'] for item in items],
                          [cancelled.id])
         self.assertNotIn(confirmed.id,
@@ -1788,7 +1788,7 @@ class TestBookingController(HttpCase):
         self.assertFalse(data['reschedule_eligible'])
         listed = self._get(
             '/api/v1/bookings', headers=self._bearer(access_token)).json()
-        item = listed['data']['items'][0]
+        item = listed['data'][0]
         self.assertEqual(item['status'], 'pending_payment')
         self.assertFalse(item['hold_active'])
         booking.invalidate_recordset()
@@ -1907,8 +1907,11 @@ class TestBookingController(HttpCase):
         }
         payloads = [
             first.json()['data'], replay.json()['data'],
-            detail.json()['data'], listed.json()['data']['items'][0],
+            listed.json()['data'][0],
         ]
+        # Detail additionally carries custom answers (API_SPEC §5.7).
+        self.assertEqual(set(detail.json()['data'].keys()),
+                         expected_keys | {'answers'})
         forbidden = {
             'replayed', 'paid_confirmed_by_id', 'paid_confirmed_at',
             'provider_order_id', 'provider_payment_id', 'razorpay_key_id',
@@ -1934,7 +1937,7 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings?status_group=upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         self.assertEqual([item['booking_id'] for item in items], [booking.id])
         self.assertEqual(items[0]['status'], 'confirmed')
         self.assertFalse(items[0]['hold_active'])
@@ -1946,7 +1949,7 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings?status_group=upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         self.assertEqual([item['booking_id'] for item in items], [booking.id])
         self.assertEqual(items[0]['status'], 'pending_confirmation')
         self.assertFalse(items[0]['hold_active'])
@@ -1961,7 +1964,7 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings?status_group=upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         self.assertEqual([item['booking_id'] for item in items], [booking.id])
         self.assertEqual(items[0]['status'], 'pending_payment')
         self.assertTrue(items[0]['hold_active'])
@@ -1978,7 +1981,7 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings?status_group=upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        items = resp.json()['data']['items']
+        items = resp.json()['data']
         self.assertEqual([item['booking_id'] for item in items], [booking.id])
         self.assertEqual(items[0]['status'], 'pending_payment')
         self.assertFalse(items[0]['hold_active'])
@@ -2003,12 +2006,12 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings?status_group=upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
-        self.assertEqual(resp.json()['data']['items'], [])
+        self.assertEqual(resp.json()['data'], [])
         past = self._get(
             '/api/v1/bookings?status_group=past',
             headers=self._bearer(access_token))
         self.assertEqual(past.status_code, 200)
-        past_items = past.json()['data']['items']
+        past_items = past.json()['data']
         self.assertEqual([item['booking_id'] for item in past_items],
                          [booking.id])
         self.assertEqual(past_items[0]['status'], 'pending_payment')
@@ -2034,8 +2037,8 @@ class TestBookingController(HttpCase):
             headers=self._bearer(token_b))
         self.assertEqual(resp_a.status_code, 200)
         self.assertEqual(resp_b.status_code, 200)
-        ids_a = [item['booking_id'] for item in resp_a.json()['data']['items']]
-        ids_b = [item['booking_id'] for item in resp_b.json()['data']['items']]
+        ids_a = [item['booking_id'] for item in resp_a.json()['data']]
+        ids_b = [item['booking_id'] for item in resp_b.json()['data']]
         self.assertEqual(ids_a, [own.id])
         self.assertEqual(ids_b, [other.id])
         self.assertNotIn(other.id, ids_a)
@@ -2073,10 +2076,10 @@ class TestBookingController(HttpCase):
         self.assertEqual(upcoming_resp.status_code, 200)
         past_ids = [
             item['booking_id']
-            for item in past_resp.json()['data']['items']]
+            for item in past_resp.json()['data']]
         upcoming_ids = [
             item['booking_id']
-            for item in upcoming_resp.json()['data']['items']]
+            for item in upcoming_resp.json()['data']]
         self.assertEqual(
             past_ids,
             [past_newest.id, past_completed.id, past_cancelled.id])
@@ -2118,28 +2121,28 @@ class TestBookingController(HttpCase):
                 headers=self._bearer(token_a))
         self.assertEqual(page.status_code, 200)
         page_data = page.json()['data']
-        self.assertEqual(page_data['total'], 3)
-        self.assertEqual(page_data['limit'], 2)
-        self.assertEqual(page_data['offset'], 1)
+        self.assertEqual(page.json()['meta']['total'], 3)
+        self.assertEqual(page.json()['meta']['limit'], 2)
+        self.assertEqual(page.json()['meta']['offset'], 1)
         self.assertEqual(
-            [item['booking_id'] for item in page_data['items']],
+            [item['booking_id'] for item in page_data],
             [middle.id, oldest.id])
         self.assertNotIn(newest.id,
-                         [item['booking_id'] for item in page_data['items']])
+                         [item['booking_id'] for item in page_data])
         self.assertEqual(filtered.status_code, 200)
         filtered_data = filtered.json()['data']
-        self.assertEqual(filtered_data['total'], 1)
+        self.assertEqual(filtered.json()['meta']['total'], 1)
         self.assertEqual(
-            [item['booking_id'] for item in filtered_data['items']],
+            [item['booking_id'] for item in filtered_data],
             [middle.id])
         self.assertEqual(isolated.status_code, 200)
         isolated_data = isolated.json()['data']
-        self.assertEqual(isolated_data['total'], 1)
+        self.assertEqual(isolated.json()['meta']['total'], 1)
         self.assertEqual(
-            [item['booking_id'] for item in isolated_data['items']],
+            [item['booking_id'] for item in isolated_data],
             [other.id])
         self.assertNotIn(other.id,
-                         [item['booking_id'] for item in page_data['items']])
+                         [item['booking_id'] for item in page_data])
         self.assertEqual(invalid.status_code, 422)
         invalid_body = invalid.json()
         self.assertEqual(invalid_body['error']['code'], 'VALIDATION_ERROR')

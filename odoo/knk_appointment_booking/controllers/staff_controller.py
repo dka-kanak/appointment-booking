@@ -39,9 +39,10 @@ def _staff_item(staff):
     return {
         'id': staff.id,
         'name': staff.name,
-        'profile_image_url': None,
-        'specialization': False,
-        'experience_years': False,
+        'profile_image_url': ('/web/image/appointment.staff/%s/profile_image' % staff.id) if staff.profile_image else None,
+        'description': staff.description or None,
+        'specialization': None,
+        'experience_years': None,
         'booking_enabled': bool(staff.booking_enabled),
     }
 
@@ -68,11 +69,11 @@ class StaffController(http.Controller):
             sort = kwargs.get('sort') or 'name'
             order = kwargs.get('order') or 'asc'
             if sort not in ('name', 'id'):
-                raise APIError('INVALID_PAGINATION',
+                raise APIError('VALIDATION_ERROR',
                                'Unsupported sort field: %s' % sort,
                                http_status=422)
             if order not in ('asc', 'desc'):
-                raise APIError('INVALID_PAGINATION',
+                raise APIError('VALIDATION_ERROR',
                                'Unsupported sort order: %s' % order,
                                http_status=422)
 
@@ -88,12 +89,10 @@ class StaffController(http.Controller):
                                  limit=limit, offset=offset)
             total = Staff.search_count(domain)
 
-            return success_response({
-                'items': [_staff_item(s) for s in staff],
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-            }, request_id, status=200)
+            return success_response(
+                [_staff_item(s) for s in staff],
+                request_id, status=200,
+                pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,

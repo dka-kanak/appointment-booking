@@ -19,6 +19,7 @@ from payment_lifecycle import (  # noqa: E402
     replay_token_for_state,
     request_fingerprint,
     success_disposition,
+    reconciliation_eligible,
     webhook_ack_decision,
     webhook_claim_eligible,
     webhook_dedup_key,
@@ -218,6 +219,47 @@ class TestWebhookWorkerPolicy(unittest.TestCase):
         self.assertFalse(webhook_claim_eligible("processing", None, None, now))
         for terminal in ("processed", "quarantined", "conflict"):
             self.assertFalse(webhook_claim_eligible(terminal, past, past, now))
+
+
+class TestReconciliationEligibility(unittest.TestCase):
+    """M5 pure disposition-eligibility matrix (service re-checks under lock)."""
+
+    def test_record_payment_received_requires_paid_not_cancelled(self):
+        self.assertTrue(reconciliation_eligible(
+            "record_payment_received", payment_status="paid",
+            booking_status="pending_payment", has_intent=True))
+        self.assertFalse(reconciliation_eligible(
+            "record_payment_received", payment_status="paid",
+            booking_status="cancelled", has_intent=True))
+        self.assertFalse(reconciliation_eligible(
+            "record_payment_received", payment_status="pending",
+            booking_status="pending_payment", has_intent=True))
+
+    def test_keep_cancelled_requires_cancelled_and_paid(self):
+        self.assertTrue(reconciliation_eligible(
+            "keep_booking_cancelled_payment_received", payment_status="paid",
+            booking_status="cancelled", has_intent=True))
+        self.assertFalse(reconciliation_eligible(
+            "keep_booking_cancelled_payment_received", payment_status="paid",
+            booking_status="pending_payment", has_intent=True))
+
+    def test_quarantine_requires_event_or_binding_conflict(self):
+        self.assertTrue(reconciliation_eligible(
+            "quarantine_unbound_payment", has_event=True, event_state="quarantined"))
+        self.assertTrue(reconciliation_eligible(
+            "quarantine_unbound_payment", has_intent=True, failure_code="binding_conflict"))
+        self.assertFalse(reconciliation_eligible(
+            "quarantine_unbound_payment", has_event=True, event_state="accepted"))
+        self.assertFalse(reconciliation_eligible(
+            "quarantine_unbound_payment", has_intent=True, failure_code="provider_rejected"))
+
+    def test_open_dispositions_accept_any_case_unknown_rejected(self):
+        for disposition in ("retain_unresolved", "escalate_admin", "mark_unresolvable"):
+            self.assertTrue(reconciliation_eligible(disposition, has_intent=True))
+            self.assertTrue(reconciliation_eligible(disposition, has_event=True))
+            self.assertFalse(reconciliation_eligible(disposition))
+        self.assertFalse(reconciliation_eligible(
+            "invented_disposition", has_intent=True))
 
 
 class TestLifecycleDecisions(unittest.TestCase):

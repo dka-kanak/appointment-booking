@@ -43,7 +43,6 @@ NOTIFICATION_TYPE_DISPLAY = {
     'payment_successful': 'Payment Successful',
     'payment_failed': 'Payment Failed',
     'completed': 'Completed',
-    'refund_failed': 'Refund Failed',
 }
 
 
@@ -54,15 +53,15 @@ def _notification_dto(notification):
     """
     return {
         'id': notification.id,
-        'notification_type': notification.notification_type,
-        'type_display': NOTIFICATION_TYPE_DISPLAY.get(
-            notification.notification_type, notification.notification_type),
+        'type': notification.notification_type,
         'title': notification.title,
         'body': notification.body,
         'is_read': notification.is_read,
         'scheduled_datetime': _utc_z(notification.scheduled_datetime),
         'created_at': _utc_z(notification.created_at),
         'booking_id': notification.booking_id.id
+        if notification.booking_id else None,
+        'booking_number': notification.booking_id.name
         if notification.booking_id else None,
     }
 
@@ -103,12 +102,10 @@ class NotificationController(http.Controller):
                 customer, unread_only=unread_only, limit=limit,
                 offset=offset, token=session._INTERNAL_TOKEN)
 
-            return success_response({
-                'items': [_notification_dto(n) for n in notifications],
-                'total': total,
-                'limit': limit,
-                'offset': offset,
-            }, request_id, status=200)
+            return success_response(
+                [_notification_dto(n) for n in notifications],
+                request_id, status=200,
+                pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:
             return map_service_error(exc, request_id)
         except Exception as exc:  # pragma: no cover - safety net

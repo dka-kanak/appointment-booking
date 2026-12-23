@@ -48,8 +48,8 @@ def _device_dto(device):
     return {
         'id': device.id,
         'platform': device.platform,
-        'device_name': device.device_name or False,
-        'app_version': device.app_version or False,
+        'device_name': device.device_name or None,
+        'app_version': device.app_version or None,
         'active': device.active,
         'registered_at': _utc_z(device.registered_at),
         'last_used_at': _utc_z(device.last_used_at),
@@ -79,6 +79,15 @@ class DeviceController(http.Controller):
         try:
             reject_unsupported_params(kwargs, {})
             body = parse_json_body()
+            _extra = set(body) - {'platform', 'device_token',
+                                  'device_name', 'app_version'}
+            if _extra:
+                raise APIError('VALIDATION_ERROR',
+                               'Unknown field(s): %s.'
+                               % ', '.join(sorted(_extra)),
+                               http_status=422,
+                               details={'fields': {n: 'Unknown field.'
+                                                   for n in sorted(_extra)}})
 
             session = require_access_token(request_id)
             customer = session.customer_id
@@ -157,6 +166,20 @@ class DeviceController(http.Controller):
                                'Device not found.',
                                http_status=404)
 
+            _extra = set(body) - UPDATABLE_DEVICE_FIELDS - {'device_token'}
+            if _extra:
+                raise APIError('VALIDATION_ERROR',
+                               'Unknown field(s): %s.'
+                               % ', '.join(sorted(_extra)),
+                               http_status=422,
+                               details={'fields': {n: 'Unknown field.'
+                                                   for n in sorted(_extra)}})
+            new_token = body.get('device_token')
+            if 'device_token' in body and (
+                    not isinstance(new_token, str) or not new_token.strip()):
+                raise APIError('VALIDATION_ERROR',
+                               'device_token must be a non-empty string.',
+                               http_status=422)
             updates = {}
             for field in UPDATABLE_DEVICE_FIELDS:
                 if field in body:
@@ -176,7 +199,7 @@ class DeviceController(http.Controller):
                                 http_status=422)
                         updates[field] = value or False
 
-            if not updates:
+            if not updates and 'device_token' not in body:
                 raise APIError('VALIDATION_ERROR',
                                'No updatable fields provided.',
                                http_status=422)
@@ -184,15 +207,28 @@ class DeviceController(http.Controller):
             # Platform updates route through the device service, which owns
             # the device model's internal-token sentinel. Never call the
             # model's _write_internal from here with another model's token.
-            DeviceService.update_device(
-                device, device_name=updates.get('device_name'),
-                app_version=updates.get('app_version'),
-                platform=updates.get('platform'),
-                token=session._INTERNAL_TOKEN)
+            # One atomic unit: rotation (if requested) and metadata updates
+            # commit or roll back together; any failure leaves the old token
+            # and device state intact. The savepoint ensures a metadata write
+            # failure cannot commit a partially-applied rotation even though
+            # this controller converts the failure into an error response.
+            with request.env.cr.savepoint():
+                if 'device_token' in body:
+                    DeviceService.rotate_token(
+                        device, new_token.strip(),
+                        token=session._INTERNAL_TOKEN)
+                if updates:
+                    DeviceService.update_device(
+                        device, device_name=updates.get('device_name'),
+                        app_version=updates.get('app_version'),
+                        platform=updates.get('platform'),
+                        token=session._INTERNAL_TOKEN)
 
             device.invalidate_recordset()
             return success_response(_device_dto(device), request_id,
                                     status=200)
+        except DeviceServiceError as exc:
+            return map_service_error(exc, request_id)
         except APIError as exc:
             return map_service_error(exc, request_id)
         except DeviceTokenError as exc:

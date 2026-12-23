@@ -171,14 +171,14 @@ class TestAuthController(HttpCase):
         self.assertIn('request_id', body['meta'])
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
-        self.assertEqual(body['data']['expires_in_seconds'], 300)
+        self.assertEqual(body['data']['access_expires_in_seconds'], 300)
 
     def test_request_otp_invalid_mobile(self):
         resp = self._post('/api/v1/auth/request-otp', {'mobile_number': ''})
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertIn('error', body)
-        self.assertEqual(body['error']['code'], 'INVALID_MOBILE_NUMBER')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     def test_request_otp_malformed_json(self):
         resp = self.url_open(
@@ -187,7 +187,7 @@ class TestAuthController(HttpCase):
         self.assertEqual(resp.status_code, 400)
         body = resp.json()
         self.assertIn('error', body)
-        self.assertEqual(body['error']['code'], 'MALFORMED_JSON')
+        self.assertEqual(body['error']['code'], 'BAD_REQUEST')
 
     def test_otp_no_leakage_in_response(self):
         resp = self._post('/api/v1/auth/request-otp',
@@ -230,8 +230,8 @@ class TestAuthController(HttpCase):
         data = body['data']
         self.assertIn('access_token', data)
         self.assertIn('refresh_token', data)
-        self.assertIn('expires_in_seconds', data)
-        self.assertEqual(data['expires_in_seconds'], 1800)
+        self.assertIn('access_expires_in_seconds', data)
+        self.assertEqual(data['access_expires_in_seconds'], 1800)
         self.assertIn('customer', data)
         self.assertEqual(data['customer']['name'], 'New Customer')
         self.assertEqual(data['customer']['mobile_number'], MOBILE)
@@ -248,7 +248,7 @@ class TestAuthController(HttpCase):
         resp = self._post('/api/v1/auth/verify-otp', {'otp': OTP_CODE})
         self.assertEqual(resp.status_code, 422)
         self.assertEqual(resp.json()['error']['code'],
-                         'INVALID_MOBILE_NUMBER')
+                         'VALIDATION_ERROR')
 
     def test_verify_otp_wrong_code(self):
         self._post('/api/v1/auth/request-otp', {'mobile_number': MOBILE})
@@ -266,7 +266,7 @@ class TestAuthController(HttpCase):
         })
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_NAME')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
     # ------------------------------------------------------------------
     # Refresh token
@@ -286,7 +286,7 @@ class TestAuthController(HttpCase):
         data = body['data']
         self.assertIn('access_token', data)
         self.assertIn('refresh_token', data)
-        self.assertEqual(data['expires_in_seconds'], 1800)
+        self.assertEqual(data['access_expires_in_seconds'], 1800)
 
     def test_refresh_grace_returns_same_successor(self):
         session, session_key, refresh_token = \
@@ -357,7 +357,7 @@ class TestAuthController(HttpCase):
                               headers=self._bearer(bad_token))
         self.assertEqual(bad_resp.status_code, 401)
         self.assertEqual(bad_resp.json()['error']['code'],
-                         'INVALID_REFRESH_TOKEN')
+                         'UNAUTHENTICATED')
         session.invalidate_recordset()
         self.assertEqual(session.state, 'active')
 
@@ -377,7 +377,7 @@ class TestAuthController(HttpCase):
                           headers=self._bearer(refresh_token))
         self.assertEqual(resp.status_code, 401)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'EXPIRED_REFRESH_TOKEN')
+        self.assertEqual(body['error']['code'], 'TOKEN_EXPIRED')
 
     def test_refresh_invalid_signature(self):
         session, session_key, _refresh_token = \
@@ -390,7 +390,7 @@ class TestAuthController(HttpCase):
         # Wrong signature -> INVALID (401), NOT replay revocation.
         self.assertEqual(resp.status_code, 401)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_REFRESH_TOKEN')
+        self.assertEqual(body['error']['code'], 'UNAUTHENTICATED')
         # Session must remain active and untouched.
         session.invalidate_recordset()
         self.assertEqual(session.state, 'active')
@@ -406,7 +406,7 @@ class TestAuthController(HttpCase):
                                   'z' * 48, 'ghost_kid', session_key, 1)))
         self.assertEqual(resp.status_code, 401)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_REFRESH_TOKEN')
+        self.assertEqual(body['error']['code'], 'UNAUTHENTICATED')
         session.invalidate_recordset()
         self.assertEqual(session.state, 'active')
 
@@ -414,7 +414,7 @@ class TestAuthController(HttpCase):
         resp = self._post('/api/v1/auth/refresh', None)
         self.assertEqual(resp.status_code, 401)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_REFRESH_TOKEN')
+        self.assertEqual(body['error']['code'], 'UNAUTHENTICATED')
 
     # ------------------------------------------------------------------
     # Logout
@@ -486,7 +486,7 @@ class TestAuthController(HttpCase):
         access_token = self.SessionService.issue_access_token(
             session, ttl_seconds=1800, now=self.T0,
             token=self.TOKEN, touch=True)
-        resp = self._put('/api/v1/customers/me', {'name': 'Updated Name'},
+        resp = self._put('/api/v1/customers/me', {'name': 'Updated Name', 'email': 'updated@example.com'},
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
@@ -505,7 +505,7 @@ class TestAuthController(HttpCase):
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
-        self.assertEqual(body['error']['code'], 'INVALID_REQUEST')
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
         # Mobile must not have changed.
         self.customer.invalidate_recordset()
         self.assertEqual(self.customer.phone, MOBILE)
@@ -520,7 +520,7 @@ class TestAuthController(HttpCase):
                          {'id': 999999},
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 422)
-        self.assertEqual(resp.json()['error']['code'], 'INVALID_REQUEST')
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
 
     def test_customers_me_update_rejects_mobile_number_field(self):
         session, _session_key, _refresh_token = \
@@ -544,7 +544,7 @@ class TestAuthController(HttpCase):
             session, ttl_seconds=1800, now=self.T0,
             token=self.TOKEN, touch=True)
         resp = self._put('/api/v1/customers/me',
-                         {'name': 'Updated Name'},
+                         {'name': 'Updated Name', 'email': 'updated@example.com'},
                          headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
         self.customer.invalidate_recordset()
@@ -661,7 +661,7 @@ class TestAuthController(HttpCase):
                               headers=self._bearer(other_access_token))
         self.assertEqual(resp_bad.status_code, 401)
         self.assertEqual(resp_bad.json()['error']['code'],
-                         'INVALID_REFRESH_TOKEN')
+                         'UNAUTHENTICATED')
 
         resp = self._post('/api/v1/auth/refresh', None,
                           headers=self._bearer(_other_token))

@@ -62,9 +62,18 @@ def generate_request_id():
     return secrets.token_hex(16)
 
 
-def success_response(data, request_id, status=200, extra_headers=None):
-    """Build a ``{data, meta}`` success response with ``X-Request-ID``."""
-    body = {'data': data, 'meta': {'request_id': request_id}}
+def success_response(data, request_id, status=200, extra_headers=None,
+                     pagination=None):
+    """Build a ``{data, meta}`` success response with ``X-Request-ID``.
+
+    List endpoints pass ``pagination={'limit':…, 'offset':…, 'total':…}``
+    so ``data`` is the plain array and paging fields live in ``meta``
+    (API_SPEC §1.4/§1.7).
+    """
+    meta = {'request_id': request_id}
+    if pagination:
+        meta.update(pagination)
+    body = {'data': data, 'meta': meta}
     headers = dict(extra_headers or {})
     headers['X-Request-ID'] = request_id
     return request.make_json_response(body, status=status, headers=headers)
@@ -89,16 +98,16 @@ def error_response(code, message, request_id, status=400, details=None,
 def parse_json_body():
     """Parse and return the JSON request body as a dict.
 
-    Raises ``APIError(400, 'MALFORMED_JSON')`` when the body is absent,
-    malformed or not a JSON object.
+    Raises ``APIError(400, 'BAD_REQUEST')`` when the body is absent,
+    malformed or not a JSON object (API_SPEC §1.6).
     """
     try:
         data = request.get_json_data()
     except (ValueError, AttributeError, TypeError):
-        raise APIError('MALFORMED_JSON', 'Invalid JSON request body.',
+        raise APIError('BAD_REQUEST', 'Invalid JSON request body.',
                        http_status=400)
     if not isinstance(data, dict):
-        raise APIError('MALFORMED_JSON', 'Request body must be a JSON object.',
+        raise APIError('BAD_REQUEST', 'Request body must be a JSON object.',
                        http_status=400)
     return data
 
@@ -126,12 +135,13 @@ def resolve_access_token():
 def require_access_token(request_id):
     """Resolve and require a valid access token, returning the session record.
 
-    Raises ``APIError(401, 'INVALID_ACCESS_TOKEN')`` when the token is
-    missing, invalid or expired.
+    Raises ``APIError(401, 'UNAUTHENTICATED')`` when the token is
+    missing, invalid, expired or revoked (API_SPEC §1.6; the session
+    service does not distinguish these outcomes, and no oracle is given).
     """
     session, _token = resolve_access_token()
     if not session:
-        raise APIError('INVALID_ACCESS_TOKEN',
+        raise APIError('UNAUTHENTICATED',
                        'Missing, invalid or expired access token.',
                        http_status=401)
     return session
@@ -140,16 +150,16 @@ def require_access_token(request_id):
 def resolve_refresh_token(request_id):
     """Resolve the bearer refresh token from the Authorization header.
 
-    Raises ``APIError(401, 'INVALID_REFRESH_TOKEN')`` when missing or
-    malformed.
+    Raises ``APIError(401, 'UNAUTHENTICATED')`` when missing or
+    malformed (API_SPEC §1.6/§3.3).
     """
     auth_header = request.httprequest.headers.get('Authorization', '')
     if not auth_header.startswith('Bearer '):
-        raise APIError('INVALID_REFRESH_TOKEN',
+        raise APIError('UNAUTHENTICATED',
                        'Missing or invalid refresh token.', http_status=401)
     token = auth_header[7:].strip()
     if not token:
-        raise APIError('INVALID_REFRESH_TOKEN',
+        raise APIError('UNAUTHENTICATED',
                        'Missing or invalid refresh token.', http_status=401)
     return token
 
@@ -163,22 +173,22 @@ def paginate_params(limit=None, offset=None):
     try:
         limit = 20 if limit is None else int(limit)
     except (TypeError, ValueError):
-        raise APIError('INVALID_PAGINATION', 'Invalid limit parameter.',
-                       http_status=400)
+        raise APIError('VALIDATION_ERROR', 'Invalid limit parameter.',
+                       http_status=422)
     try:
         offset = 0 if offset is None else int(offset)
     except (TypeError, ValueError):
-        raise APIError('INVALID_PAGINATION', 'Invalid offset parameter.',
-                       http_status=400)
+        raise APIError('VALIDATION_ERROR', 'Invalid offset parameter.',
+                       http_status=422)
     if limit < 1:
-        raise APIError('INVALID_PAGINATION', 'Limit must be positive.',
-                       http_status=400)
+        raise APIError('VALIDATION_ERROR', 'Limit must be positive.',
+                       http_status=422)
     if limit > 100:
-        raise APIError('INVALID_PAGINATION', 'Limit must not exceed 100.',
-                       http_status=400)
+        raise APIError('VALIDATION_ERROR', 'Limit must not exceed 100.',
+                       http_status=422)
     if offset < 0:
-        raise APIError('INVALID_PAGINATION', 'Offset must not be negative.',
-                       http_status=400)
+        raise APIError('VALIDATION_ERROR', 'Offset must not be negative.',
+                       http_status=422)
     return limit, offset
 
 
@@ -186,7 +196,7 @@ def reject_unsupported_params(params, allowed):
     """Reject request parameters that are not in the allowed set."""
     extra = set(params) - set(allowed)
     if extra:
-        raise APIError('UNSUPPORTED_PARAMETER',
+        raise APIError('VALIDATION_ERROR',
                        'Unsupported parameter(s): %s.'
                        % ', '.join(sorted(extra)),
                        http_status=422)

@@ -105,6 +105,27 @@ class TestProviderSourceGuards(unittest.TestCase):
         self.assertIn("successful verification evidence", deployment)
         self.assertIn("environment", deployment)
 
+    def test_webhook_event_acl_is_system_write_only(self):
+        # Run29 root cause: code-cron server actions require write access
+        # for the cron user; the webhook-event model must grant exactly
+        # update-only ('u') to System (no read/create/unlink, no
+        # manager/staff rows) — all worker event access is raw SQL/sudo,
+        # so read is not required by any cron execution path.
+        import csv as _csv
+        rows = list(_csv.DictReader(
+            open(MODULE_ROOT / "security" / "ir.access.csv")))
+        event_rows = [r for r in rows
+                      if r["model_id/id"] == "model_appointment_razorpay_webhook_event"]
+        by_id = {r["id"]: r for r in event_rows}
+        self.assertIn("access_webhook_event_system_write", by_id)
+        grant = by_id["access_webhook_event_system_write"]
+        self.assertEqual(grant["group_id/id"], "base.group_system")
+        self.assertEqual(grant["operation"], "u")  # update only: no read/create/unlink
+        self.assertIn("restrict_webhook_event_scope", by_id)
+        for row in event_rows:
+            self.assertNotIn("group_appointment_manager", row["group_id/id"])
+            self.assertNotIn("group_portal", row["group_id/id"])
+
     def test_pos_direct_provider_selection_is_documented_as_unsupported(self):
         deployment = (MODULE_ROOT / "DEPLOYMENT.md").read_text()
         self.assertIn("does not by itself block this module's installation", deployment)
