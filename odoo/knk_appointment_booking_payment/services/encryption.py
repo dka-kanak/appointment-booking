@@ -201,5 +201,27 @@ class FernetCredentialCipher:
         return secret
 
 
+def key_configuration_present(environ=None) -> bool:
+    """True if any keyring/write-version variable is configured at all.
+
+    Distinguishes *absent* configuration (no variable set: a fresh install
+    may proceed and stays fail-closed until a key is configured) from
+    *present but invalid* configuration (must be rejected). Empty values
+    count as absent, mirroring :meth:`FernetCredentialCipher.from_environment`.
+    A versioned variable with a malformed suffix counts as present so a
+    typo'd configuration attempt fails closed instead of looking absent.
+    """
+    source = os.environ if environ is None else environ
+    if source.get(KEY_ENVIRONMENT_VARIABLE) or source.get(WRITE_VERSION_VARIABLE):
+        return True
+    for name, value in source.items():
+        if not name.startswith(KEY_VERSION_PREFIX):
+            continue
+        suffix = name[len(KEY_VERSION_PREFIX):]
+        if value or not suffix.isdigit() or int(suffix) < 1:
+            return True
+    return False
+
+
 def _positive_integer(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0

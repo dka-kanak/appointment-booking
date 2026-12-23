@@ -20,6 +20,7 @@ from native_security import (  # noqa: E402
     normalize_one2many_commands,
     resolve_payment_method_lineage,
     ensure_native_method_lineage,
+    is_named_constraint_violation,
 )
 
 MODULE_ROOT = Path(__file__).resolve().parents[1]
@@ -310,12 +311,69 @@ class TestNativePaymentSecurity(unittest.TestCase):
 
     def test_install_preflight_sql_scopes_token_provider_mismatch(self):
         hooks = (Path(__file__).resolve().parents[1] / "models" / "hooks.py").read_text()
-        mismatch = hooks.split("token.provider_id <> t.provider_id", 1)[1].split(
-            "OR (token.id IS NOT NULL AND token.payment_method_id", 1
+        transaction_check = hooks.split("(SELECT count(*) FROM payment_transaction t", 1)[1].split(
+            '""")', 1
         )[0]
-        self.assertIn("p.code = 'appointment_razorpay'", mismatch)
-        self.assertIn("tp.code = 'appointment_razorpay'", mismatch)
-        self.assertIn("mp.code = 'appointment_razorpay'", mismatch)
+        self.assertIn("token.provider_id <> t.provider_id", transaction_check)
+        self.assertIn("mp.code = 'appointment_razorpay'", transaction_check)
+        self.assertIn("appointment_razorpay_payment_intent", transaction_check)
+        self.assertIn("i.provider_id = t.provider_id", transaction_check)
+        self.assertIn("i.amount = t.amount", transaction_check)
+        self.assertIn("i.currency_id = t.currency_id", transaction_check)
+        self.assertIn("t.source_transaction_id IS NULL AND t.token_id IS NULL", transaction_check)
+
+    def test_appointment_helper_and_source_link_guards_remain_narrow(self):
+        helper = GUARD_SOURCE.split("def _create_appointment_transaction", 1)[1].split(
+            "    def write(self, vals):", 1
+        )[0]
+        self.assertIn("_provider_is_appointment(provider)", helper)
+        self.assertIn('method.code != _APPOINTMENT_CODE', helper)
+        self.assertIn('method.primary_payment_method_id or method.brand_ids', helper)
+        self.assertIn('set(vals) - allowed', helper)
+        self.assertNotIn('ensure_native_method_lineage(method)', helper)
+        self.assertIn('values.get("source_transaction_id")', GUARD_SOURCE)
+        self.assertIn('"source_transaction_id" in vals', GUARD_SOURCE)
+
+    def test_appointment_method_lookup_includes_inactive_and_exact_code(self):
+        helper = GUARD_SOURCE.split("def _ensure_appointment_method", 1)[1].split(
+            "    def write(self, vals):", 1
+        )[0]
+        self.assertIn("with_context(active_test=False)", helper)
+        self.assertIn('("provider_id", "=", provider.id)', helper)
+        self.assertIn('("code", "=", _APPOINTMENT_CODE)', helper)
+        self.assertNotIn('"active": True', helper)
+
+    def test_payment_method_retry_matches_only_exact_unique_constraint(self):
+        class Error:
+            def __init__(self, table_name, constraint_name):
+                self.diag = type("Diagnostics", (), {
+                    "table_name": table_name,
+                    "constraint_name": constraint_name,
+                })()
+
+        self.assertTrue(is_named_constraint_violation(
+            Error("payment_method", "payment_method_provider_id_code_uniq"),
+            table_name="payment_method",
+            constraint_name="payment_method_provider_id_code_uniq",
+        ))
+        for table_name, constraint_name in (
+            ("payment_method", "payment_method_other_unique"),
+            ("payment_provider", "payment_method_provider_id_code_uniq"),
+        ):
+            with self.subTest(table_name=table_name, constraint_name=constraint_name):
+                self.assertFalse(is_named_constraint_violation(
+                    Error(table_name, constraint_name),
+                    table_name="payment_method",
+                    constraint_name="payment_method_provider_id_code_uniq",
+                ))
+        helper = GUARD_SOURCE.split("def _ensure_appointment_method", 1)[1].split(
+            "    def write(self, vals):", 1
+        )[0]
+        self.assertIn("with self.env.cr.savepoint()", helper)
+        self.assertIn("if not savepoint_entered or not is_named_constraint_violation(", helper)
+        self.assertIn("except UniqueViolation as exc", helper)
+        self.assertIn("is_named_constraint_violation(", helper)
+        self.assertIn("raise ConcurrencyError(", helper)
 
     def test_provider_mismatch_classifier_covers_native_and_appointment_mixes(self):
         native_tx = ("stripe", False)

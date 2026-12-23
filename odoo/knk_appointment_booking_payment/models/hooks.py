@@ -3,6 +3,7 @@
 from odoo.exceptions import UserError
 
 from .credential import FernetCredentialCipher
+from ..services.encryption import key_configuration_present
 
 from ..services.native_security import (
     catalog_check_matches,
@@ -54,14 +55,59 @@ def _catalog_has_unique_index(env, table, columns, predicate=None):
 
 
 def _catalog_has_check(env, table, expected_expression):
+    # Mirror Odoo 20's own constraint_definition (odoo/tools/sql.py): prefer
+    # the stored constraint comment (the exact declared definition written by
+    # sql.add_constraint) and fall back to pg_get_constraintdef deparse.
+    # The definition is still compared as a full expression tree below;
+    # a comment alone never accepts a constraint.
     env.cr.execute("""
-        SELECT pg_get_constraintdef(c.oid)
-        FROM pg_constraint c JOIN pg_class t ON t.oid = c.conrelid
+        SELECT COALESCE(d.description, pg_get_constraintdef(c.oid))
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        LEFT JOIN pg_description d ON c.oid = d.objoid
         WHERE pg_table_is_visible(t.oid) AND t.relname = %s
           AND c.contype = 'c' AND c.convalidated
+          AND t.relnamespace = current_schema::regnamespace
     """, (table,))
     return any(catalog_check_matches(definition, expected_expression)
                for (definition,) in env.cr.fetchall())
+
+
+def _invalid_appointment_transaction_count(env, transaction_id=None):
+    """Count appointment-scoped native transactions without one exact intent binding."""
+    env.cr.execute("""
+        WITH RECURSIVE method_lineage(root_id, method_id, provider_id, primary_id, path, cycle) AS (
+            SELECT id, id, provider_id, primary_payment_method_id, ARRAY[id], FALSE FROM payment_method
+            UNION ALL
+            SELECT l.root_id, parent.id, parent.provider_id, parent.primary_payment_method_id,
+                   l.path || parent.id, parent.id = ANY(l.path)
+            FROM method_lineage l JOIN payment_method parent ON parent.id = l.primary_id
+            WHERE NOT l.cycle
+        )
+        SELECT count(*)
+        FROM payment_transaction t JOIN payment_provider p ON p.id = t.provider_id
+        LEFT JOIN payment_token token ON token.id = t.token_id
+        WHERE (%s IS NULL OR t.id = %s)
+          AND (p.code = 'appointment_razorpay' OR p.appointment_business_id IS NOT NULL
+               OR EXISTS (SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
+                          WHERE l.root_id = t.payment_method_id
+                            AND (l.cycle OR l.provider_id <> t.provider_id OR mp.code = 'appointment_razorpay'
+                                 OR mp.appointment_business_id IS NOT NULL))
+               OR (token.id IS NOT NULL AND (token.provider_id <> t.provider_id OR EXISTS (
+                    SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
+                    WHERE l.root_id = token.payment_method_id
+                      AND (l.cycle OR l.provider_id <> token.provider_id OR mp.code = 'appointment_razorpay'
+                           OR mp.appointment_business_id IS NOT NULL)))))
+          AND NOT (t.source_transaction_id IS NULL AND t.token_id IS NULL
+                   AND (SELECT count(*) FROM appointment_razorpay_payment_intent i
+                        WHERE i.transaction_id = t.id) = 1
+                   AND EXISTS (SELECT 1 FROM appointment_razorpay_payment_intent i
+                               JOIN payment_method m ON m.id = t.payment_method_id
+                               WHERE i.transaction_id = t.id AND i.provider_id = t.provider_id
+                                 AND i.amount = t.amount AND i.currency_id = t.currency_id
+                                 AND m.provider_id = t.provider_id AND m.code = 'appointment_razorpay'))
+    """, (transaction_id, transaction_id))
+    return env.cr.fetchone()[0]
 
 
 def _catalog_column_required(env, table, column):
@@ -79,9 +125,15 @@ def pre_init_hook(env):
     try:
         FernetCredentialCipher.from_environment(write_key_version=1)
     except Exception:
-        raise UserError(
-            "Appointment payment encryption is not configured. Set the approved versioned key environment before installation."
-        ) from None
+        # Absent configuration is not invalid configuration: a fresh
+        # install with no key variables at all may proceed and stays
+        # fail-closed (credential creation and readiness require a
+        # configured cipher). Present-but-invalid configuration — or a
+        # failed validation on an upgrade — still rejects installation.
+        if key_configuration_present():
+            raise UserError(
+                "Appointment payment encryption is not configured. Set the approved versioned key environment before installation."
+            ) from None
 def post_init_hook(env):
     """Fail closed on legacy payment relationships and missing catalog protections."""
     schema_columns = {
@@ -89,7 +141,8 @@ def post_init_hook(env):
         "appointment_business": {"id", "company_id"},
         "payment_method": {"id", "provider_id", "primary_payment_method_id"},
         "payment_token": {"id", "provider_id", "payment_method_id"},
-        "payment_transaction": {"id", "provider_id", "payment_method_id", "token_id"},
+        "payment_transaction": {"id", "provider_id", "payment_method_id", "token_id", "source_transaction_id", "amount", "currency_id"},
+        "appointment_razorpay_payment_intent": {"id", "transaction_id", "provider_id", "amount", "currency_id"},
         "appointment_razorpay_credential": {"business_id", "provider_id", "environment", "version", "encryption_key_version", "state", "verification_state", "key_id_encrypted", "key_secret_encrypted", "webhook_secret_encrypted"},
         "appointment_razorpay_credential_verification": {"business_id", "provider_id", "credential_id", "actor_id", "environment", "credential_version", "evidence_reference", "outcome", "verified_at"},
         "appointment_razorpay_webhook_route": {"business_id", "provider_id", "environment", "token_digest", "enabled", "generation"},
@@ -151,37 +204,35 @@ def post_init_hook(env):
           (SELECT count(*) FROM payment_transaction t
            JOIN payment_provider p ON p.id = t.provider_id
            LEFT JOIN payment_token token ON token.id = t.token_id
-           WHERE p.code = 'appointment_razorpay' OR p.appointment_business_id IS NOT NULL
-              OR (token.id IS NOT NULL AND token.provider_id <> t.provider_id AND (
-                    p.code = 'appointment_razorpay' OR p.appointment_business_id IS NOT NULL
-                    OR EXISTS (SELECT 1 FROM payment_provider tp WHERE tp.id = token.provider_id
-                               AND (tp.code = 'appointment_razorpay' OR tp.appointment_business_id IS NOT NULL))
-                    OR EXISTS (SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
-                               WHERE l.root_id = t.payment_method_id
-                                 AND (mp.code = 'appointment_razorpay'
-                                      OR mp.appointment_business_id IS NOT NULL))
-                    OR EXISTS (SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
-                               WHERE l.root_id = token.payment_method_id
-                                 AND (mp.code = 'appointment_razorpay'
-                                      OR mp.appointment_business_id IS NOT NULL))))
-              OR (token.id IS NOT NULL AND token.payment_method_id <> t.payment_method_id AND (
-                    p.code = 'appointment_razorpay' OR p.appointment_business_id IS NOT NULL
-                    OR EXISTS (SELECT 1 FROM payment_provider tp WHERE tp.id = token.provider_id
-                               AND (tp.code = 'appointment_razorpay' OR tp.appointment_business_id IS NOT NULL))
-                    OR EXISTS (SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
-                               WHERE l.root_id = token.payment_method_id
-                                 AND (mp.code = 'appointment_razorpay' OR mp.appointment_business_id IS NOT NULL))))
-              OR EXISTS (SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
-                         WHERE l.root_id = t.payment_method_id AND
-                           (l.cycle OR l.provider_id <> t.provider_id OR mp.code = 'appointment_razorpay'
-                            OR mp.appointment_business_id IS NOT NULL))
-              OR (token.id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
-                    WHERE l.root_id = token.payment_method_id AND
-                      (l.cycle OR l.provider_id <> token.provider_id OR mp.code = 'appointment_razorpay'
-                       OR mp.appointment_business_id IS NOT NULL))))
+           WHERE (
+             p.code = 'appointment_razorpay' OR p.appointment_business_id IS NOT NULL
+             OR EXISTS (SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
+                        WHERE l.root_id = t.payment_method_id
+                          AND (l.cycle OR l.provider_id <> t.provider_id
+                               OR mp.code = 'appointment_razorpay' OR mp.appointment_business_id IS NOT NULL))
+             OR (token.id IS NOT NULL AND (
+                 token.provider_id <> t.provider_id OR EXISTS (
+                   SELECT 1 FROM method_lineage l JOIN payment_provider mp ON mp.id = l.provider_id
+                   WHERE l.root_id = token.payment_method_id
+                     AND (l.cycle OR l.provider_id <> token.provider_id
+                          OR mp.code = 'appointment_razorpay' OR mp.appointment_business_id IS NOT NULL))))
+           )
+           AND NOT (
+             t.source_transaction_id IS NULL AND t.token_id IS NULL
+             AND (SELECT count(*) FROM appointment_razorpay_payment_intent i
+                  WHERE i.transaction_id = t.id) = 1
+             AND EXISTS (SELECT 1 FROM appointment_razorpay_payment_intent i
+                         JOIN payment_method m ON m.id = t.payment_method_id
+                         WHERE i.transaction_id = t.id
+                           AND i.provider_id = t.provider_id
+                           AND i.amount = t.amount
+                           AND i.currency_id = t.currency_id
+                           AND m.provider_id = t.provider_id
+                           AND m.code = 'appointment_razorpay')
+           ))
     """)
-    invalid_provider_count, bad_methods, bad_tokens, bad_transactions = env.cr.fetchone()
+    invalid_provider_count, bad_methods, bad_tokens, _ = env.cr.fetchone()
+    bad_transactions = _invalid_appointment_transaction_count(env)
     if any((duplicate_count, invalid_provider_count, bad_tokens, bad_transactions, bad_methods)):
         raise UserError(
             "Appointment payment preflight failed: provider_duplicates=%d provider_identity=%d "
@@ -216,16 +267,16 @@ def post_init_hook(env):
         ("appointment_razorpay_credential_audit", "actor_id", "res_users", "id"),
     )
     required_checks = (
-        ("payment_provider", "CHECK (((code = 'appointment_razorpay' AND appointment_business_id IS NOT NULL AND is_live IS NOT NULL AND company_id IS NOT NULL AND module_id IS NULL AND is_published IS FALSE) OR (code <> 'appointment_razorpay' AND appointment_business_id IS NULL)))"),
-        ("appointment_razorpay_credential", "CHECK (version > 0 AND encryption_key_version > 0)"),
-        ("appointment_razorpay_credential", "CHECK (state NOT IN ('verified_candidate', 'active', 'overlap') OR verification_state = 'verified')"),
-        ("appointment_razorpay_credential", "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)"),
-        ("appointment_razorpay_credential", "CHECK (state <> 'overlap' OR overlap_until IS NOT NULL)"),
-        ("appointment_razorpay_credential", "CHECK (state <> 'retired' OR retired_at IS NOT NULL)"),
-        ("appointment_razorpay_credential", "CHECK (state <> 'revoked' OR revoked_at IS NOT NULL)"),
-        ("appointment_razorpay_credential_verification", "CHECK (credential_version > 0)"),
-        ("appointment_razorpay_webhook_route", "CHECK (generation > 0)"),
-        ("appointment_razorpay_credential_audit", "CHECK ((credential_id IS NOT NULL AND route_id IS NULL) OR (credential_id IS NULL AND route_id IS NOT NULL))"),
+        ("payment_provider", "CHECK (((code = 'appointment_razorpay' AND appointment_business_id IS NOT NULL AND is_live IS NOT NULL AND company_id IS NOT NULL AND module_id IS NULL AND is_published IS FALSE) OR (code <> 'appointment_razorpay' AND appointment_business_id IS NULL)))", "_appointment_provider_identity_check"),
+        ("appointment_razorpay_credential", "CHECK (version > 0 AND encryption_key_version > 0)", "_credential_positive_version"),
+        ("appointment_razorpay_credential", "CHECK (state NOT IN ('verified_candidate', 'active', 'overlap') OR verification_state = 'verified')", "_credential_verified_state"),
+        ("appointment_razorpay_credential", "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)", "_credential_activation_facts"),
+        ("appointment_razorpay_credential", "CHECK (state <> 'overlap' OR overlap_until IS NOT NULL)", "_credential_overlap_fact"),
+        ("appointment_razorpay_credential", "CHECK (state <> 'retired' OR retired_at IS NOT NULL)", "_credential_retirement_fact"),
+        ("appointment_razorpay_credential", "CHECK (state <> 'revoked' OR revoked_at IS NOT NULL)", "_credential_revocation_fact"),
+        ("appointment_razorpay_credential_verification", "CHECK (credential_version > 0)", "_evidence_positive_version"),
+        ("appointment_razorpay_webhook_route", "CHECK (generation > 0)", "_route_generation_positive"),
+        ("appointment_razorpay_credential_audit", "CHECK ((credential_id IS NOT NULL AND route_id IS NULL) OR (credential_id IS NULL AND route_id IS NOT NULL))", "_audit_single_subject"),
     )
     required_columns = (
         ("appointment_razorpay_credential", "business_id"),
@@ -266,9 +317,9 @@ def post_init_hook(env):
     for table, column, target_table, target_column in required_foreign_keys:
         if not _catalog_has_restrictive_fk(env, table, column, target_table, target_column):
             missing_catalog.append(f"restrictive foreign key: {table}.{column}")
-    for table, expression in required_checks:
+    for table, expression, label in required_checks:
         if not _catalog_has_check(env, table, expression):
-            missing_catalog.append(f"check constraint: {table}")
+            missing_catalog.append(f"check constraint: {table}.{label}")
     for table, column in required_columns:
         if not _catalog_column_required(env, table, column):
             missing_catalog.append(f"required column: {table}.{column}")
@@ -278,18 +329,26 @@ def post_init_hook(env):
             % "; ".join(missing_catalog)
         )
 
-    try:
-        cipher = FernetCredentialCipher.from_environment(write_key_version=1)
-    except Exception:
-        raise UserError(
-            "Appointment payment encryption key configuration is invalid."
-        ) from None
     env.cr.execute(
         "SELECT DISTINCT encryption_key_version "
         "FROM appointment_razorpay_credential ORDER BY encryption_key_version"
     )
     required_versions = {row[0] for row in env.cr.fetchall()}
-    missing_versions = missing_stored_key_versions(required_versions, cipher.read_key_versions)
+    try:
+        cipher = FernetCredentialCipher.from_environment(write_key_version=1)
+    except Exception:
+        # Stored credentials make a configured cipher mandatory. With no
+        # stored credentials, only *present-but-invalid* configuration
+        # rejects install; wholly absent configuration installs fail-closed.
+        if required_versions or key_configuration_present():
+            raise UserError(
+                "Appointment payment encryption key configuration is invalid."
+            ) from None
+        cipher = None
+    missing_versions = (
+        missing_stored_key_versions(required_versions, cipher.read_key_versions)
+        if cipher is not None else ()
+    )
     if missing_versions:
         raise UserError(
             "Appointment payment encryption preflight failed: configured key versions are missing for stored credentials (%s)."

@@ -50,6 +50,70 @@ class TestCatalogValidators(unittest.TestCase):
         self.assertFalse(catalog_check_matches("CHECK ((generation > 0) OR enabled)", expected))
         self.assertFalse(catalog_check_matches("CHECK (other_generation > 0)", expected))
 
+    def test_check_constraint_postgresql_not_in_deparse_forms(self):
+        # Regression (H5 install failure): PostgreSQL deparses NOT IN as
+        # <> ALL (ARRAY[...]) or NOT (= ANY (...)); both must canonicalize
+        # to the declared not-in invariant, casts/parens included.
+        verified = ("CHECK (state NOT IN ('verified_candidate', 'active', 'overlap') "
+                    "OR verification_state = 'verified')")
+        self.assertTrue(catalog_check_matches(
+            "CHECK (((state)::text <> ALL ((ARRAY['verified_candidate'::text, "
+            "'active'::text, 'overlap'::text])::text[])) "
+            "OR (verification_state = 'verified'::text))", verified))
+        self.assertTrue(catalog_check_matches(
+            "CHECK ((NOT ((state)::text = ANY ((ARRAY['active'::text, "
+            "'overlap'::text])::text[]))) OR (activated_at IS NOT NULL))",
+            "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)"))
+        self.assertTrue(catalog_check_matches(
+            "CHECK ((state <> ALL (ARRAY['active', 'overlap'])) "
+            "OR (activated_at IS NOT NULL))",
+            "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)"))
+        self.assertTrue(catalog_check_matches(
+            "CHECK (((version > 0) AND (encryption_key_version > 0)))",
+            "CHECK (version > 0 AND encryption_key_version > 0)"))
+
+    def test_check_constraint_rejects_weakened_or_altered(self):
+        verified = ("CHECK (state NOT IN ('verified_candidate', 'active', 'overlap') "
+                    "OR verification_state = 'verified')")
+        # missing one enum value (in ALL form and literal form)
+        self.assertFalse(catalog_check_matches(
+            "CHECK (((state)::text <> ALL ((ARRAY['active'::text, 'overlap'::text])::text[])) "
+            "OR (verification_state = 'verified'::text))", verified))
+        self.assertFalse(catalog_check_matches(
+            "CHECK (state NOT IN ('active', 'overlap') OR verification_state = 'verified')",
+            verified))
+        # IN replacing NOT IN; AND replacing OR
+        self.assertFalse(catalog_check_matches(
+            "CHECK (((state)::text = ANY ((ARRAY['verified_candidate'::text, "
+            "'active'::text, 'overlap'::text])::text[])) "
+            "OR (verification_state = 'verified'::text))", verified))
+        self.assertFalse(catalog_check_matches(
+            "CHECK (state NOT IN ('verified_candidate', 'active', 'overlap') "
+            "AND verification_state = 'verified')", verified))
+        # incorrect NULL check; malformed/empty array; wrong operator
+        self.assertFalse(catalog_check_matches(
+            "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NULL)",
+            "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)"))
+        self.assertFalse(catalog_check_matches(
+            "CHECK ((state <> ALL (ARRAY[])) OR (activated_at IS NOT NULL))",
+            "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)"))
+        self.assertFalse(catalog_check_matches(
+            "CHECK ((state = ALL (ARRAY['active', 'overlap'])) OR (activated_at IS NOT NULL))",
+            "CHECK (state NOT IN ('active', 'overlap') OR activated_at IS NOT NULL)"))
+        # unrelated/other-table-style constraint cannot satisfy a required check
+        self.assertFalse(catalog_check_matches("CHECK (generation > 0)", verified))
+
+    def test_catalog_check_query_uses_odoo_comment_first_lookup(self):
+        # Source-level guard (hooks.py imports Odoo, so pure tests assert its
+        # structure): comment-first COALESCE like odoo/tools/sql.py, with the
+        # validated/type/table safeguards retained.
+        hooks = (Path(__file__).resolve().parents[1] / "models" / "hooks.py").read_text()
+        self.assertIn("COALESCE(d.description, pg_get_constraintdef(c.oid))", hooks)
+        self.assertIn("LEFT JOIN pg_description d ON c.oid = d.objoid", hooks)
+        self.assertIn("c.contype = 'c' AND c.convalidated", hooks)
+        self.assertIn("pg_table_is_visible(t.oid)", hooks)
+        self.assertIn("check constraint: {table}.{label}", hooks)
+
 
 if __name__ == "__main__":
     unittest.main()

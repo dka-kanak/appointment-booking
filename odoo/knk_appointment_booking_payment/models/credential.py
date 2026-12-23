@@ -9,7 +9,19 @@ from datetime import datetime
 from odoo import _, api, fields, models
 from odoo.exceptions import AccessError, UserError, ValidationError
 
-from ..services.encryption import CredentialScope, FernetCredentialCipher
+from ..services.encryption import CredentialScope, EncryptedCredential, FernetCredentialCipher
+from ..services.provider_adapter import (
+    ProviderRejected,
+    ProviderTimeout,
+    ProviderUnavailable,
+    get_default_adapter,
+)
+from ..services.verification import (
+    CredentialVerificationError,
+    CredentialVerificationEvidence,
+    apply_verification_evidence,
+    new_evidence_reference,
+)
 from ..services.routing import (
     RouteProvisioningResult,
     digest_route_token,
@@ -282,11 +294,125 @@ class AppointmentRazorpayCredential(models.Model):
                 expected_scope=scope,
             )
 
-    def _verify_with_provider(self):
-        """Fail closed until a separately authorized provider verifier exists."""
+    def _decrypt_secrets(self):
+        """Decrypt this credential's secrets inside the trusted boundary.
+
+        Returns (key_id, key_secret, webhook_secret). Callers must never log
+        or persist the plaintext. The cipher is constructed with the exact
+        stored encryption key version; scope is authenticated per field.
+        """
         self.ensure_one()
-        self._authorized_scope(self.business_id, self.provider_id)
-        raise UserError(_("Provider credential verification is not enabled in this module."))
+        credential = self.sudo()
+        cipher = FernetCredentialCipher.from_environment(
+            write_key_version=credential.encryption_key_version
+        )
+        values = []
+        for purpose, field_name in zip(
+            ("key_id", "key_secret", "webhook_secret"), _SECRET_FIELDS
+        ):
+            scope = CredentialScope(
+                credential.business_id.id,
+                credential.provider_id.id,
+                credential.environment,
+                credential.version,
+                purpose,
+            )
+            values.append(cipher.decrypt(
+                EncryptedCredential(
+                    credential.encryption_key_version, credential[field_name]),
+                expected_scope=scope,
+            ))
+        return tuple(values)
+
+    def _record_verification_evidence(self, evidence):
+        """Persist immutable verification evidence (service-internal only)."""
+        Verification = self.env["appointment.razorpay.credential.verification"]
+        record = super(AppointmentRazorpayVerification, Verification.sudo()).create({
+            "business_id": evidence.business_id,
+            "provider_id": evidence.provider_id,
+            "credential_id": self.id,
+            "environment": evidence.environment,
+            "credential_version": evidence.credential_version,
+            "evidence_reference": evidence.evidence_reference,
+            "outcome": "verified" if evidence.succeeded else "failed",
+            "verified_at": _datetime_to_odoo(evidence.verified_at),
+            "actor_id": self.env.user.id,
+        })
+        return record
+
+    def verify_with_adapter(self, adapter=None):
+        """Verify this pending credential through a provider adapter.
+
+        Fail-closed semantics: rejected credentials record failed evidence;
+        timeouts/unavailability record nothing and raise a sanitized error
+        (the evidence model has no 'unknown' outcome, so ambiguous results
+        must not create evidence). The default adapter has no transport
+        configured and therefore always fails closed until E7-B transport
+        is separately authorized; tests inject MockRazorpayAdapter.
+        """
+        self.ensure_one()
+        business, provider = self._authorized_scope(self.business_id, self.provider_id)
+        self._touch_configuration_scope(business, provider)
+        credential = self.sudo().browse(self.id).exists()
+        credential.invalidate_recordset()
+        adapter = adapter or get_default_adapter()
+        key_id, key_secret, _webhook = credential._decrypt_secrets()
+        try:
+            adapter.verify_credentials(key_id, key_secret)
+            succeeded = True
+        except ProviderRejected:
+            succeeded = False
+        except (ProviderTimeout, ProviderUnavailable):
+            raise UserError(_(
+                "Provider credential verification is unavailable; "
+                "the credential was not verified.")) from None
+        evidence = CredentialVerificationEvidence(
+            business_id=business.id,
+            provider_id=provider.id,
+            environment=credential.environment,
+            credential_version=credential.version,
+            succeeded=succeeded,
+            evidence_reference=new_evidence_reference(),
+            verified_at=datetime.now(timezone.utc),
+        )
+        latest = self.env["appointment.razorpay.credential.verification"].sudo().search([
+            ("credential_id", "=", credential.id),
+            ("credential_version", "=", credential.version),
+        ], order="verified_at desc, id desc", limit=1)
+        try:
+            transition = apply_verification_evidence(
+                evidence=evidence,
+                business_id=business.id,
+                provider_id=provider.id,
+                environment=credential.environment,
+                credential_version=credential.version,
+                current_state=credential.state,
+                current_verification_state=credential.verification_state,
+                existing_outcome=latest.outcome if latest else None,
+            )
+        except CredentialVerificationError:
+            raise ValidationError(_(
+                "Credential verification evidence is stale or inconsistent.")) from None
+        if not transition.changed:
+            credential._append_audit(
+                "verification_repeated", credential.state,
+                credential.state, "verified" if succeeded else "failed")
+            return credential.with_env(self.env(su=False))
+        with self.env.cr.savepoint():
+            record = credential._record_verification_evidence(evidence)
+            super(AppointmentRazorpayCredential, credential).write({
+                "state": transition.state,
+                "verification_state": transition.verification_state,
+            })
+            credential._append_audit(
+                "verification_succeeded" if succeeded else "verification_failed",
+                "verification_pending", transition.state,
+                "verified" if succeeded else "failed", verification=record)
+        return credential.with_env(self.env(su=False))
+
+    def _verify_with_provider(self):
+        """Verify via the configured adapter (fail-closed without transport)."""
+        return self.verify_with_adapter()
 
     def _activate_verified_candidate(self, *, expected_active_id, now):
         """Apply the pure lifecycle decision; transaction retries remain caller-owned."""
@@ -734,7 +860,8 @@ class AppointmentRazorpayAudit(models.Model):
         [(value, value.replace("_", " ").title()) for value in (
             "credential_created", "activation_repeated", "activated_replaced", "activated",
             "overlap_retired", "candidate_superseded", "revoked", "route_enabled", "route_disabled",
-            "verification_succeeded", "verification_failed", "route_provisioned", "route_rotated",
+            "verification_succeeded", "verification_failed", "verification_repeated",
+            "route_provisioned", "route_rotated",
         )], required=True, readonly=True, index=True,
     )
     old_state = fields.Char(readonly=True)

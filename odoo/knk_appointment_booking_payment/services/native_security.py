@@ -82,7 +82,55 @@ def catalog_check_matches(actual, expected):
             position += 1
             return token
 
+        def parse_array_values():
+            # Consume ALL/ANY array form deparsed by PostgreSQL for IN/NOT IN:
+            #   <> ALL (ARRAY['a', 'b'])            -> not-in node (caller maps)
+            #   = ANY ((ARRAY['a'])::text[])        -> any node (caller maps)
+            # PostgreSQL documents NOT IN as shorthand for <> ALL, and
+            # NOT (x IN y) == NOT (x = ANY y) in all cases, NULL semantics
+            # included; canonicalizing both to ("not-in", left, values) is
+            # therefore an exact equivalence, not an approximation.
+            take()  # 'all' or 'any'
+            take("(")
+            depth = 1
+            while peek() == "(":
+                take("(")
+                depth += 1
+            if peek() == "array":
+                take("array")
+                take("[")
+                values = [primary()]
+                while peek() == ",":
+                    take(",")
+                    values.append(primary())
+                take("]")
+            elif peek() and peek().startswith("'{") and peek().endswith("}'"):
+                token = take()
+                inner = token[1:-1][1:-1]  # strip quotes, then braces
+                if not inner:
+                    raise ValueError("unsupported check expression")
+                values = [("atom", "'" + v.replace("'", "''") + "'")
+                          for v in inner.split(",")]
+            else:
+                raise ValueError("unsupported check expression")
+            while depth > 0:
+                if peek() == ")":
+                    take(")")
+                    depth -= 1
+                elif peek() == "[":
+                    take("[")
+                    take("]")  # ::type[] cast residue (cast already stripped)
+                else:
+                    raise ValueError("unsupported check expression")
+            return tuple(values)
+
         def primary():
+            if peek() == "not":
+                take("not")
+                inner = primary()
+                if isinstance(inner, tuple) and len(inner) == 3 and inner[0] == "any":
+                    return ("not-in", inner[1], inner[2])
+                raise ValueError("unsupported check expression")
             if peek() == "(":
                 take("(")
                 value = disjunction()
@@ -121,6 +169,12 @@ def catalog_check_matches(actual, expected):
                 raise ValueError("unsupported check expression")
             if peek() in {"=", "<>", "!=", "<", ">", "<=", ">="}:
                 operator = take()
+                if peek() == "any" and operator == "=":
+                    return ("any", left, parse_array_values())
+                if peek() == "all" and operator == "<>":
+                    return ("not-in", left, parse_array_values())
+                if peek() in {"any", "all"}:
+                    raise ValueError("unsupported check expression")
                 return (operator, left, primary())
             return left
 
@@ -206,6 +260,16 @@ def ensure_identity_unchanged(current_id, target_id, label):
 
 def is_appointment_provider(code, business_id):
     return code == APPOINTMENT_PROVIDER_CODE or bool(business_id)
+
+
+def is_named_constraint_violation(exc, *, table_name, constraint_name):
+    """Match one PostgreSQL constraint failure from driver diagnostics."""
+    diagnostics = getattr(exc, "diag", None)
+    return bool(
+        diagnostics
+        and diagnostics.table_name == table_name
+        and diagnostics.constraint_name == constraint_name
+    )
 
 
 def transaction_token_provider_mismatch_is_appointment_related(

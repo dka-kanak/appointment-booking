@@ -1,7 +1,8 @@
 """Fail-closed isolation of appointment identities from native payment flows."""
 
 from odoo import api, models
-from odoo.exceptions import AccessError, ValidationError
+from odoo.exceptions import AccessError, ConcurrencyError, ValidationError
+from psycopg2.errors import UniqueViolation
 
 from ..services.native_security import (
     NativePaymentIsolationError,
@@ -13,10 +14,12 @@ from ..services.native_security import (
     effective_create_relations,
     normalize_one2many_commands,
     is_appointment_provider,
+    is_named_constraint_violation,
 )
 
 
 _APPOINTMENT_CODE = "appointment_razorpay"
+_APPOINTMENT_METHOD_UNIQUE_CONSTRAINT = "payment_method_provider_id_code_uniq"
 
 
 def _provider_is_appointment(provider):
@@ -68,6 +71,13 @@ def _transaction_is_appointment_scope(transaction):
             or _method_is_appointment_scope(transaction.token_id.payment_method_id)
         ))
     )
+
+
+def _source_is_appointment_scope(env, source_transaction_id):
+    if not source_transaction_id:
+        return False
+    source = env["payment.transaction"].sudo().browse(source_transaction_id).exists()
+    return bool(source and source.filtered(_transaction_is_appointment_scope))
 
 
 def _validate_brand_commands(env, primary_provider, commands, primary_method=None):
@@ -159,6 +169,8 @@ class PaymentTransaction(models.Model):
         # Validate the entire batch before native reference allocation, mode and partner snapshots,
         # provider-specific create hooks, or the inherited ORM create.
         for values in vals_list:
+            if _source_is_appointment_scope(self.env, values.get("source_transaction_id")):
+                raise AccessError("Native transactions cannot link to an appointment transaction.")
             relations = _effective_relations(
                 self, values, ("provider_id", "payment_method_id", "token_id")
             )
@@ -201,7 +213,35 @@ class PaymentTransaction(models.Model):
                 raise AccessError(str(exc)) from None
         return super().create(vals_list)
 
+    def _create_appointment_transaction(self, vals):
+        """Trusted creation path for the payment-intent service only.
+
+        Generic create above remains denied for appointment providers. This
+        private helper is callable only from server-side intent code after
+        booking ownership, readiness and lock checks; it validates that the
+        provider/method pair is genuinely appointment-scoped, then delegates
+        to the native create exactly once.
+        """
+        provider = _require_existing_relation(
+            _provider_for_id(self.env, vals.get("provider_id")),
+            "transaction provider", required=True)
+        method = _require_existing_relation(
+            _method_for_id(self.env, vals.get("payment_method_id")),
+            "transaction payment method", required=True)
+        if not _provider_is_appointment(provider) \
+                or method.provider_id != provider:
+            raise AccessError("Appointment transaction requires its appointment provider and method.")
+        allowed = {"provider_id", "payment_method_id", "partner_id", "amount", "currency_id"}
+        if set(vals) - allowed or not method or method.primary_payment_method_id or method.brand_ids:
+            raise AccessError("Appointment transaction method lineage is not valid for this flow.")
+        if method.code != _APPOINTMENT_CODE or not provider.appointment_business_id:
+            raise AccessError("Appointment transaction method lineage is not valid for this flow.")
+        return super(PaymentTransaction, self.sudo().with_context({})).create([dict(vals)])
+
     def write(self, vals):
+        if "source_transaction_id" in vals and _source_is_appointment_scope(
+                self.env, vals.get("source_transaction_id")):
+            raise AccessError("Native transactions cannot link to an appointment transaction.")
         if self.sudo().filtered(_transaction_is_appointment_scope):
             raise AccessError("Appointment transactions cannot use native lifecycle writes.")
         touches_identity = bool({"provider_id", "payment_method_id", "token_id"} & vals.keys())
@@ -315,6 +355,45 @@ class PaymentMethod(models.Model):
             except NativePaymentIsolationError as exc:
                 raise AccessError(str(exc)) from None
         return super().create(vals_list)
+
+    def _ensure_appointment_method(self, provider):
+        """Return (creating if needed) the appointment provider's method.
+
+        Trusted path for the payment-intent service only; generic create
+        above remains denied for appointment scope. The method is a plain
+        native record bound to the appointment provider, unpublished by
+        virtue of its provider, with no tokenization/express flags copied.
+        """
+        if not _provider_is_appointment(provider):
+            raise AccessError("Appointment method requires an appointment provider.")
+        existing = self.sudo().with_context(active_test=False).search([
+            ("provider_id", "=", provider.id),
+            ("code", "=", _APPOINTMENT_CODE),
+        ], limit=1)
+        if existing:
+            return existing
+        savepoint_entered = False
+        try:
+            with self.env.cr.savepoint():
+                savepoint_entered = True
+                return super(PaymentMethod, self.sudo().with_context({})).create([{
+                    "name": "Appointment Razorpay",
+                    "code": _APPOINTMENT_CODE,
+                    "provider_id": provider.id,
+                }])
+        except UniqueViolation as exc:
+            if not savepoint_entered or not is_named_constraint_violation(
+                exc,
+                table_name="payment_method",
+                constraint_name=_APPOINTMENT_METHOD_UNIQUE_CONSTRAINT,
+            ):
+                raise
+            # The savepoint has rolled back. Odoo's outer request/RPC retry
+            # rolls back this transaction and reruns the complete operation
+            # with a fresh REPEATABLE READ snapshot.
+            raise ConcurrencyError(
+                "Appointment payment method was concurrently created; retry the transaction."
+            ) from exc
 
     def write(self, vals):
         methods_sudo = self.sudo()

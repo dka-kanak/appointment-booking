@@ -120,6 +120,58 @@ class AppointmentBusiness(models.Model):
             active_credentials=credential_facts,
         )
 
+    def _is_razorpay_configured(self):
+        """Authoritative config predicate (merchant configuration exists).
+
+        True only with exactly one active test provider for this business
+        (exact company, unpublished) and exactly one active, verified,
+        decryptable test credential. Never raises for unauthorized callers
+        (DTO/public contexts): any failure is simply False (fail closed).
+        This does not imply Test Mode verification (see below).
+        """
+        self.ensure_one()
+        try:
+            providers = self.env["payment.provider"].sudo().with_context(
+                active_test=False).search([
+                    ("appointment_business_id", "=", self.id),
+                    ("code", "=", _PAYMENT_PROVIDER_CODE),
+                    ("is_live", "=", False),
+                ])
+            if len(providers) != 1:
+                return False
+            provider = providers
+            if not provider.active or provider.is_published \
+                    or provider.module_id \
+                    or provider.company_id != self.company_id:
+                return False
+            credentials = self.env["appointment.razorpay.credential"].sudo().search([
+                ("business_id", "=", self.id),
+                ("provider_id", "=", provider.id),
+                ("environment", "=", "test"),
+                ("state", "=", "active"),
+            ])
+            if len(credentials) != 1:
+                return False
+            credential = credentials
+            if credential.verification_state != "verified" \
+                    or credential.revoked_at or credential.retired_at:
+                return False
+            credential._check_ciphertexts_decryptable()
+            return True
+        except Exception:
+            return False
+
+    def _is_razorpay_test_mode_verified(self):
+        """Test Mode verification is NOT established until E7-B.
+
+        Deliberately always False in this phase: mocked/local verification
+        evidence is not Razorpay Test Mode verification. A future E7-B
+        phase must replace this with evidence-backed state under separate
+        approval. Customer-facing online availability therefore stays off.
+        """
+        self.ensure_one()
+        return False
+
     def _touch_payment_configuration(self):
         """Update the business row to serialize payment-scope mutations.
 

@@ -91,9 +91,12 @@ class TestProviderSourceGuards(unittest.TestCase):
         self.assertNotIn("@http.route", CREDENTIAL_SOURCE)
 
     def test_route_enablement_has_no_m2_consumer_and_future_contract_is_documented(self):
+        # Production source only: test fixtures may enable routes on
+        # disposable databases (M4 webhook HTTP tests); no production
+        # caller may enable a route.
         module_text = "\n".join(
             path.read_text() for path in MODULE_ROOT.rglob("*.py")
-            if "pure_tests" not in path.parts
+            if "pure_tests" not in path.parts and "tests" not in path.parts
         )
         deployment = (MODULE_ROOT / "DEPLOYMENT.md").read_text()
         self.assertEqual(module_text.count("._set_enabled("), 0)
@@ -113,12 +116,16 @@ class TestProviderSourceGuards(unittest.TestCase):
     def test_verification_application_is_disabled_without_trusted_provider_verifier(self):
         self.assertIn("class CredentialVerificationEvidence", VERIFICATION_SOURCE)
         self.assertIn("apply_verification_evidence", VERIFICATION_SOURCE)
-        self.assertNotIn("_record_verification_evidence", CREDENTIAL_SOURCE)
+        # M3: verification is recorded through the private service path; the
+        # default adapter has no transport and fails closed (E7-B gate).
+        self.assertIn("def _record_verification_evidence", CREDENTIAL_SOURCE)
+        self.assertIn("def verify_with_adapter", CREDENTIAL_SOURCE)
+        self.assertIn("get_default_adapter", CREDENTIAL_SOURCE)
         self.assertIn("verification_id", CREDENTIAL_SOURCE)
         self.assertIn("def _verify_with_provider(self)", CREDENTIAL_SOURCE)
         verify = CREDENTIAL_SOURCE.split("def _verify_with_provider(self):", 1)[1]
-        verify = verify.split("class AppointmentRazorpayVerification", 1)[0]
-        self.assertIn("raise UserError", verify)
+        verify = verify.split("def _activate_verified_candidate", 1)[0]
+        self.assertIn("verify_with_adapter", verify)
         self.assertNotIn("provider.request", CREDENTIAL_SOURCE)
 
     def test_keyring_reads_recorded_version_without_trial_fallback(self):
@@ -150,7 +157,10 @@ class TestProviderSourceGuards(unittest.TestCase):
     def test_verification_state_is_never_a_public_rpc_bypass(self):
         self.assertNotIn("def verify_credentials(", CREDENTIAL_SOURCE)
         self.assertNotIn("context.get(\"verified\")", CREDENTIAL_SOURCE)
-        self.assertNotIn("def _record_verification_evidence", CREDENTIAL_SOURCE)
+        # Evidence recording/decryption are private (underscore) model
+        # methods reachable only through the authorized service path.
+        self.assertIn("def _record_verification_evidence", CREDENTIAL_SOURCE)
+        self.assertIn("def _decrypt_secrets", CREDENTIAL_SOURCE)
 
     def test_no_serializable_bypass_context_or_plaintext_persistence(self):
         self.assertNotIn("with_context(appointment_", CREDENTIAL_SOURCE)
