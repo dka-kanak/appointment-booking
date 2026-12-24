@@ -638,3 +638,280 @@ class TestPublicReadController(HttpCase):
         self.assertIn('request_id', body['meta'])
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
+
+
+class TestServiceQuestionsController(HttpCase):
+    """Tests for GET /api/v1/services/{id}/questions (Release 1)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.Business = cls.env['appointment.business']
+        cls.Service = cls.env['appointment.service']
+        cls.Question = cls.env['appointment.question']
+        cls.manager = new_test_user(
+            cls.env, login='q_api_manager',
+            groups='knk_appointment_booking.group_appointment_manager')
+
+        cls.business_a = cls.Business.create({
+            'name': 'Questions Business A',
+            'manager_user_ids': [(6, 0, [cls.manager.id])],
+            'timezone': 'Asia/Kolkata',
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.business_b = cls.Business.create({
+            'name': 'Questions Business B',
+            'manager_user_ids': [(6, 0, [cls.manager.id])],
+            'timezone': 'Asia/Kolkata',
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.inactive_business = cls.Business.create({
+            'name': 'Inactive Questions Business',
+            'manager_user_ids': [(6, 0, [cls.manager.id])],
+            'timezone': 'UTC',
+            'booking_enabled': True,
+            'active': False,
+        })
+        cls.disabled_business = cls.Business.create({
+            'name': 'Disabled Questions Business',
+            'manager_user_ids': [(6, 0, [cls.manager.id])],
+            'timezone': 'UTC',
+            'booking_enabled': False,
+            'active': True,
+        })
+
+        cls.service_empty = cls.Service.create({
+            'name': 'No Questions Service',
+            'business_id': cls.business_a.id,
+            'duration': 30,
+            'price': 200.0,
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.service_a = cls.Service.create({
+            'name': 'Consultation',
+            'business_id': cls.business_a.id,
+            'duration': 30,
+            'price': 500.0,
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.service_other = cls.Service.create({
+            'name': 'Other Service A',
+            'business_id': cls.business_a.id,
+            'duration': 30,
+            'price': 300.0,
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.service_inactive = cls.Service.create({
+            'name': 'Inactive Consultation',
+            'business_id': cls.business_a.id,
+            'duration': 30,
+            'price': 500.0,
+            'booking_enabled': True,
+            'active': False,
+        })
+        cls.service_non_bookable = cls.Service.create({
+            'name': 'Non-Bookable Consultation',
+            'business_id': cls.business_a.id,
+            'duration': 30,
+            'price': 500.0,
+            'booking_enabled': False,
+            'active': True,
+        })
+        cls.service_in_inactive_biz = cls.Service.create({
+            'name': 'Service In Inactive Biz',
+            'business_id': cls.inactive_business.id,
+            'duration': 30,
+            'price': 500.0,
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.service_in_disabled_biz = cls.Service.create({
+            'name': 'Service In Disabled Biz',
+            'business_id': cls.disabled_business.id,
+            'duration': 30,
+            'price': 500.0,
+            'booking_enabled': True,
+            'active': True,
+        })
+        cls.service_b = cls.Service.create({
+            'name': 'Service B',
+            'business_id': cls.business_b.id,
+            'duration': 30,
+            'price': 400.0,
+            'booking_enabled': True,
+            'active': True,
+        })
+
+        # Active questions intentionally created out of sequence order.
+        cls.q_dropdown = cls.Question.create({
+            'name': 'Preferred Style',
+            'question_type': 'dropdown',
+            'is_required': True,
+            'selection_options': 'Classic\n  Modern  \n\nMinimal',
+            'sequence': 30,
+            'active': True,
+            'business_id': cls.business_a.id,
+            'service_ids': [(6, 0, [cls.service_a.id])],
+        })
+        cls.q_text_req = cls.Question.create({
+            'name': 'Allergies',
+            'question_type': 'text',
+            'is_required': True,
+            'selection_options': 'Ignored on text',
+            'sequence': 10,
+            'active': True,
+            'business_id': cls.business_a.id,
+            'service_ids': [(6, 0, [cls.service_a.id])],
+        })
+        cls.q_yesno_opt = cls.Question.create({
+            'name': 'First Visit?',
+            'question_type': 'yesno',
+            'is_required': False,
+            'sequence': 20,
+            'active': True,
+            'business_id': cls.business_a.id,
+            'service_ids': [(6, 0, [cls.service_a.id])],
+        })
+        cls.q_inactive = cls.Question.create({
+            'name': 'Retired Question',
+            'question_type': 'text',
+            'is_required': True,
+            'sequence': 5,
+            'active': False,
+            'business_id': cls.business_a.id,
+            'service_ids': [(6, 0, [cls.service_a.id])],
+        })
+        cls.q_other_service = cls.Question.create({
+            'name': 'Other Service Question',
+            'question_type': 'text',
+            'is_required': False,
+            'sequence': 1,
+            'active': True,
+            'business_id': cls.business_a.id,
+            'service_ids': [(6, 0, [cls.service_other.id])],
+        })
+        cls.q_biz_b = cls.Question.create({
+            'name': 'Business B Question',
+            'question_type': 'text',
+            'is_required': True,
+            'sequence': 1,
+            'active': True,
+            'business_id': cls.business_b.id,
+            'service_ids': [(6, 0, [cls.service_b.id])],
+        })
+
+    def _get(self, path):
+        return self.url_open(path, method='GET')
+
+    def test_valid_service_with_no_questions(self):
+        resp = self._get('/api/v1/services/%d/questions' % self.service_empty.id)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['data'], [])
+        self.assertEqual(body['meta']['total'], 0)
+        self.assertEqual(body['meta']['limit'], 0)
+        self.assertEqual(body['meta']['offset'], 0)
+        self.assertIn('request_id', body['meta'])
+        self.assertEqual(resp.headers.get('X-Request-ID'),
+                         body['meta']['request_id'])
+
+    def test_active_questions_ordering_options_and_safe_fields(self):
+        resp = self._get('/api/v1/services/%d/questions' % self.service_a.id)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        data = body['data']
+        self.assertEqual(body['meta']['total'], 3)
+        self.assertEqual([item['id'] for item in data], [
+            self.q_text_req.id,
+            self.q_yesno_opt.id,
+            self.q_dropdown.id,
+        ])
+        expected_keys = {
+            'id', 'name', 'question_type', 'is_required',
+            'selection_options', 'sequence',
+        }
+        for item in data:
+            self.assertEqual(set(item.keys()), expected_keys)
+        # Required text question ignores selection_options.
+        self.assertEqual(data[0], {
+            'id': self.q_text_req.id,
+            'name': 'Allergies',
+            'question_type': 'text',
+            'is_required': True,
+            'selection_options': [],
+            'sequence': 10,
+        })
+        # Optional yes/no question.
+        self.assertFalse(data[1]['is_required'])
+        self.assertEqual(data[1]['question_type'], 'yesno')
+        self.assertEqual(data[1]['selection_options'], [])
+        # Dropdown options trimmed with blank lines dropped.
+        self.assertEqual(data[2]['question_type'], 'dropdown')
+        self.assertTrue(data[2]['is_required'])
+        self.assertEqual(
+            data[2]['selection_options'], ['Classic', 'Modern', 'Minimal'])
+        # Inactive, other-service, and cross-business questions excluded.
+        names = [item['name'] for item in data]
+        self.assertNotIn('Retired Question', names)
+        self.assertNotIn('Other Service Question', names)
+        self.assertNotIn('Business B Question', names)
+        # No private/internal fields leaked.
+        for forbidden in ('business_id', 'company_id', 'service_ids',
+                          'active', '__last_update'):
+            self.assertNotIn(forbidden, resp.text)
+
+    def test_cross_business_question_link_isolated(self):
+        # Even if a bad link were forced directly in the join table, the
+        # endpoint filters strictly by service.business_id and company_id.
+        # Runs inside the HttpCase TestCursor so it sees setUpClass rows and
+        # rolls back automatically after the test.
+        self.env.cr.execute(
+            'INSERT INTO knk_question_service_rel (question_id, service_id) '
+            'VALUES (%s, %s)',
+            (self.q_biz_b.id, self.service_a.id))
+        self.service_a.invalidate_recordset(['question_ids'])
+        resp = self._get('/api/v1/services/%d/questions' % self.service_a.id)
+        self.assertEqual(resp.status_code, 200)
+        ids = [item['id'] for item in resp.json()['data']]
+        self.assertNotIn(self.q_biz_b.id, ids)
+
+    def test_inactive_non_bookable_and_unavailable_business_rejected(self):
+        for service in (
+            self.service_inactive,
+            self.service_non_bookable,
+            self.service_in_inactive_biz,
+            self.service_in_disabled_biz,
+        ):
+            resp = self._get('/api/v1/services/%d/questions' % service.id)
+            self.assertEqual(resp.status_code, 404, service.name)
+            body = resp.json()
+            self.assertEqual(body['error']['code'], 'NOT_FOUND')
+            self.assertNotIn(service.business_id.name, resp.text)
+
+    def test_invalid_service_ids_and_unsupported_query_params(self):
+        for path in (
+            '/api/v1/services/0/questions',
+            '/api/v1/services/999999/questions',
+        ):
+            resp = self._get(path)
+            self.assertEqual(resp.status_code, 404, path)
+            self.assertEqual(resp.json()['error']['code'], 'NOT_FOUND')
+        resp_alpha = self._get('/api/v1/services/not-an-id/questions')
+        self.assertEqual(resp_alpha.status_code, 404)
+        resp_extra = self._get(
+            '/api/v1/services/%d/questions?foo=bar' % self.service_a.id)
+        self.assertEqual(resp_extra.status_code, 422)
+        self.assertEqual(resp_extra.json()['error']['code'], 'VALIDATION_ERROR')
+
+    def test_no_public_orm_access_introduced(self):
+        from odoo.exceptions import AccessError
+        public_user = self.env.ref('base.public_user')
+        with self.assertRaises(AccessError):
+            self.Question.with_user(public_user).search([])
+        with self.assertRaises(AccessError):
+            self.Service.with_user(public_user).search([])

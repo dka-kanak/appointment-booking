@@ -220,3 +220,40 @@ class TestPaymentSecurityIntegration(TransactionCase):
         native = self.env(user=self.admin)["payment.provider"].search(
             [("code", "!=", "appointment_razorpay")], limit=1)
         self.assertGreaterEqual(len(native), 0)  # search itself must not raise
+
+    def test_retire_overlap_cron_uses_root_and_denies_unauthorized_users(self):
+        # XML definition binds the cron to base.user_root (verified statically
+        # in pure_tests/test_source_guards.py without requiring -u).
+        root = self.env.ref("base.user_root")
+
+        # Create an elapsed overlap credential in company_2 via private helpers.
+        from datetime import datetime, timedelta, timezone
+        cred_3 = self._make_credential(
+            self.manager_other_company, self.business_3, self.provider_3)
+        past = (datetime.now(timezone.utc) - timedelta(minutes=10)).replace(tzinfo=None)
+        from odoo.models import BaseModel
+        BaseModel.write(cred_3.sudo(), {
+            "state": "overlap",
+            "verification_state": "verified",
+            "activated_at": past - timedelta(hours=1),
+            "overlap_until": past,
+        })
+
+        # Unauthorized callers remain denied.
+        for user in (self.manager_1, self.manager_2, self.internal_plain, self.portal_user):
+            with self.assertRaises(AccessError, msg=user.login):
+                self.env(user=user)["appointment.razorpay.credential"].browse(
+                    cred_3.id)._retire_expired_overlap(now=datetime.now(timezone.utc))
+
+        # Running as base.user_root succeeds cleanly even across companies.
+        retired_count = self.env(user=root)[
+            "appointment.razorpay.credential"]._cron_retire_expired_overlaps()
+        self.assertGreaterEqual(retired_count, 1)
+        cred_3.invalidate_recordset()
+        self.assertEqual(cred_3.state, "retired")
+        self.assertTrue(cred_3.retired_at)
+        audits = self.env["appointment.razorpay.credential.audit"].sudo().search([
+            ("credential_id", "=", cred_3.id),
+            ("operation", "=", "overlap_retired"),
+        ])
+        self.assertEqual(len(audits), 1)

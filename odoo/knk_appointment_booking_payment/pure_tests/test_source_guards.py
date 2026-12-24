@@ -210,6 +210,7 @@ class TestProviderSourceGuards(unittest.TestCase):
         self.assertIn("payment_transaction", hooks)
         self.assertNotIn("pos_online_payment", hooks)
         self.assertIn("model._cron_retire_expired_overlaps()", cron)
+        self.assertIn('ref="base.user_root"', cron)
         self.assertIn("action_open_razorpay_credential_submission", views)
         for secret_name in ("key_secret_encrypted", "webhook_secret_encrypted", "token_digest"):
             self.assertNotIn(secret_name, views)

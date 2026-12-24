@@ -8,6 +8,7 @@ Endpoints:
 * GET /api/v1/businesses/{id}/services                (Group C2 — services for a business)
 * GET /api/v1/services/{id}                           (Group C3 — service detail)
 * GET /api/v1/services/{id}/staff                     (Group C6 — eligible staff)
+* GET /api/v1/services/{id}/questions                 (Release 1 — service booking questions)
 
 Controllers are thin: they query the ``appointment.service`` and
 ``appointment.staff`` models (read only, through ``sudo`` since public
@@ -57,7 +58,7 @@ def _service_item(service):
         'code': service.code or None,
         'category_id': service.category_id.id if service.category_id else None,
         'description': service.description or None,
-        'image_url': ('/web/image/appointment.service/%s/image' % service.id) if service.image else None,
+        'image_url': ('/api/v1/images/service/%s' % service.id) if service.image else None,
         'duration_minutes': service.duration or 0,
         'price': _money_str(service.price),
         'currency': service.currency_id.name or None,
@@ -95,11 +96,32 @@ def _staff_item_for_service(staff):
     return {
         'id': staff.id,
         'name': staff.name,
-        'profile_image_url': ('/web/image/appointment.staff/%s/profile_image' % staff.id) if staff.profile_image else None,
+        'profile_image_url': ('/api/v1/images/staff/%s' % staff.id) if staff.profile_image else None,
         'description': staff.description or None,
         'specialization': None,
         'experience_years': None,
         'booking_enabled': bool(staff.booking_enabled),
+    }
+
+
+def _question_item(question):
+    """Return the documented public DTO for a service booking question.
+
+    Exposes only safe customer-facing fields required to render the booking
+    form and submit ``answers`` to ``POST /api/v1/bookings``.
+    """
+    selection_options = (
+        question._get_selection_options()
+        if question.question_type == 'dropdown'
+        else []
+    )
+    return {
+        'id': question.id,
+        'name': question.name,
+        'question_type': question.question_type,
+        'is_required': bool(question.is_required),
+        'selection_options': selection_options,
+        'sequence': question.sequence,
     }
 
 
@@ -230,6 +252,49 @@ class ServiceController(http.Controller):
                 and member.booking_enabled
                 and member.business_id == service.business_id)
             items = [_staff_item_for_service(s) for s in eligible]
+            return success_response(
+                items, request_id, status=200,
+                pagination={'limit': len(items), 'offset': 0,
+                            'total': len(items)})
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)
+
+    # ------------------------------------------------------------------
+    # Release 1 — GET /api/v1/services/{id}/questions (booking questions)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/services/<int:service_id>/questions', type='http',
+                auth='public', methods=['GET'], csrf=False,
+                save_session=False)
+    def services_questions(self, service_id, **kwargs):
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs, {})
+            Service = request.env['appointment.service'].sudo()
+            service = Service.browse(service_id)
+            if (not service.exists()
+                    or not service.active
+                    or not service.booking_enabled
+                    or not service.business_id
+                    or not service.business_id.exists()
+                    or not service.business_id.active
+                    or not service.business_id.booking_enabled):
+                raise APIError('NOT_FOUND', 'Service not found.',
+                               http_status=404)
+
+            questions = service.question_ids.filtered(
+                lambda q: q.active
+                and q.business_id == service.business_id
+                and q.company_id == service.business_id.company_id
+            ).sorted(key=lambda q: (q.sequence, q.name or '', q.id))
+            items = [_question_item(q) for q in questions]
             return success_response(
                 items, request_id, status=200,
                 pagination={'limit': len(items), 'offset': 0,

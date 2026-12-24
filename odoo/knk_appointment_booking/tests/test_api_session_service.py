@@ -21,6 +21,7 @@ from odoo.exceptions import AccessError, ValidationError
 from odoo.tests.common import TransactionCase
 
 from ..services.appointment_session_service import (
+    ACCESS_TOKEN_TTL_SECONDS,
     SESSION_ACTIVITY_THROTTLE_SECONDS,
     SESSION_ABSOLUTE_TIMEOUT_SECONDS,
     SESSION_IDLE_TIMEOUT_SECONDS,
@@ -119,6 +120,119 @@ class TestAppointmentSessionService(TransactionCase):
         self.assertTrue(result['access_token'])
         self.assertTrue(result['refresh_token'])
         self.assertNotEqual(result['refresh_token'], refresh_token)
+
+    def test_initial_access_token_uses_1800s_ttl(self):
+        """create_session() and issue_access_token() default to 1800s TTL."""
+        session, _session_key, initial_access = self._start_session(now=T0)
+        session.invalidate_recordset()
+        self.assertEqual(ACCESS_TOKEN_TTL_SECONDS, 1800)
+        self.assertEqual(
+            session.access_token_expires_at,
+            T0 + timedelta(seconds=1800))
+        self.assertTrue(self.Service.authenticate_access_token(
+            initial_access, now=T0 + timedelta(seconds=1799),
+            token=self.SESSION_TOKEN))
+        self.assertFalse(self.Service.authenticate_access_token(
+            initial_access, now=T0 + timedelta(seconds=1800),
+            token=self.SESSION_TOKEN))
+
+        # Default ttl_seconds=None on issue_access_token() also uses 1800s.
+        default_token = self.Service.issue_access_token(
+            session, now=T0 + timedelta(seconds=10),
+            token=self.SESSION_TOKEN, touch=True)
+        session.invalidate_recordset()
+        self.assertEqual(
+            session.access_token_expires_at,
+            T0 + timedelta(seconds=1810))
+        self.assertTrue(self.Service.authenticate_access_token(
+            default_token, now=T0 + timedelta(seconds=1809),
+            token=self.SESSION_TOKEN))
+        self.assertFalse(self.Service.authenticate_access_token(
+            default_token, now=T0 + timedelta(seconds=1810),
+            token=self.SESSION_TOKEN))
+
+        # Session idle (30d) and absolute (90d) timeouts remain unchanged.
+        self.assertEqual(
+            session.idle_timeout_seconds, SESSION_IDLE_TIMEOUT_SECONDS)
+        self.assertEqual(
+            session.absolute_timeout_seconds, SESSION_ABSOLUTE_TIMEOUT_SECONDS)
+
+    def test_refreshed_access_token_uses_1800s_ttl_not_idle_timeout(self):
+        """Refresh enforces 1800s access TTL while keeping 30d/90d session."""
+        session, session_key, _access = self._start_session(now=T0)
+        refresh_token = self.Refresh._issue_initial(
+            session, session_key, SECRET, now=T0,
+            token=self.REFRESH_TOKEN)
+        t_refresh = T0 + timedelta(seconds=60)
+        with patch.dict(os.environ, {'KNK_ABOOK_AUTH_SECRET': SECRET}):
+            result = self.Service.refresh_access_token(
+                refresh_token, now=t_refresh, token=self.SESSION_TOKEN)
+        self.assertEqual(result['outcome'], self.Refresh.OUTCOME_ROTATED)
+        refreshed_access = result['access_token']
+        session.invalidate_recordset()
+        # Access token expires in 1800s, NOT 30-day idle timeout.
+        self.assertEqual(
+            session.access_token_expires_at,
+            t_refresh + timedelta(seconds=1800))
+        self.assertLess(
+            session.access_token_expires_at,
+            t_refresh + timedelta(seconds=SESSION_IDLE_TIMEOUT_SECONDS))
+        # Session idle (30d) and absolute (90d) timeouts remain unchanged.
+        self.assertEqual(
+            session.idle_timeout_seconds, SESSION_IDLE_TIMEOUT_SECONDS)
+        self.assertEqual(
+            session.idle_expires_at,
+            t_refresh + timedelta(seconds=SESSION_IDLE_TIMEOUT_SECONDS))
+        self.assertEqual(
+            session.absolute_timeout_seconds, SESSION_ABSOLUTE_TIMEOUT_SECONDS)
+        self.assertEqual(
+            session.expires_at,
+            T0 + timedelta(seconds=SESSION_ABSOLUTE_TIMEOUT_SECONDS))
+        # Valid right before 1800s; rejected at exact 1800s boundary.
+        self.assertTrue(self.Service.authenticate_access_token(
+            refreshed_access, now=t_refresh + timedelta(seconds=1799),
+            token=self.SESSION_TOKEN))
+        self.assertFalse(self.Service.authenticate_access_token(
+            refreshed_access, now=t_refresh + timedelta(seconds=1800),
+            token=self.SESSION_TOKEN))
+
+    def test_refresh_grace_access_token_ttl_and_no_session_slide(self):
+        """Grace replay keeps 1800s access TTL and does not slide session."""
+        session, session_key, _access = self._start_session(now=T0)
+        token1 = self.Refresh._issue_initial(
+            session, session_key, SECRET, now=T0,
+            token=self.REFRESH_TOKEN)
+        t_rot = T0 + timedelta(seconds=10)
+        t_grace = T0 + timedelta(seconds=25)
+        with patch.dict(os.environ, {'KNK_ABOOK_AUTH_SECRET': SECRET}):
+            rot = self.Service.refresh_access_token(
+                token1, now=t_rot, token=self.SESSION_TOKEN)
+            session.invalidate_recordset()
+            last_used_after_rot = session.last_used_at
+            idle_after_rot = session.idle_expires_at
+            abs_after_rot = session.expires_at
+
+            grace = self.Service.refresh_access_token(
+                token1, now=t_grace, token=self.SESSION_TOKEN)
+        self.assertEqual(grace['outcome'], self.Refresh.OUTCOME_GRACE)
+        self.assertEqual(grace['refresh_token'], rot['refresh_token'])
+        session.invalidate_recordset()
+        self.assertEqual(
+            session.access_token_expires_at,
+            t_grace + timedelta(seconds=1800))
+        self.assertEqual(session.last_used_at, last_used_after_rot)
+        self.assertEqual(session.idle_expires_at, idle_after_rot)
+        self.assertEqual(session.expires_at, abs_after_rot)
+
+        # Replay after 60s grace window still revokes the lineage.
+        with patch.dict(os.environ, {'KNK_ABOOK_AUTH_SECRET': SECRET}):
+            reused = self.Service.refresh_access_token(
+                token1, now=t_rot + timedelta(seconds=61),
+                token=self.SESSION_TOKEN)
+        self.assertEqual(reused['outcome'], self.Refresh.OUTCOME_REUSED)
+        session.invalidate_recordset()
+        self.assertEqual(session.state, 'revoked')
+        self.assertEqual(session.revoke_reason, 'refresh_reuse')
 
     def test_refresh_does_not_extend_absolute_expiry(self):
         session, session_key, _access = self._start_session(

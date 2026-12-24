@@ -395,6 +395,74 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 - **Auth:** Public. **Response data item (PRD §5.9):** `{ "id", "name", "profile_image_url", "specialization", "experience_years", "booking_enabled" }` — only staff assigned to the service **and** with online booking enabled (PRD §4.5).
 - **Business rules:** Availability status is **not** embedded here (it is date-dependent); use §5 endpoints. “Any Available Staff” is represented by omitting `staff_id` in availability/booking calls (PRD §5.9).
 
+### 4.7 `GET /services/{service_id}/questions` — Custom booking questions for a service
+
+- **Auth:** Public (read-only; no public ORM ACLs granted).
+- **Response data item (PRD §5.11, §11.5):** `{ "id", "name", "question_type", "is_required", "selection_options", "sequence" }` wrapped in the standard `{ "data": [...], "meta": { "request_id", "limit", "offset", "total" } }` envelope.
+  - `question_type`: `text`, `multiline_text`, `dropdown`, or `yesno`.
+  - `selection_options`: array of trimmed non-empty strings for `dropdown` questions; `[]` for all other question types.
+- **Ordering:** `sequence` ascending, then `name`, then `id`.
+- **Filtering & isolation:** Only active questions belonging to the service's own business and company are returned; inactive questions are excluded.
+- **Errors:** `404 NOT_FOUND` for invalid, missing, inactive, or non-bookable services, and for services whose business is inactive or booking-disabled (no private business/service details exposed); `422 VALIDATION_ERROR` for unsupported query parameters.
+- **Booking integration:** Submit customer answers via `POST /api/v1/bookings` (§5.4) using the canonical typed list form, one entry per answered question:
+
+```json
+{
+  "answers": [
+    { "question_id": 12, "value": "My answer" },
+    { "question_id": 13, "value": true },
+    { "question_id": 14, "value": "Option A" }
+  ]
+}
+```
+
+The `value` type is determined by the question's `question_type`; there are no per-type field names (no `text_value`, `selection_value`, or `boolean_value`):
+
+| `question_type` | Required `value` |
+|---|---|
+| `text` | JSON string |
+| `multiline_text` | JSON string (newlines allowed) |
+| `dropdown` | JSON string equal to one of the question's `selection_options` (exact, trimmed option match) |
+| `yesno` | JSON boolean (`true` or `false`) |
+
+- **Validation rules:** Values are never silently coerced — a string is not accepted for a `yesno` question and a boolean is not accepted for a text/dropdown question; a dropdown value that is not one of the question's `selection_options` is rejected. Every question with `is_required: true` must be answered. Each question may be answered at most once: if the submitted `answers` array contains the same `question_id` more than once, the entire request is rejected with `422 VALIDATION_ERROR` (standard §1.5 error envelope) and no booking or answer is persisted — a duplicate is never silently accepted, collapsed, or resolved by taking the first or last value. The same `422 VALIDATION_ERROR` is returned when any answer value fails the type/option rules or a required answer is missing; in every case no booking is created.
+- **Question deactivated after fetch:** If the customer fetched active questions from this endpoint and a question is deactivated before the booking is submitted, the stale question is no longer part of the service's current active question set, so `POST /bookings` rejects the stale answer with `422 VALIDATION_ERROR` (standard §1.5 error envelope) and no booking is created; a stale answer is never silently accepted. Clients must refetch this endpoint to obtain the current active question list and let the customer resubmit updated answers.
+
+---
+
+### 4.8 `GET /api/v1/images/{kind}/{record_id}` — Customer-authenticated image delivery
+
+- **Auth:** Customer Bearer token (Authorization header). Session is validated on every request via `require_access_token` (§1.6). Missing, invalid, expired or revoked tokens return `401 UNAUTHENTICATED`. No token is ever placed in the URL or query parameters.
+- **Path parameters:** `kind` is a fixed server-side allowlist — never a client-supplied model or field name. `record_id` is an integer record identifier.
+- **Supported kinds:**
+
+  | Kind | Model / field | Max width |
+  |---|---|---|
+  | `business-logo` | `appointment.business` / `logo` | 256px |
+  | `business-cover` | `appointment.business` / `cover_image` | 1024px |
+  | `service` | `appointment.service` / `image` | 800px |
+  | `category` | `appointment.service.category` / `image` | 256px |
+  | `staff` | `appointment.staff` / `profile_image` | 256px |
+
+- **Authorization / visibility rules:**
+  - `business-logo` / `business-cover`: business must be `active` and `booking_enabled`.
+  - `service`: service must be `active` and `booking_enabled`, under a visible business.
+  - `category`: category must be `active`, under a visible business.
+  - `staff`: staff must be `active` and `booking_enabled`, under a visible business (active + booking-enabled).
+  - Only active, enabled and customer-visible staff may have profile images served. Inactive, hidden or unassigned staff records return `404 NOT_FOUND`.
+  - No public Odoo ACLs or record rules are widened. `sudo()` is used only after customer authentication and authorization.
+  - No arbitrary model or field access: unknown kinds return `404 NOT_FOUND` before authentication.
+
+- **Responses:**
+  - `200`: Image bytes with the correct MIME type (via Odoo `ir.binary` image stream). Bounded resize variant applied per kind. `Cache-Control: private, max-age=300` — never public or immutable.
+  - `401 UNAUTHENTICATED`: Missing, invalid, expired or revoked Bearer token.
+  - `404 NOT_FOUND`: Unknown kind, missing/invisible record, or empty/missing image field. Controlled JSON error — never Odoo's generic `/web/image` placeholder.
+  - `500 INTERNAL_ERROR`: Unexpected server error (no internals leaked).
+
+- **Caching:** Responses carry `Cache-Control: private, max-age=300`. Bytes are never shared-cacheable. Revocation takes effect on the next request. Already-cached bytes in the Flutter client cannot be remotely revoked immediately; the client clears its image cache on logout and definitive session invalidation.
+
+- **Security restrictions:** No tokens in URLs. No public ACL or record-rule changes. No exposure of arbitrary or private staff records. Staff image access follows the same customer-visible visibility rules as the public staff read endpoints (§4.6).
+
 ---
 
 ## 5. Availability and booking endpoints
@@ -457,13 +525,17 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
   "start_time": "09:00",
   "payment_option": "online",
   "customer_notes": "Please confirm before arrival",
-  "answers": [ { "question_id": 3, "text_value": "Sensitive skin" } ]
+  "answers": [
+    { "question_id": 12, "value": "Sensitive skin" },
+    { "question_id": 13, "value": true },
+    { "question_id": 14, "value": "Option A" }
+  ]
 }
 ```
 
-`payment_option` is **required** when the server-calculated final payable amount is positive; the exact enum is `online` (Razorpay, 100% of the payable amount) or `pay_at_business`. For zero payable, omit the field or send `null`; the server stores `NULL` and returns `null`, keeps `payment_status: "unpaid"`, and creates no transaction or payment hold. Zero payable is not a third option (PRD §9.5). `staff_id` may be `null` (Any Available Staff — server assigns per PRD §5.9). `answers` carries custom-question responses (PRD §4.7/§11.5–11.6) using typed value fields per question type (**PROPOSAL:** field per type — `text_value`, `selection_value`, `boolean_value` — approval required). **No customer ID, price, payable amount, payment requirement, duration or payment-status fields are accepted.**
+`payment_option` is **required** when the server-calculated final payable amount is positive; the exact enum is `online` (Razorpay, 100% of the payable amount) or `pay_at_business`. For zero payable, omit the field or send `null`; the server stores `NULL` and returns `null`, keeps `payment_status: "unpaid"`, and creates no transaction or payment hold. Zero payable is not a third option (PRD §9.5). `staff_id` may be `null` (Any Available Staff — server assigns per PRD §5.9). `answers` carries custom-question responses (PRD §4.7/§11.5–11.6) using the canonical `{ "question_id", "value" }` list form defined in §4.7 — the `value` type is determined by the question type (`string` for text/multiline_text/dropdown, boolean for yesno), and there are no per-type field names. `answers` is optional: omitting the field is equivalent to sending an empty array (`"answers": []`). Explicit `null`, the object/dictionary form, or any other non-array value is invalid and returns `422 VALIDATION_ERROR`. Services with no questions, or with only optional questions, may be booked without answers; missing answers for any required active question return `422 VALIDATION_ERROR` with no booking created. **No customer ID, price, payable amount, payment requirement, duration or payment-status fields are accepted.**
 - **Example response (201; idempotent replay 200):** §1.4 shape with the Booking DTO (§5.10). For `pay_at_business` and zero-payable bookings, `status` is `confirmed` or `pending_confirmation` per business confirmation mode, with `payment_status: "unpaid"`, `hold_active: false`, `hold_expires_at: null`, `payment_reference: null`, and no transaction. For `online` (Group E), `status` is `pending_payment` with a hold expiry (default 10 minutes, configurable in Odoo Settings); `hold_active` is true only while `hold_expires_at` is in the future, and the status remains `pending_payment` after expiry. Booking `status` and `payment_status` are distinct; verified payment truth passes through the dedicated business-aware transition (§7).
-- **Validation:** service active + online-booking enabled; staff assigned to service (or any-available assignment exists); date/time not past, within horizon, ≥ minimum notice; `payment_option` allowed for this business/service.
+- **Validation:** service active + online-booking enabled; staff assigned to service (or any-available assignment exists); date/time not past, within horizon, ≥ minimum notice; `payment_option` allowed for this business/service; `answers` follow the per-type value rules, required-question, duplicate-answer, and inactive-after-fetch rejection in §4.7 (all `422 VALIDATION_ERROR`).
 - **Errors:** `401`, `409 SLOT_UNAVAILABLE`/`BOOKING_CONFLICT` (slot taken at re-validation — client must return to slot selection, PRD §6), `422 VALIDATION_ERROR` (e.g. missing option on a payable booking with an available option, or malformed/unknown option), `422 PAYMENT_REQUIRED` (positive payable amount but no available option), `422 PAYMENT_OPTION_NOT_AVAILABLE` (requested supported option unavailable but another is available).
 - **Backend boundary:** the controller derives the customer from the authenticated principal and delegates to the booking service, which claims/replays the dedicated idempotency request and calls the private atomic reservation method inside the request transaction. Do not trust a client-supplied customer ID. Odoo's HTTP retry boundary must cover the complete operation after serialization failures.
 - **Business rules (all mandatory):** single server transaction (PRD §4.9): recalculate availability → lock/check interval → create only if still free → price/duration snapshot from Odoo; cancelled slots are released; `pending_payment` holds stop blocking at expiry without changing status (PRD §9.6).
@@ -941,7 +1013,6 @@ The following items remain genuinely unapproved and require separate product-own
 - Password-login enablement (`/auth/login`, `/auth/forgot-password`, reset-password)
 - Public (unauthenticated) business/service browsing auth (Stage 5)
 - Opaque public UUIDs vs integer ids in v1 (pre-launch)
-- Custom-question answer payload typing (typed value fields per question type)
 - Multi-business deployment: shared DB + record rules vs separate DBs (assumed shared DB)
 - Flutter state management: Riverpod vs Bloc (Stage 8)
 - Environment naming/ports (staging DB name, test port, production DB)

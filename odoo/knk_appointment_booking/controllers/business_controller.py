@@ -36,8 +36,8 @@ def _business_list_item(business):
     return {
         'id': business.id,
         'name': business.name,
-        'logo_url': ('/web/image/appointment.business/%s/logo' % business.id) if business.logo else None,
-        'cover_image_url': ('/web/image/appointment.business/%s/cover_image' % business.id) if business.cover_image else None,
+        'logo_url': ('/api/v1/images/business-logo/%s' % business.id) if business.logo else None,
+        'cover_image_url': ('/api/v1/images/business-cover/%s' % business.id) if business.cover_image else None,
         'category': None,
         'city': business.city or None,
         'timezone': business.timezone or 'UTC',
@@ -55,8 +55,8 @@ def _business_detail(business):
     return {
         'id': business.id,
         'name': business.name,
-        'logo_url': ('/web/image/appointment.business/%s/logo' % business.id) if business.logo else None,
-        'cover_image_url': ('/web/image/appointment.business/%s/cover_image' % business.id) if business.cover_image else None,
+        'logo_url': ('/api/v1/images/business-logo/%s' % business.id) if business.logo else None,
+        'cover_image_url': ('/api/v1/images/business-cover/%s' % business.id) if business.cover_image else None,
         'category': None,
         'city': business.city or None,
         'timezone': business.timezone or 'UTC',

@@ -358,11 +358,16 @@ class BookingController(http.Controller):
 
             # Answers: canonical [{question_id, value}] list form only
             # (generic typed `value` per question type; dict form rejected).
-            answers_input = body.get('answers', {})
-            if answers_input is None:
-                answers_input = {}
+            # The field is optional: an absent key normalizes to an empty
+            # list, while an explicit null or any other non-list value is
+            # rejected by the isinstance check below (422).
+            if 'answers' not in body:
+                answers_input = []
+            else:
+                answers_input = body['answers']
             if isinstance(answers_input, list):
                 answers = {}
+                seen_question_ids = set()
                 for item in answers_input:
                     if (not isinstance(item, dict)
                             or 'question_id' not in item
@@ -371,7 +376,20 @@ class BookingController(http.Controller):
                             'VALIDATION_ERROR',
                             'Each answer must have question_id and value.',
                             http_status=422)
-                    answers[str(item['question_id'])] = item['value']
+                    # Duplicate question_id entries are rejected before the
+                    # answers are keyed into a dict (which would otherwise
+                    # silently collapse them); the client must submit at most
+                    # one answer per question.
+                    key = str(item['question_id'])
+                    if key in seen_question_ids:
+                        raise APIError(
+                            'VALIDATION_ERROR',
+                            'Each question may be answered only once.',
+                            http_status=422,
+                            details={'fields': {'answers': 'Duplicate '
+                                      'question_id %s.' % item['question_id']}})
+                    seen_question_ids.add(key)
+                    answers[key] = item['value']
             else:
                 raise APIError('VALIDATION_ERROR',
                                'answers must be an array of '

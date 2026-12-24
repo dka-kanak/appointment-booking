@@ -39,6 +39,7 @@ from ..services.auth_security import hash_token
 # Approved WP2-C session lifetime policy values (product owner security
 # policy).  These are centrally defined here so no caller can bypass them
 # by supplying different timeout values to the underlying model methods.
+ACCESS_TOKEN_TTL_SECONDS = 1800              # 30 minutes
 SESSION_IDLE_TIMEOUT_SECONDS = 2592000       # 30 days
 SESSION_ABSOLUTE_TIMEOUT_SECONDS = 7776000   # 90 days
 SESSION_ACTIVITY_THROTTLE_SECONDS = 300      # 5 minutes
@@ -100,7 +101,7 @@ class AppointmentSessionService(models.AbstractModel):
             session_key=session_key, token=TOKEN)
 
         access_token = session._issue_access_token(
-            SESSION_IDLE_TIMEOUT_SECONDS, now=now, token=TOKEN, touch=True)
+            ACCESS_TOKEN_TTL_SECONDS, now=now, token=TOKEN, touch=True)
 
         return session, session_key, access_token
 
@@ -113,16 +114,16 @@ class AppointmentSessionService(models.AbstractModel):
                            touch=True, token=None):
         """Issue a new opaque access token for a session.
 
-        ``ttl_seconds`` defaults to the approved idle timeout so the access
-        token lifetime matches the session idle window.  ``touch=False``
-        leaves ``last_used_at`` and ``idle_expires_at`` unchanged (used by
-        refresh-grace replays).
+        ``ttl_seconds`` defaults to ``ACCESS_TOKEN_TTL_SECONDS`` (1800s /
+        30 minutes), distinct from the 30-day session idle window.
+        ``touch=False`` leaves ``last_used_at`` and ``idle_expires_at``
+        unchanged (used by refresh-grace replays).
         """
         Session = self._session_model()
         TOKEN = Session._INTERNAL_TOKEN
         session.ensure_one()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        ttl_seconds = ttl_seconds or SESSION_IDLE_TIMEOUT_SECONDS
+        ttl_seconds = ttl_seconds or ACCESS_TOKEN_TTL_SECONDS
         return session._issue_access_token(
             ttl_seconds, now=now, token=TOKEN, touch=touch)
 
@@ -222,7 +223,7 @@ class AppointmentSessionService(models.AbstractModel):
             refresh_token, now=now, token=Refresh._INTERNAL_TOKEN)
         if outcome in (Refresh.OUTCOME_ROTATED, Refresh.OUTCOME_GRACE):
             access_token = session._issue_access_token(
-                SESSION_IDLE_TIMEOUT_SECONDS, now=now, token=TOKEN,
+                ACCESS_TOKEN_TTL_SECONDS, now=now, token=TOKEN,
                 touch=(outcome == Refresh.OUTCOME_ROTATED))
             return {
                 'outcome': outcome,

@@ -24,6 +24,7 @@ from datetime import datetime, timedelta
 
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
+from odoo.tools import config
 
 from ..models.appointment_device import (
     hash_device_token, _device_encryption_key)
@@ -31,6 +32,13 @@ from ..models.appointment_notification_delivery import (
     AppointmentNotificationDelivery)
 
 _logger = logging.getLogger(__name__)
+
+# Registered device platform -> notification delivery provider mapping.
+PLATFORM_PUSH_PROVIDERS = {
+    'ios': 'apns',
+    'android': 'fcm',
+}
+PROVIDER_PUSH_PLATFORMS = {v: k for k, v in PLATFORM_PUSH_PROVIDERS.items()}
 
 
 class AppointmentNotificationDeliveryService(models.AbstractModel):
@@ -193,6 +201,47 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
     # ------------------------------------------------------------------
 
     @api.model
+    def _resolve_push_device(self, customer, preferred_platform=None,
+                             device_model=None):
+        """Return an active registered device for ``customer``, if any.
+
+        When ``preferred_platform`` is a supported mobile platform, prefer an
+        active device matching that platform; otherwise fall back to the most
+        recently used active device with a supported platform.
+        """
+        Device = device_model or self._device_model()
+        supported = tuple(PLATFORM_PUSH_PROVIDERS)
+        if preferred_platform in PLATFORM_PUSH_PROVIDERS:
+            device = Device.search([
+                ('customer_id', '=', customer.id),
+                ('active', '=', True),
+                ('platform', '=', preferred_platform),
+            ], order='last_used_at desc, id desc', limit=1)
+            if device:
+                return device
+        return Device.search([
+            ('customer_id', '=', customer.id),
+            ('active', '=', True),
+            ('platform', 'in', supported),
+        ], order='last_used_at desc, id desc', limit=1)
+
+    @api.model
+    def _resolve_push_provider(self, customer, booking=None):
+        """Map the customer's registered active device platform to a provider.
+
+        Returns ``'fcm'`` for Android, ``'apns'`` for iOS, or ``None`` when no
+        active supported device is registered (safe no-device behavior).
+        """
+        preferred = None
+        if booking is not None and booking.booking_source in PLATFORM_PUSH_PROVIDERS:
+            preferred = booking.booking_source
+        device = self._resolve_push_device(
+            customer, preferred_platform=preferred)
+        if not device:
+            return None
+        return PLATFORM_PUSH_PROVIDERS.get(device.platform)
+
+    @api.model
     def _event_key(self, prefix, booking_id):
         """Build a stable deduplication key for a booking event."""
         return '%s|%s' % (prefix, booking_id)
@@ -222,7 +271,8 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             provider_message_id=None, now=now, token=TOKEN)
         # Push delivery record (pending; processed by outbox worker)
         self._create_delivery(
-            notification, 'push', provider='apns',
+            notification, 'push',
+            provider=self._resolve_push_provider(customer, booking=booking),
             provider_message_id=None, now=now, token=TOKEN)
         return notification
 
@@ -247,7 +297,8 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
         self._create_delivery(
-            notification, 'push', provider='apns',
+            notification, 'push',
+            provider=self._resolve_push_provider(customer, booking=booking),
             provider_message_id=None, now=now, token=TOKEN)
         return notification
 
@@ -274,7 +325,8 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
         self._create_delivery(
-            notification, 'push', provider='apns',
+            notification, 'push',
+            provider=self._resolve_push_provider(customer, booking=booking),
             provider_message_id=None, now=now, token=TOKEN)
         return notification
 
@@ -299,7 +351,8 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
         self._create_delivery(
-            notification, 'push', provider='apns',
+            notification, 'push',
+            provider=self._resolve_push_provider(customer, booking=booking),
             provider_message_id=None, now=now, token=TOKEN)
         return notification
 
@@ -324,7 +377,8 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             notification, 'in_app', provider=None,
             provider_message_id=None, now=now, token=TOKEN)
         self._create_delivery(
-            notification, 'push', provider='apns',
+            notification, 'push',
+            provider=self._resolve_push_provider(customer, booking=booking),
             provider_message_id=None, now=now, token=TOKEN)
         return notification
 
@@ -412,11 +466,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         notification = delivery.notification_id
         device = None
         if delivery.channel == 'push':
-            device = Device.search([
-                ('customer_id', '=', notification.customer_id.id),
-                ('active', '=', True),
-                ('platform', '=', 'ios'),
-            ], limit=1)
+            preferred = PROVIDER_PUSH_PLATFORMS.get(delivery.provider)
+            device = self._resolve_push_device(
+                notification.customer_id, preferred_platform=preferred,
+                device_model=Device)
 
         try:
             if delivery.channel == 'push' and device:
@@ -485,11 +538,10 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             device_active = False
             device_hash = None
             if delivery.channel == 'push':
-                device = Device.search([
-                    ('customer_id', '=', notification.customer_id.id),
-                    ('active', '=', True),
-                    ('platform', '=', 'ios'),
-                ], limit=1)
+                preferred = PROVIDER_PUSH_PLATFORMS.get(delivery.provider)
+                device = self._resolve_push_device(
+                    notification.customer_id, preferred_platform=preferred,
+                    device_model=Device)
                 if device:
                     device_id = device.id
                     device_active = bool(device.active)
@@ -564,9 +616,9 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         Uses two-phase detached transactions outside test mode (or when
         ``use_independent_tx=True``) so DB locks are never held across
         transport calls.  Inside uncommitted test transactions
-        (``in_test_mode()`` with ``use_independent_tx`` unset), runs in the
-        caller's transaction while still enforcing ``processing`` leases and
-        ``expected_owner`` finalization guards.
+        (``config['test_enable']`` with ``use_independent_tx`` unset), runs in
+        the caller's transaction while still enforcing ``processing`` leases
+        and ``expected_owner`` finalization guards.
         """
         Delivery = self._delivery_model()
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
@@ -574,7 +626,7 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             self.DEFAULT_DELIVERY_BATCH_SIZE
             if batch_size is None else batch_size), 100))
         detached = (
-            (not self.env.registry.in_test_mode())
+            (not config['test_enable'])
             if use_independent_tx is None else bool(use_independent_tx)
         )
 

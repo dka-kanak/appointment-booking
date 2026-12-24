@@ -1220,6 +1220,57 @@ class TestConcurrentDeliveryWorker(TransactionCase):
         finally:
             self._finalize_cleanup([did])
 
+    def test_process_due_deliveries_uses_config_test_enable_no_attr_error(self):
+        """Defect D: process_due_deliveries must work in Odoo 20 without
+        Registry.in_test_mode() and stay in-tx when config['test_enable'] is True."""
+        from unittest.mock import patch
+        from odoo.tools import config
+
+        self.assertFalse(hasattr(self.env.registry, 'in_test_mode'))
+        with patch.object(type(self.Service), '_process_one_in_current_tx',
+                          return_value=False) as mock_in_tx, \
+             patch.object(type(self.Service), '_process_one_detached',
+                          return_value=False) as mock_detached:
+            with patch.dict(config.options, {'test_enable': True}):
+                self.Service.process_due_deliveries(batch_size=1)
+            mock_in_tx.assert_called_once()
+            mock_detached.assert_not_called()
+
+            mock_in_tx.reset_mock()
+            with patch.dict(config.options, {'test_enable': False}):
+                self.Service.process_due_deliveries(batch_size=1)
+            mock_detached.assert_called_once()
+            mock_in_tx.assert_not_called()
+
+    def test_push_provider_mapping_by_registered_device_platform(self):
+        """Defect F: push provider maps android->fcm, ios->apns, none->None."""
+        Device = self.env['appointment.device']
+        Partner = self.env['res.partner']
+        os.environ[DEVICE_TOKEN_ENV] = TEST_ENCRYPTION_SECRET
+
+        cust_none = Partner.create({'name': 'No Device Cust'})
+        self.assertIsNone(self.Service._resolve_push_provider(cust_none))
+
+        cust_android = Partner.create({'name': 'Android Cust'})
+        Device._create_device(
+            cust_android, 'android', 'android-tok-' + uuid4().hex,
+            token=Device._INTERNAL_TOKEN)
+        self.assertEqual(self.Service._resolve_push_provider(cust_android), 'fcm')
+
+        cust_ios = Partner.create({'name': 'iOS Cust'})
+        Device._create_device(
+            cust_ios, 'ios', 'ios-tok-' + uuid4().hex,
+            token=Device._INTERNAL_TOKEN)
+        self.assertEqual(self.Service._resolve_push_provider(cust_ios), 'apns')
+
+        # Unsupported platform falls back safely to None (no fabricated provider).
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        fake_device = SimpleNamespace(platform='web', id=1)
+        with patch.object(type(self.Service), '_resolve_push_device',
+                          return_value=fake_device):
+            self.assertIsNone(self.Service._resolve_push_provider(cust_none))
+
     def test_failed_claim_and_transient_retry_preserve_state(self):
         t0 = datetime(2026, 12, 16, 10, 0, 0)
         _pid, _nid, did = self._commit_delivery(

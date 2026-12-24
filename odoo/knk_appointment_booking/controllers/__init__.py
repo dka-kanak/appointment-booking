@@ -5,6 +5,7 @@ from . import auth_controller
 from . import booking_controller
 from . import business_controller
 from . import category_controller
+from . import image_controller
 from . import service_controller
 from . import staff_controller
 from . import availability_controller

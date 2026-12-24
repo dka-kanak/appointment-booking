@@ -201,12 +201,16 @@ class AppointmentOtPService(models.AbstractModel):
         return challenge
 
     @api.model
-    def verify_otp(self, mobile_number, code, purpose='login', now=None):
+    def verify_otp(self, mobile_number, code, purpose='login', now=None,
+                   require_name_for_new=False):
         """Verify an OTP code for the given mobile number and purpose.
 
         Returns the challenge record on success.  Raises ``OtpServiceError``
         with an appropriate code for invalid, expired, consumed or locked
-        challenges.  The plaintext OTP is never logged.
+        challenges.  When ``require_name_for_new`` is True and a valid code
+        matches a challenge with no linked customer, raises a 422
+        ``VALIDATION_ERROR`` without consuming the challenge.  The plaintext
+        OTP is never logged.
         """
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         mobile_number = self._normalize_mobile(mobile_number)
@@ -236,9 +240,15 @@ class AppointmentOtPService(models.AbstractModel):
                 'OTP_INVALID', _('The OTP is invalid.'), http_status=401)
 
         outcome = challenge._check_code(
-            code, now=now, token=TOKEN)
+            code, now=now, token=TOKEN,
+            require_name_for_new=require_name_for_new)
         if outcome == Otp.CHECK_OK:
             return challenge
+        if outcome == Otp.CHECK_NAME_REQUIRED:
+            raise OtpServiceError(
+                'VALIDATION_ERROR',
+                _('A name is required for registration.'),
+                http_status=422)
         if outcome == Otp.CHECK_EXPIRED:
             raise OtpServiceError(
                 'OTP_EXPIRED', _('The OTP has expired.'), http_status=401)

@@ -39,7 +39,7 @@ def _staff_item(staff):
     return {
         'id': staff.id,
         'name': staff.name,
-        'profile_image_url': ('/web/image/appointment.staff/%s/profile_image' % staff.id) if staff.profile_image else None,
+        'profile_image_url': ('/api/v1/images/staff/%s' % staff.id) if staff.profile_image else None,
         'description': staff.description or None,
         'specialization': None,
         'experience_years': None,

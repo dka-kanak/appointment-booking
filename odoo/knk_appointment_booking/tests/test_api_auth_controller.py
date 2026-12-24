@@ -171,7 +171,7 @@ class TestAuthController(HttpCase):
         self.assertIn('request_id', body['meta'])
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
-        self.assertEqual(body['data']['access_expires_in_seconds'], 300)
+        self.assertEqual(body['data']['expires_in_seconds'], 300)
 
     def test_request_otp_invalid_mobile(self):
         resp = self._post('/api/v1/auth/request-otp', {'mobile_number': ''})
@@ -260,13 +260,72 @@ class TestAuthController(HttpCase):
         self.assertEqual(body['error']['code'], 'OTP_INVALID')
 
     def test_verify_otp_missing_name_for_new_customer(self):
-        self._seed_otp_challenge('+911111111111')
+        mobile = '+911111111111'
+        self._seed_otp_challenge(mobile)
+        # Missing name returns 422 and must NOT consume the valid OTP.
         resp = self._post('/api/v1/auth/verify-otp', {
-            'mobile_number': '+911111111111', 'otp': OTP_CODE,
+            'mobile_number': mobile, 'otp': OTP_CODE,
         })
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+
+        # Whitespace-only name also returns 422 without consuming the OTP.
+        resp_ws = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE, 'name': '   ',
+        })
+        self.assertEqual(resp_ws.status_code, 422)
+        self.assertEqual(resp_ws.json()['error']['code'], 'VALIDATION_ERROR')
+
+        # Retrying with the SAME OTP and a valid name succeeds (200).
+        resp_ok = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE, 'name': 'Deferred Reg',
+        })
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.json()['data']['customer']['name'], 'Deferred Reg')
+
+        # Replaying the now-consumed OTP must fail with 401.
+        resp_replay = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE, 'name': 'Deferred Reg',
+        })
+        self.assertEqual(resp_replay.status_code, 401)
+        self.assertEqual(resp_replay.json()['error']['code'], 'OTP_INVALID')
+
+    def test_verify_otp_missing_name_wrong_code_counts_attempt(self):
+        mobile = '+911111111112'
+        self._seed_otp_challenge(mobile)
+        # Wrong code with missing name must still return 401 and count attempt.
+        resp = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': '000000',
+        })
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'OTP_INVALID')
+        Otp = self.env['appointment.otp.challenge']
+        ch = Otp.sudo().search([('mobile_number', '=', mobile)], limit=1)
+        self.assertEqual(ch.state, 'pending')
+        self.assertEqual(ch.attempt_count, 1)
+
+    def test_verify_otp_missing_name_expired_returns_401(self):
+        mobile = '+911111111113'
+        self._seed_otp_challenge(mobile)
+        cr = self.registry.cursor()
+        try:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            Otp = env['appointment.otp.challenge']
+            ch = Otp.search([('mobile_number', '=', mobile)], limit=1)
+            past = datetime.now() - timedelta(seconds=60)
+            ch._write_internal({
+                'created_at': past - timedelta(seconds=300),
+                'expires_at': past,
+            }, token=Otp._INTERNAL_TOKEN)
+            cr.commit()
+        finally:
+            cr.close()
+        resp = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE,
+        })
+        self.assertEqual(resp.status_code, 401)
+        self.assertIn(resp.json()['error']['code'], ('OTP_EXPIRED', 'OTP_INVALID'))
 
     # ------------------------------------------------------------------
     # Refresh token
@@ -279,14 +338,23 @@ class TestAuthController(HttpCase):
         self.SessionService.issue_access_token(
             session, ttl_seconds=1800, now=self.T0,
             token=self.TOKEN, touch=True)
+        before = datetime.now(UTC).replace(tzinfo=None)
         resp = self._post('/api/v1/auth/refresh', None,
                           headers=self._bearer(refresh_token))
+        after = datetime.now(UTC).replace(tzinfo=None)
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
         data = body['data']
         self.assertIn('access_token', data)
         self.assertIn('refresh_token', data)
         self.assertEqual(data['access_expires_in_seconds'], 1800)
+        session.invalidate_recordset()
+        self.assertGreaterEqual(
+            session.access_token_expires_at,
+            before + timedelta(seconds=1795))
+        self.assertLessEqual(
+            session.access_token_expires_at,
+            after + timedelta(seconds=1805))
 
     def test_refresh_grace_returns_same_successor(self):
         session, session_key, refresh_token = \

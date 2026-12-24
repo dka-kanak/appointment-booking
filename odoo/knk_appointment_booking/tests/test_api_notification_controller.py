@@ -8,7 +8,7 @@ envelopes, request-ID propagation, bearer-token authentication, ownership
 isolation, deduplication, and notification lifecycle behaviour.
 """
 
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 
 from odoo.tests.common import HttpCase
 
@@ -50,7 +50,7 @@ class TestNotificationController(HttpCase):
             'booking_enabled': True,
             'active': True,
         })
-        cls.T0 = datetime(2026, 12, 15, 10, 0, 0)
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None)
 
     def setUp(self):
         super().setUp()
@@ -113,8 +113,9 @@ class TestNotificationController(HttpCase):
         self.assertEqual(len(items), 2)
         # Stable newest-first ordering.
         self.assertEqual(items[0]['id'], items[0]['id'])
-        self.assertEqual(body['data']['limit'], 20)
-        self.assertEqual(body['data']['offset'], 0)
+        # Pagination metadata lives in meta, not data (API_SPEC §1.7).
+        self.assertEqual(body['meta']['limit'], 20)
+        self.assertEqual(body['meta']['offset'], 0)
 
     def test_list_notifications_unread_only(self):
         _session, access_token = self._create_access_token()
@@ -136,7 +137,8 @@ class TestNotificationController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._get('/api/v1/notifications?limit=101',
                          headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 400)
+        # Out-of-range limit is a validation error (API_SPEC §1.7).
+        self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 

@@ -504,7 +504,7 @@ class AppointmentRazorpayCredential(models.Model):
             order="overlap_until, id", limit=100,
         )
         for credential in records:
-            credential._retire_expired_overlap(now=now)
+            credential.with_company(credential.company_id)._retire_expired_overlap(now=now)
         return len(records)
 
     def _supersede_candidate(self, *, now):

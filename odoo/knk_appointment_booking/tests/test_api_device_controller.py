@@ -8,7 +8,7 @@ envelopes, request-ID propagation, bearer-token authentication, ownership
 isolation, and device token security behaviour.
 """
 
-from datetime import datetime
+from datetime import UTC, datetime
 import os
 
 from odoo.tests.common import HttpCase
@@ -45,7 +45,7 @@ class TestDeviceController(HttpCase):
             'name': 'Device Test Customer B',
             'phone': '+919876543211',
         })
-        cls.T0 = datetime(2026, 12, 15, 10, 0, 0)
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None)
 
     def setUp(self):
         super().setUp()

@@ -40,7 +40,7 @@ class TestBookingController(HttpCase):
         cls.Partner = cls.env['res.partner']
         cls.Calendar = cls.env['resource.calendar']
         cls.TOKEN = cls.SessionModel._INTERNAL_TOKEN
-        cls.T0 = datetime.now(UTC).replace(tzinfo=None) - timedelta(hours=1)
+        cls.T0 = datetime.now(UTC).replace(tzinfo=None)
         # Dynamic future weekday in the business timezone (Asia/Kolkata),
         # ~7 days ahead: inside horizon/calendar, never in the past.
         _today_ist = datetime.now(UTC).astimezone(
@@ -526,8 +526,9 @@ class TestBookingController(HttpCase):
         resp = self._get('/api/v1/bookings', headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
-        self.assertEqual(body['data']['limit'], 20)
-        self.assertEqual(body['data']['offset'], 0)
+        # Pagination metadata lives in meta, not data (API_SPEC §1.7).
+        self.assertEqual(body['meta']['limit'], 20)
+        self.assertEqual(body['meta']['offset'], 0)
 
     def test_list_bookings_invalid_page_params(self):
         _session, access_token = self._create_access_token()
@@ -540,7 +541,8 @@ class TestBookingController(HttpCase):
         _session, access_token = self._create_access_token()
         resp = self._get('/api/v1/bookings?limit=101',
                          headers=self._bearer(access_token))
-        self.assertEqual(resp.status_code, 400)
+        # Out-of-range limit is a validation error (API_SPEC §1.7).
+        self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
 
@@ -2156,3 +2158,476 @@ class TestBookingController(HttpCase):
             '/api/v1/bookings/upcoming',
             headers=self._bearer(access_token))
         self.assertEqual(resp.status_code, 404)
+
+    # ------------------------------------------------------------------
+    # Public questions endpoint -> booking submission round-trip tests
+    # ------------------------------------------------------------------
+
+    def _make_question_service(self):
+        """Create a fresh bookable service on the shared business/staff."""
+        seq = getattr(type(self), '_question_service_seq', 0) + 1
+        type(self)._question_service_seq = seq
+        service = self.Service.create({
+            'name': 'Question Service %d' % seq,
+            'code': 'QS%03d' % seq,
+            'business_id': self.business.id,
+            'duration': 30,
+            'slot_interval': 30,
+            'buffer_before': 0,
+            'buffer_after': 0,
+            'price': 500.0,
+            'advance_payment_type': 'none',
+            'booking_enabled': True,
+            'active': True,
+        })
+        service.staff_ids = [(6, 0, [self.staff.id])]
+        return service
+
+    def _create_question(self, service, **vals):
+        question_vals = {
+            'business_id': self.business.id,
+            'service_ids': [(6, 0, [service.id])],
+            'active': True,
+        }
+        question_vals.update(vals)
+        return self.env['appointment.question'].create(question_vals)
+
+    def _fetch_questions(self, service):
+        resp = self._get('/api/v1/services/%d/questions' % service.id)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(
+            resp.headers.get('X-Request-ID'), body['meta']['request_id'])
+        return body['data']
+
+    def _submit_booking(self, service, answers, access_token,
+                        idempotency_key=None, start_time=None):
+        payload = self._make_booking_payload(
+            service_id=service.id, answers=answers,
+            start_time=start_time or self.TEST_START)
+        headers = {'Content-Type': 'application/json',
+                   **self._bearer(access_token)}
+        if idempotency_key is not None:
+            headers['Idempotency-Key'] = idempotency_key
+        return self._post('/api/v1/bookings', payload, headers=headers)
+
+    def _answer_for(self, question_dto, value):
+        return {'question_id': question_dto['id'], 'value': value}
+
+    def _booking_detail_answers(self, booking_id, access_token):
+        resp = self._get('/api/v1/bookings/%d' % booking_id,
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 200)
+        return resp.json()['data']['answers']
+
+    def test_round_trip_all_question_types_persist_typed_values(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=10)
+        self._create_question(
+            service, name='Notes', question_type='multiline_text',
+            is_required=False, sequence=20)
+        self._create_question(
+            service, name='Preferred Style', question_type='dropdown',
+            is_required=True, selection_options='Classic\nModern\n',
+            sequence=30)
+        self._create_question(
+            service, name='First Visit?', question_type='yesno',
+            is_required=True, sequence=40)
+
+        questions = self._fetch_questions(service)
+        by_name = {q['name']: q for q in questions}
+        self.assertEqual(set(by_name), {
+            'Allergies', 'Notes', 'Preferred Style', 'First Visit?'})
+        self.assertEqual(
+            by_name['Preferred Style']['selection_options'],
+            ['Classic', 'Modern'])
+        self.assertEqual(by_name['Allergies']['question_type'], 'text')
+        self.assertEqual(by_name['Notes']['question_type'], 'multiline_text')
+        self.assertEqual(by_name['Preferred Style']['question_type'],
+                         'dropdown')
+        self.assertEqual(by_name['First Visit?']['question_type'], 'yesno')
+
+        # Use the returned ids/options to build the canonical answer list.
+        answers = [
+            self._answer_for(by_name['Allergies'], 'Peanuts'),
+            self._answer_for(by_name['Notes'], 'Line one\nLine two'),
+            self._answer_for(by_name['Preferred Style'],
+                             by_name['Preferred Style']['selection_options'][1]),
+            self._answer_for(by_name['First Visit?'], True),
+        ]
+        resp = self._submit_booking(service, answers, access_token)
+        self.assertEqual(resp.status_code, 201)
+        booking_id = resp.json()['data']['booking_id']
+
+        # Detail response exposes the persisted typed answers (§5.7/§5.10).
+        detail_answers = {
+            item['question_id']: item['value']
+            for item in self._booking_detail_answers(booking_id, access_token)
+        }
+        self.assertEqual(detail_answers, {
+            by_name['Allergies']['id']: 'Peanuts',
+            by_name['Notes']['id']: 'Line one\nLine two',
+            by_name['Preferred Style']['id']: 'Modern',
+            by_name['First Visit?']['id']: True,
+        })
+
+    def test_yesno_false_is_accepted_and_persisted(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_yesno = self._create_question(
+            service, name='First Visit?', question_type='yesno',
+            is_required=True, sequence=10)
+
+        questions = self._fetch_questions(service)
+        question = next(q for q in questions if q['id'] == q_yesno.id)
+        resp = self._submit_booking(
+            service, [self._answer_for(question, False)], access_token)
+        self.assertEqual(resp.status_code, 201)
+        booking_id = resp.json()['data']['booking_id']
+
+        detail_answers = self._booking_detail_answers(booking_id, access_token)
+        self.assertEqual(detail_answers,
+                         [{'question_id': q_yesno.id, 'value': False}])
+        # The persisted model keeps a real boolean False, not '' or None.
+        answer = self.env['appointment.answer'].search([
+            ('booking_id', '=', booking_id),
+            ('question_id', '=', q_yesno.id),
+        ])
+        self.assertIs(answer.get_typed_value(), False)
+        self.assertEqual(answer.answer_text, 'No')
+
+    def test_dropdown_exact_allowed_option_accepted(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_dropdown = self._create_question(
+            service, name='Preferred Style', question_type='dropdown',
+            is_required=True, selection_options='Classic\nModern\n\nMinimal',
+            sequence=10)
+
+        questions = self._fetch_questions(service)
+        question = next(q for q in questions if q['id'] == q_dropdown.id)
+        self.assertEqual(
+            question['selection_options'], ['Classic', 'Modern', 'Minimal'])
+        option = question['selection_options'][0]
+        resp = self._submit_booking(
+            service, [self._answer_for(question, option)], access_token)
+        self.assertEqual(resp.status_code, 201)
+        booking_id = resp.json()['data']['booking_id']
+
+        self.assertEqual(
+            self._booking_detail_answers(booking_id, access_token),
+            [{'question_id': q_dropdown.id, 'value': 'Classic'}])
+
+    def test_invalid_dropdown_option_rejected(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_dropdown = self._create_question(
+            service, name='Preferred Style', question_type='dropdown',
+            is_required=True, selection_options='Classic\nModern',
+            sequence=10)
+
+        questions = self._fetch_questions(service)
+        question = next(q for q in questions if q['id'] == q_dropdown.id)
+        resp = self._submit_booking(
+            service, [self._answer_for(question, 'Not An Option')], access_token)
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+        self.assertEqual(body['error']['request_id'],
+                         body['meta']['request_id'])
+        # No booking was created by the rejected submission.
+        self.assertFalse(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))
+
+    def test_invalid_value_type_rejected_without_coercion(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_yesno = self._create_question(
+            service, name='First Visit?', question_type='yesno',
+            is_required=True, sequence=10)
+        q_text = self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=20)
+        q_dropdown = self._create_question(
+            service, name='Preferred Style', question_type='dropdown',
+            is_required=True, selection_options='Classic\nModern',
+            sequence=30)
+
+        questions = self._fetch_questions(service)
+        by_id = {q['id']: q for q in questions}
+
+        # String where a boolean is required (no silent string→boolean).
+        resp = self._submit_booking(service, [
+            self._answer_for(by_id[q_yesno.id], 'true')], access_token)
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+
+        # Boolean where a string is required (no silent boolean→string).
+        resp = self._submit_booking(service, [
+            self._answer_for(by_id[q_text.id], True)], access_token)
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+
+        # Boolean where a dropdown option string is required.
+        resp = self._submit_booking(service, [
+            self._answer_for(by_id[q_dropdown.id], True)], access_token)
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+
+        self.assertFalse(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))
+
+    def test_required_answer_missing_rejected(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_required = self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=10)
+        q_optional = self._create_question(
+            service, name='Extra notes', question_type='text',
+            is_required=False, sequence=20)
+
+        questions = self._fetch_questions(service)
+        by_id = {q['id']: q for q in questions}
+
+        # Omit the required question entirely.
+        resp = self._submit_booking(service, [
+            self._answer_for(by_id[q_optional.id], 'Optional value')],
+            access_token)
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+        self.assertFalse(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))
+
+        # Supplying the required answer lets the booking succeed.
+        resp = self._submit_booking(service, [
+            self._answer_for(by_id[q_required.id], 'Peanuts')], access_token)
+        self.assertEqual(resp.status_code, 201)
+
+    def test_duplicate_answer_rejected_with_422(self):
+        """A repeated question_id rejects the whole request with 422.
+
+        Duplicate ``question_id`` entries are detected before the controller
+        keys the answers array into a dict, so they are never silently
+        collapsed (no first/last-value acceptance). No booking or answer is
+        persisted, and the standard error envelope is returned.
+        """
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_required = self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=10)
+        q_other = self._create_question(
+            service, name='Extra notes', question_type='text',
+            is_required=False, sequence=20)
+
+        questions = self._fetch_questions(service)
+        by_id = {q['id']: q for q in questions}
+
+        duplicate_cases = {
+            # Same value repeated — still a duplicate, still rejected.
+            'identical_values': [
+                self._answer_for(by_id[q_required.id], 'Same'),
+                self._answer_for(by_id[q_required.id], 'Same'),
+            ],
+            # Different values — the previously silently-collapsed case.
+            'different_values': [
+                self._answer_for(by_id[q_required.id], 'First'),
+                self._answer_for(by_id[q_required.id], 'Second'),
+            ],
+            # Duplicate among multiple questions is rejected as a whole.
+            'mixed_with_unique': [
+                self._answer_for(by_id[q_required.id], 'First'),
+                self._answer_for(by_id[q_other.id], 'Unique value'),
+                self._answer_for(by_id[q_required.id], 'Second'),
+            ],
+        }
+        for case_name, duplicate_answers in duplicate_cases.items():
+            with self.subTest(case=case_name):
+                resp = self._submit_booking(
+                    service, duplicate_answers, access_token)
+                self.assertEqual(resp.status_code, 422)
+                body = resp.json()
+                self.assertIn('error', body)
+                self.assertIn('meta', body)
+                self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+                self.assertEqual(body['error']['request_id'],
+                                 body['meta']['request_id'])
+                self.assertEqual(
+                    resp.headers.get('X-Request-ID'),
+                    body['meta']['request_id'])
+                # No booking and no answer rows were persisted.
+                self.assertFalse(self.Booking.search([
+                    ('service_id', '=', service.id),
+                ]))
+                self.assertFalse(self.env['appointment.answer'].search([
+                    ('question_id', 'in',
+                     [q_required.id, q_other.id]),
+                ]))
+
+    def test_unique_question_ids_still_accepted(self):
+        """The normal unique-question-id path still creates the booking."""
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_required = self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=10)
+        q_other = self._create_question(
+            service, name='Extra notes', question_type='text',
+            is_required=False, sequence=20)
+
+        questions = self._fetch_questions(service)
+        by_id = {q['id']: q for q in questions}
+        answers = [
+            self._answer_for(by_id[q_required.id], 'Peanuts'),
+            self._answer_for(by_id[q_other.id], 'No onions'),
+        ]
+        resp = self._submit_booking(service, answers, access_token)
+        self.assertEqual(resp.status_code, 201)
+        booking_id = resp.json()['data']['booking_id']
+        detail_answers = {
+            item['question_id']: item['value']
+            for item in self._booking_detail_answers(booking_id, access_token)
+        }
+        self.assertEqual(detail_answers, {
+            q_required.id: 'Peanuts',
+            q_other.id: 'No onions',
+        })
+
+    def test_question_deactivated_after_fetch_rejects_stale_answer(self):
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        q_deactivated = self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=10)
+        q_still_active = self._create_question(
+            service, name='Preferred Style', question_type='dropdown',
+            is_required=True, selection_options='Classic\nModern',
+            sequence=20)
+
+        # Customer fetches the active questions.
+        questions = self._fetch_questions(service)
+        by_id = {q['id']: q for q in questions}
+        self.assertIn(q_deactivated.id, by_id)
+        self.assertIn(q_still_active.id, by_id)
+
+        # The question is deactivated before submission.
+        q_deactivated.write({'active': False})
+
+        # Answering the now-stale question must be rejected with 422.
+        stale_answers = [
+            self._answer_for(by_id[q_deactivated.id], 'Peanuts'),
+            self._answer_for(by_id[q_still_active.id], 'Classic'),
+        ]
+        resp = self._submit_booking(service, stale_answers, access_token)
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+        self.assertEqual(body['error']['request_id'],
+                         body['meta']['request_id'])
+        self.assertFalse(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))
+
+        # Client refetches: the deactivated question is no longer listed and
+        # the customer can submit with the remaining active questions.
+        refetched = self._fetch_questions(service)
+        refetched_ids = {q['id'] for q in refetched}
+        self.assertNotIn(q_deactivated.id, refetched_ids)
+        self.assertIn(q_still_active.id, refetched_ids)
+
+        refetched_dropdown = next(
+            q for q in refetched if q['id'] == q_still_active.id)
+        resp = self._submit_booking(
+            service, [self._answer_for(refetched_dropdown, 'Modern')],
+            access_token)
+        self.assertEqual(resp.status_code, 201)
+
+    def test_answers_omitted_or_empty_list_accepted_without_questions(self):
+        """Omitted answers and [] both create bookings when no questions."""
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        # Omitted entirely: the standard payload carries no answers key.
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(service_id=service.id),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        # Explicit empty list, on a different slot of the same service.
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(
+                service_id=service.id, answers=[], start_time='11:00'),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+
+    def test_answers_null_and_non_array_rejected_without_booking(self):
+        """Explicit null/object/other non-array answers return 422."""
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        for bad_answers in (None, {}, 'not-an-array'):
+            with self.subTest(answers=bad_answers):
+                resp = self._post(
+                    '/api/v1/bookings',
+                    self._make_booking_payload(
+                        service_id=service.id, answers=bad_answers),
+                    headers=self._bearer(access_token))
+                self.assertEqual(resp.status_code, 422)
+                self.assertEqual(
+                    resp.json()['error']['code'], 'VALIDATION_ERROR')
+                self.assertFalse(self.Booking.search([
+                    ('service_id', '=', service.id),
+                ]))
+
+    def test_answers_omitted_or_empty_with_required_question_rejected(self):
+        """Omitted/[] answers with a required question return 422."""
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        question = self._create_question(
+            service, name='Allergies', question_type='text',
+            is_required=True, sequence=10)
+        # Answers field omitted entirely.
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(service_id=service.id),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+        self.assertFalse(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))
+        # Explicit empty list.
+        resp = self._submit_booking(service, [], access_token)
+        self.assertEqual(resp.status_code, 422)
+        self.assertEqual(resp.json()['error']['code'], 'VALIDATION_ERROR')
+        self.assertFalse(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))
+        # A valid answers list still succeeds (existing behavior).
+        resp = self._submit_booking(
+            service,
+            [{'question_id': question.id, 'value': 'Peanuts'}],
+            access_token)
+        self.assertEqual(resp.status_code, 201)
+
+    def test_answers_omitted_with_optional_only_questions_accepted(self):
+        """Omitted answers succeed when only optional questions exist."""
+        _session, access_token = self._create_access_token()
+        service = self._make_question_service()
+        self._create_question(
+            service, name='Extra notes', question_type='text',
+            is_required=False, sequence=10)
+        resp = self._post(
+            '/api/v1/bookings',
+            self._make_booking_payload(service_id=service.id),
+            headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 201)
+        self.assertTrue(self.Booking.search([
+            ('service_id', '=', service.id),
+        ]))

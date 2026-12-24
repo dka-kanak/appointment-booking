@@ -35,7 +35,7 @@ def _category_item(category):
         'id': category.id,
         'name': category.name,
         'display_sequence': category.sequence or 10,
-        'image_url': ('/web/image/appointment.service.category/%s/image' % category.id) if category.image else None,
+        'image_url': ('/api/v1/images/category/%s' % category.id) if category.image else None,
     }
 
 

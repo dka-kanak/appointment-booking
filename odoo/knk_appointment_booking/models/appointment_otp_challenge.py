@@ -55,6 +55,7 @@ class AppointmentOtpChallenge(models.Model):
     CHECK_EXPIRED = 'expired'
     CHECK_ATTEMPTS = 'attempts'
     CHECK_CONSUMED = 'consumed'
+    CHECK_NAME_REQUIRED = 'name_required'
 
     _attempt_count_positive = models.Constraint(
         'CHECK(attempt_count >= 0)',
@@ -277,13 +278,19 @@ class AppointmentOtpChallenge(models.Model):
             pending._write_internal({'state': 'superseded'}, token=token)
         return len(pending)
 
-    def _check_code(self, code, now=None, secret=None, token=None):
+    def _check_code(self, code, now=None, secret=None, token=None,
+                    require_name_for_new=False):
         """Verify one code and return a stable outcome string.
 
         The row is locked with ``SELECT ... FOR UPDATE`` before the attempt is
         counted so concurrent submissions cannot exceed the attempt budget.
         This method never raises for a wrong/expired/reused code; the service
         maps the outcome to the frozen API error codes.
+
+        When ``require_name_for_new`` is True and the challenge has no linked
+        customer yet, a matching valid code returns ``CHECK_NAME_REQUIRED``
+        without consuming the challenge so validation errors never burn a
+        valid OTP.  Wrong codes still count against the attempt budget.
         """
         self._check_internal(token)
         self.ensure_one()
@@ -320,6 +327,8 @@ class AppointmentOtpChallenge(models.Model):
         candidate = hash_otp(
             secret, self.mobile_number, self.purpose, code)
         if hmac.compare_digest(candidate, self.code_hash):
+            if require_name_for_new and not self.customer_id:
+                return self.CHECK_NAME_REQUIRED
             self._write_internal({
                 'state': 'consumed',
                 'attempt_count': self.attempt_count + 1,

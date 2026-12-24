@@ -26,6 +26,7 @@ from odoo import http, fields
 from odoo.exceptions import ValidationError
 from odoo.http import request
 
+from ..services.appointment_session_service import ACCESS_TOKEN_TTL_SECONDS
 from ..services.auth_security import (
     build_refresh_token, build_refresh_token_v2, get_active_key,
     get_legacy_v1_secret, hash_token, is_v2_issuance_enabled)
@@ -36,11 +37,6 @@ from .api_base import (APIError, error_response, generate_request_id,
                        require_access_token, resolve_refresh_token,
                        success_response)
 from .api_base import log_unexpected_exception
-
-# Access token lifetime: frozen at 30 minutes (1800 seconds), distinct from
-# the 30-day session idle timeout.  Overridden explicitly on every issuance so
-# the service-layer default cannot silently extend it.
-ACCESS_TOKEN_TTL_SECONDS = 1800
 
 # Customer profile fields that may be updated through PUT/PATCH /customers/me.
 # Identity, authentication, phone verification and security fields are
@@ -122,10 +118,12 @@ class AuthController(http.Controller):
             if not isinstance(code, str) or not code:
                 raise APIError('VALIDATION_ERROR', 'An OTP code is required.',
                                http_status=422)
+            has_valid_name = isinstance(name, str) and bool(name.strip())
             OtpService = request.env['appointment.otp.service'].sudo()
             try:
                 challenge = OtpService.verify_otp(
-                    mobile_number, code, purpose='login')
+                    mobile_number, code, purpose='login',
+                    require_name_for_new=not has_valid_name)
             except OtpServiceError as exc:
                 return map_service_error(exc, request_id)
             except (AuthSecurityError, AuthKeyringError) as exc:
