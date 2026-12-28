@@ -149,6 +149,70 @@ class TestPublicReadController(HttpCase):
             'active': True,
         })
 
+        # Second category for business (for dedup/normalization tests)
+        cls.category_dental = cls.Category.create({
+            'name': 'Dental Services',
+            'sequence': 20,
+            'business_id': cls.business.id,
+            'active': True,
+        })
+
+        # Same-named category on business_b (for cross-business dedup test)
+        cls.category_b_hair = cls.Category.create({
+            'name': 'Hair Care',
+            'sequence': 10,
+            'business_id': cls.business_b.id,
+            'active': True,
+        })
+
+        # Whitespace variant category on business_b (for normalization test)
+        cls.category_b_hair_ws = cls.Category.create({
+            'name': '  Hair Care  ',
+            'sequence': 15,
+            'business_id': cls.business_b.id,
+            'active': True,
+        })
+
+        # Service on business_b linked to its "Hair Care" category
+        cls.service_b_hair = cls.Service.create({
+            'name': 'Mumbai Haircut',
+            'code': 'MHC001',
+            'business_id': cls.business_b.id,
+            'category_id': cls.category_b_hair.id,
+            'duration': 30,
+            'slot_interval': 30,
+            'buffer_before': 0,
+            'buffer_after': 0,
+            'price': 600.0,
+            'advance_payment_type': 'none',
+            'booking_enabled': True,
+            'active': True,
+        })
+
+        # Dental service for business (for "dental services" category)
+        cls.service_dental = cls.Service.create({
+            'name': 'Dental Checkup',
+            'code': 'DENT001',
+            'business_id': cls.business.id,
+            'category_id': cls.category_dental.id,
+            'duration': 45,
+            'slot_interval': 45,
+            'buffer_before': 0,
+            'buffer_after': 0,
+            'price': 800.0,
+            'advance_payment_type': 'none',
+            'booking_enabled': True,
+            'active': True,
+        })
+
+        # Inactive category on business_b
+        cls.inactive_category_b = cls.Category.create({
+            'name': 'Inactive Category B',
+            'sequence': 30,
+            'business_id': cls.business_b.id,
+            'active': False,
+        })
+
         # Active staff
         cls.staff = cls.Staff.create({
             'name': 'Raj Sharma',
@@ -367,6 +431,242 @@ class TestPublicReadController(HttpCase):
         self.assertEqual(resp.status_code, 422)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+
+    # ------------------------------------------------------------------
+    # Group B2 — Aggregate Categories (NEW)
+    # ------------------------------------------------------------------
+
+    def test_aggregate_categories_listing(self):
+        resp = self._get('/api/v1/categories')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        keys = {item['key'] for item in items}
+        self.assertIn('hair care', keys)
+        self.assertIn('dental services', keys)
+        for item in items:
+            self.assertIn('key', item)
+            self.assertIn('name', item)
+            self.assertIn('business_count', item)
+            self.assertIn('image_url', item)
+            self.assertIsNone(item['image_url'])
+
+    def test_aggregate_categories_dedup_across_businesses(self):
+        resp = self._get('/api/v1/categories')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        hair_items = [i for i in items if i['key'] == 'hair care']
+        self.assertEqual(len(hair_items), 1)
+        hair_item = hair_items[0]
+        self.assertEqual(hair_item['business_count'], 2)
+
+    def test_aggregate_categories_deterministic_display_name(self):
+        resp = self._get('/api/v1/categories')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        hair_items = [i for i in items if i['key'] == 'hair care']
+        self.assertEqual(len(hair_items), 1)
+        self.assertEqual(hair_items[0]['name'], 'Hair Care')
+
+    def test_aggregate_categories_excludes_inactive_category(self):
+        resp = self._get('/api/v1/categories')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        keys = {item['key'] for item in items}
+        self.assertNotIn('inactive category', keys)
+        self.assertNotIn('inactive category b', keys)
+
+    def test_aggregate_categories_ownership_constraint_enforced(self):
+        # The ORM constraint prevents service-category ownership mismatch
+        from odoo.exceptions import ValidationError
+        with self.assertRaises(ValidationError):
+            self.Service.create({
+                'name': 'Mismatch Attempt',
+                'code': 'MIS002',
+                'business_id': self.business.id,
+                'category_id': self.category_b_hair.id,  # belongs to business_b
+                'duration': 30,
+                'price': 100.0,
+                'booking_enabled': True,
+                'active': True,
+            })
+
+    def test_aggregate_categories_ownership_mismatch_excluded(self):
+        # Since ownership is enforced at the ORM level, all categories in the
+        # aggregate list come from owned services. Verify business_count is
+        # correct for cross-business categories.
+        resp = self._get('/api/v1/categories')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        hair_items = [i for i in items if i['key'] == 'hair care']
+        self.assertEqual(len(hair_items), 1)
+        # business_count=2 (business + business_b via their own owned services)
+        self.assertEqual(hair_items[0]['business_count'], 2)
+
+    def test_aggregate_categories_business_count_distinct(self):
+        resp = self._get('/api/v1/categories')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        for item in items:
+            if item['key'] == 'hair care':
+                self.assertEqual(item['business_count'], 2)
+            elif item['key'] == 'dental services':
+                self.assertEqual(item['business_count'], 1)
+
+    def test_aggregate_categories_pagination(self):
+        resp = self._get('/api/v1/categories?limit=1&offset=0')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(len(body['data']), 1)
+        self.assertEqual(body['meta']['limit'], 1)
+        self.assertEqual(body['meta']['offset'], 0)
+        self.assertGreaterEqual(body['meta']['total'], 2)
+
+    def test_aggregate_categories_empty_state(self):
+        resp = self._get('/api/v1/categories?limit=100')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertIsInstance(body['data'], list)
+        self.assertIn('total', body['meta'])
+
+    # ------------------------------------------------------------------
+    # Group C1 Extended — Service Category Name Filtering (NEW)
+    # ------------------------------------------------------------------
+
+    def test_services_category_name_cross_business(self):
+        resp = self._get('/api/v1/services?category=Hair Care')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        service_names = {item['name'] for item in items}
+        self.assertIn('Haircut', service_names)
+        self.assertIn('Mumbai Haircut', service_names)
+        for item in items:
+            self.assertIn('business_name', item)
+            self.assertIn('business_id', item)
+
+    def test_services_category_name_case_insensitive(self):
+        resp = self._get('/api/v1/services?category=hair%20care')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        service_names = {item['name'] for item in items}
+        self.assertIn('Haircut', service_names)
+        self.assertIn('Mumbai Haircut', service_names)
+
+    def test_services_category_name_whitespace(self):
+        resp = self._get('/api/v1/services?category=%20%20Hair%20Care%20%20')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        service_names = {item['name'] for item in items}
+        self.assertIn('Haircut', service_names)
+        self.assertIn('Mumbai Haircut', service_names)
+
+    def test_services_category_name_ownership_enforced(self):
+        # ORM constraint prevents mismatched ownership, so all services
+        # returned for a category name already satisfy ownership.
+        resp = self._get('/api/v1/services?category=Hair Care')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        service_names = {item['name'] for item in items}
+        self.assertIn('Haircut', service_names)
+        self.assertIn('Mumbai Haircut', service_names)
+
+    def test_services_category_name_requires_business_id_or_category(self):
+        resp = self._get('/api/v1/services')
+        self.assertEqual(resp.status_code, 422)
+
+    def test_services_category_id_without_business_id_422(self):
+        resp = self._get('/api/v1/services?category_id=%d' % self.category.id)
+        self.assertEqual(resp.status_code, 422)
+
+    def test_services_category_and_category_id_conflict_422(self):
+        resp = self._get(
+            '/api/v1/services?category=Hair Care&category_id=%d'
+            % self.category.id)
+        self.assertEqual(resp.status_code, 422)
+
+    def test_services_whitespace_only_category_with_business_id(self):
+        resp = self._get(
+            '/api/v1/services?business_id=%d&category=%s'
+            % (self.business.id, '  '))
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        self.assertIn(self.service.id, {item['id'] for item in items})
+
+    def test_services_whitespace_only_category_without_business_id_422(self):
+        resp = self._get('/api/v1/services?category=%20%20')
+        self.assertEqual(resp.status_code, 422)
+
+    def test_services_category_plus_search(self):
+        resp = self._get(
+            '/api/v1/services?business_id=%d&category=Hair Care&search=Haircut'
+            % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        self.assertEqual(len(items), 1)
+        self.assertEqual(items[0]['name'], 'Haircut')
+
+    def test_services_business_scoped_category_filter(self):
+        resp = self._get(
+            '/api/v1/services?business_id=%d&category=Hair Care'
+            % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        service_names = {item['name'] for item in items}
+        self.assertIn('Haircut', service_names)
+        for item in items:
+            self.assertNotIn('business_name', item)
+
+    def test_services_category_id_behavior_unchanged(self):
+        resp = self._get(
+            '/api/v1/services?business_id=%d&category_id=%d'
+            % (self.business.id, self.category.id))
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        self.assertIn(self.service.id, {item['id'] for item in items})
+
+    def test_business_listing_category_discovery(self):
+        resp = self._get('/api/v1/businesses?category=Hair Care')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        biz_ids = {item['id'] for item in items}
+        self.assertIn(self.business.id, biz_ids)
+        self.assertIn(self.business_b.id, biz_ids)
+
+    def test_business_listing_category_no_match(self):
+        resp = self._get('/api/v1/businesses?category=NonExistent')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(len(body['data']), 0)
+
+    def test_business_listing_category_whitespace_treated_as_absent(self):
+        resp = self._get('/api/v1/businesses?category=%20%20')
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertGreaterEqual(len(body['data']), 2)
+
+    def test_per_business_category_endpoint_unchanged(self):
+        resp = self._get(
+            '/api/v1/businesses/%d/categories' % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        items = body['data']
+        ids = {item['id'] for item in items}
+        self.assertIn(self.category.id, ids)
+        self.assertNotIn(self.inactive_category.id, ids)
 
     def test_service_detail(self):
         resp = self._get('/api/v1/services/%d' % self.service.id)

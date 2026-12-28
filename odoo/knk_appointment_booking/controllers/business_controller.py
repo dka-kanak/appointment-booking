@@ -119,9 +119,30 @@ class BusinessController(http.Controller):
             if kwargs.get('search'):
                 domain.append(('name', 'ilike', kwargs['search']))
             if kwargs.get('category'):
-                # category filter by name (businesses have no category model
-                # yet; kept as a documented no-op filter for future use)
-                pass
+                category_name = kwargs['category'].strip().lower()
+                if category_name:
+                    # Businesses having at least one eligible service in
+                    # the requested normalized category.
+                    # Exact normalized matching only (no substring/ilike).
+                    # Ownership: service.business_id == category.business_id.
+                    Category = request.env['appointment.service.category'].sudo()
+                    Service = request.env['appointment.service'].sudo()
+                    matching_cats = Category.search(
+                        [('active', '=', True)]).filtered(
+                        lambda c: c.name.strip().lower() == category_name)
+                    if matching_cats:
+                        matching_services = Service.search([
+                            ('active', '=', True),
+                            ('booking_enabled', '=', True),
+                            ('category_id', 'in', matching_cats.ids),
+                        ]).filtered(
+                        lambda s: s.category_id.business_id.id
+                                  == s.business_id.id)
+                        valid_biz_ids = list(
+                            set(matching_services.mapped('business_id.id')))
+                        domain.append(('id', 'in', valid_biz_ids))
+                    else:
+                        domain.append(('id', 'in', []))
 
             order_str = '%s %s' % (sort, order)
             businesses = Business.search(domain, order=order_str,

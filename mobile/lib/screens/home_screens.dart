@@ -220,6 +220,9 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   String? _name;
   Booking? _upcoming;
+  List<Category> _categories = const [];
+  bool _catLoading = false;
+  String? _catError;
 
   @override
   void initState() {
@@ -240,7 +243,30 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (_) {
       // Guest / expired handled by interceptor + login prompts elsewhere.
     }
+    _loadCategories();
   }
+
+  Future<void> _loadCategories() async {
+    if (!mounted) return;
+    setState(() => _catLoading = true);
+    try {
+      final cats = await widget.repo.categoriesAggregate();
+      if (!mounted) return;
+      setState(() {
+        _categories = cats;
+        _catLoading = false;
+        _catError = null;
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _catLoading = false;
+        _catError = e is ApiException ? e.message : 'Failed to load categories.';
+      });
+    }
+  }
+
+  Future<void> _reloadCategories() async => _loadCategories();
 
   @override
   Widget build(BuildContext context) {
@@ -270,6 +296,49 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
           const SizedBox(height: 16),
         ],
+        // Horizontal category slider
+        Text('Categories', style: Theme.of(context).textTheme.titleMedium),
+        const SizedBox(height: 8),
+        _catLoading
+            ? const SizedBox(
+                height: 100,
+                child: Center(child: CircularProgressIndicator()),
+              )
+            : _catError != null
+                ? Center(
+                    child: Column(
+            mainAxisSize: MainAxisSize.max,
+                      children: [
+                        Text(_catError!),
+                        const SizedBox(height: 8),
+                        FilledButton(
+                            onPressed: _reloadCategories,
+                            child: const Text('Retry')),
+                      ],
+                    ),
+                  )
+                : _categories.isEmpty
+                    ? const Center(child: Text('No categories available.'))
+                    : SizedBox(
+                        height: 130,
+                        child: ListView(
+                          scrollDirection: Axis.horizontal,
+                          padding: const EdgeInsets.symmetric(horizontal: 4),
+                          children: _categories.map((c) => CategoryCard(
+                            category: c,
+                            onTap: () => Navigator.of(context).push(
+                              MaterialPageRoute(
+                                builder: (_) => ExploreScreen(
+                                  repo: widget.repo,
+                                  session: widget.session,
+                                  initialCategory: c.name,
+                                ),
+                              ),
+                            ),
+                          )).toList(),
+                        ),
+                      ),
+        const SizedBox(height: 16),
         Text('Businesses nearby', style: Theme.of(context).textTheme.titleMedium),
         const SizedBox(height: 8),
         SizedBox(
@@ -290,12 +359,73 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 }
 
-/// CUS-02 Explore: search + browse businesses (services require a business
-/// in the current contract; services are reached from business detail).
+/// Category card for the horizontal slider.
+class CategoryCard extends StatelessWidget {
+  final Category category;
+  final VoidCallback onTap;
+  const CategoryCard({super.key, required this.category, required this.onTap});
+
+  @override
+  Widget build(BuildContext context) {
+    final textScale = MediaQuery.of(context).textScaleFactor;
+    final showBusinessCount = category.businessCount != null && textScale <= 1.25;
+    final iconSize = (20 / textScale).clamp(16.0, 20.0);
+
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        width: 110,
+        margin: const EdgeInsets.only(right: 12),
+        child: Card(
+          child: Column(
+            mainAxisSize: MainAxisSize.max,
+            crossAxisAlignment: CrossAxisAlignment.center,
+            children: [
+              Container(
+                height: 36,
+                width: 36,
+                decoration: BoxDecoration(
+                  color: Theme.of(context).colorScheme.primaryContainer,
+                  borderRadius: BorderRadius.circular(8),
+                ),
+                child: Icon(Icons.category, size: iconSize),
+              ),
+              const SizedBox(height: 4),
+              Expanded(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Text(
+                      category.name,
+                      textAlign: TextAlign.center,
+                      maxLines: 2,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w500),
+                    ),
+                    if (showBusinessCount && category.businessCount != null)
+                      Text(
+                        '${category.businessCount} business${category.businessCount! == 1 ? '' : 's'}',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(fontSize: 11, color: Theme.of(context).disabledColor),
+                      ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+/// CUS-02 Explore: search + category filter + browse services.
 class ExploreScreen extends StatefulWidget {
   final CustomerRepository repo;
   final SessionStore session;
-  const ExploreScreen({super.key, required this.repo, required this.session});
+  final String? initialCategory;
+  const ExploreScreen({super.key, required this.repo, required this.session, this.initialCategory});
 
   @override
   State<ExploreScreen> createState() => _ExploreScreenState();
@@ -304,7 +434,17 @@ class ExploreScreen extends StatefulWidget {
 class _ExploreScreenState extends State<ExploreScreen> {
   final _search = TextEditingController();
   String _query = '';
+  String? _selectedCategory;
+  List<Category> _categories = const [];
+  bool _catLoading = false;
   int _request = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    _selectedCategory = widget.initialCategory;
+    _loadCategories();
+  }
 
   @override
   void dispose() {
@@ -312,45 +452,132 @@ class _ExploreScreenState extends State<ExploreScreen> {
     super.dispose();
   }
 
+  Future<void> _loadCategories() async {
+    if (!mounted) return;
+    setState(() => _catLoading = true);
+    try {
+      final cats = await widget.repo.categoriesAggregate();
+      if (!mounted) return;
+      setState(() {
+        _categories = cats;
+        _catLoading = false;
+      });
+    } catch (_) {
+      if (!mounted) return;
+      setState(() => _catLoading = false);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final req = ++_request;
+    final showServices = _selectedCategory != null;
     return Column(
       children: [
         Padding(
           padding: const EdgeInsets.all(16),
           child: TextField(
             controller: _search,
-            decoration: const InputDecoration(
-              hintText: 'Search businesses…',
+            decoration: InputDecoration(
+              hintText: _selectedCategory != null
+                  ? 'Search ${_selectedCategory} services…'
+                  : 'Search businesses…',
               prefixIcon: Icon(Icons.search),
             ),
             onChanged: (v) => setState(() => _query = v.trim()),
           ),
         ),
-        Expanded(
-          // Keyed by query+request so typing issues a fresh search.
-          child: KeyedSubtree(
-            key: ValueKey('$_query-$req'),
-            child: _AsyncList<Business>(
-              loader: () =>
-                  widget.repo.businesses(search: _query.isEmpty ? null : _query, limit: 50),
-              emptyMessage: 'No matches found.',
-              itemBuilder: (context, b) => Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
-                child: businessCard(context, b, () {
-                  Navigator.of(context).push(MaterialPageRoute(
-                    builder: (_) => BusinessDetailScreen(
-                        repo: widget.repo,
-                        session: widget.session,
-                        businessId: b.id),
-                  ));
-                }),
-              ),
+        // Category filter chips
+        if (!_catLoading && _categories.isNotEmpty)
+          SizedBox(
+            height: 48,
+            child: ListView(
+              scrollDirection: Axis.horizontal,
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              children: [
+                FilterChip(
+                  selected: _selectedCategory == null,
+                  onSelected: (_) => setState(() => _selectedCategory = null),
+                  label: const Text('All'),
+                ),
+                ..._categories.map((c) => FilterChip(
+                  selected: _selectedCategory == c.key,
+                  onSelected: (_) => setState(() => _selectedCategory = c.name),
+                  label: Text(c.name),
+                )),
+              ],
             ),
+          ),
+        if (_catLoading)
+          const SizedBox(
+            height: 48,
+            child: Center(child: CircularProgressIndicator(strokeWidth: 2)),
+          ),
+        // Results
+        Expanded(
+          child: KeyedSubtree(
+            key: ValueKey('$_query-${_selectedCategory ?? ''}-$req'),
+            child: showServices
+                ? _AsyncList<ServiceItem>(
+                    loader: () => widget.repo.servicesByCategory(
+                      category: _selectedCategory!,
+                      search: _query.isEmpty ? null : _query,
+                      limit: 50,
+                    ),
+                    emptyMessage: 'No services in this category.',
+                    itemBuilder: (context, s) => Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: Card(
+                        child: ListTile(
+                          title: Text(s.name),
+                          subtitle: Text([
+                            if (s.businessName != null) s.businessName!,
+                            if (s.price != null)
+                              '${s.currency ?? ''} ${s.price}'.trim(),
+                            if (s.durationMinutes != null)
+                              '${s.durationMinutes} min',
+                          ].join(' · ')),
+                          trailing: const Icon(Icons.chevron_right),
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute(
+                              builder: (_) => ServiceDetailScreen(
+                                repo: widget.repo,
+                                session: widget.session,
+                                service: s,
+                                business: _placeholderBusiness(s),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
+                  )
+                : _AsyncList<Business>(
+                    loader: () => widget.repo.businesses(
+                      search: _query.isEmpty ? null : _query, limit: 50),
+                    emptyMessage: 'Select a category to browse services.',
+                    itemBuilder: (context, b) => Padding(
+                      padding: const EdgeInsets.symmetric(horizontal: 16),
+                      child: businessCard(context, b, () {
+                        Navigator.of(context).push(MaterialPageRoute(
+                          builder: (_) => BusinessDetailScreen(
+                              repo: widget.repo,
+                              session: widget.session,
+                              businessId: b.id),
+                        ));
+                      }),
+                    ),
+                  ),
           ),
         ),
       ],
+    );
+  }
+
+  Business _placeholderBusiness(ServiceItem s) {
+    return Business(
+      id: s.businessId,
+      name: s.businessName ?? 'Business',
     );
   }
 }

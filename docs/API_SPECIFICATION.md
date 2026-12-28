@@ -359,6 +359,7 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 
 - **Auth:** Public. **Filters:** `search`, `category`. **Sort:** `name` (default), `id`.
 - **Response data item:** `{ "id", "name", "logo_url", "cover_image_url", "category", "city", "timezone", "currency" }`.
+- **Category filter (`category`):** exact normalized category-name match (`strip().lower()`). Returns businesses having at least one eligible service (active + booking-enabled) in the requested category, where `service.business_id == category.business_id`. Whitespace-only or missing `category` is treated as absent filter. No substring/ilike matching.
 - **Errors:** `422 VALIDATION_ERROR` (bad filter/sort/page).
 
 ### 4.2 `GET /businesses/{business_id}` — Business detail
@@ -379,10 +380,23 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 
 - **Auth:** Public. **Response data:** `[ { "id", "name", "display_sequence" } ]` ordered by `display_sequence` (PRD §4.4). Images (`image_url`) included when configured.
 
+#### 4.3.1 `GET /categories` — Aggregate service categories
+
+- **Auth:** Public. **Filters:** `limit`, `offset`, `sort` (`key`, `name`, `business_count`), `order` (`asc`, `desc`).
+- **Response data:** `{ "key", "name", "business_count", "image_url": null }` — distinct active categories across eligible businesses, deduplicated by normalized name (`strip().lower()`). `key` is the normalized name; `name` is the lexicographically smallest original display name (ties broken by smallest category ID); `business_count` is the number of distinct eligible businesses offering the category.
+- **Eligibility:** category `active=true`; business `active=true` and `booking_enabled=true`; at least one service with `active=true`, `booking_enabled=true`, `category_id` = this category, and `service.business_id == category.business_id`. Categories with no eligible service are excluded.
+- **Pagination:** applied after aggregation/deduplication. `total` counts distinct normalized category keys.
+- **Errors:** `422 VALIDATION_ERROR` (bad filter/sort/page). Empty results return HTTP 200 with `[]`.
+
 ### 4.4 `GET /businesses/{business_id}/services` and `GET /services`
 
-- **Auth:** Public. **Filters:** `category_id`, `search`, `staff_id` (services assignable to a staff member); `GET /services` additionally requires/allows `business_id` filter.
-- **Response data item (PRD §4.3):** `{ "id", "business_id", "name", "code", "category_id", "description", "image_url", "duration_minutes", "price", "currency", "online_booking_enabled" }`.
+- **Auth:** Public. **Filters:** `category_id`, `category`, `search`, `staff_id` (services assignable to a staff member); `GET /services` additionally requires/allows `business_id` filter.
+- **`business_id` rules:** Required unless a valid non-empty `category` name filter is provided. When `category` is present without `business_id`, returns services across all eligible businesses (active + booking-enabled) in that category.
+- **`category` filter:** exact normalized category-name match (`strip().lower()`). Enforces `service.business_id == category.business_id`. Whitespace-only `category` is treated as absent (no category filter).
+- **`category_id` filter:** exact ID match; requires `business_id` (business-scoped context). `category_id` without `business_id` → `422 VALIDATION_ERROR`.
+- **Conflicting filters:** `category` + `category_id` together → `422 VALIDATION_ERROR`.
+- **`category` + `search`:** both filters apply using AND.
+- **Response data item (PRD §4.3):** `{ "id", "business_id", "name", "code", "category_id", "description", "image_url", "duration_minutes", "price", "currency", "online_booking_enabled" }`. When `business_id` is absent (cross-business discovery), `business_name` is also included.
 - **Business rules:** `price`/`duration` always from Odoo (PRD §5.8); temporarily disabled services excluded. Monetary values are decimal strings with two fraction digits; currency is uppercase ISO 4217 (frozen approved contract text — Gate 2 APPROVED; §7.0).
 
 ### 4.5 `GET /services/{service_id}` — Service detail

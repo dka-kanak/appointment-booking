@@ -44,14 +44,15 @@ def _money_str(value):
     return format(amount.quantize(_MONEY_QUANTUM, rounding=ROUND_HALF_UP), 'f')
 
 
-def _service_item(service):
+def _service_item(service, include_business_name=False):
     """Return the documented public DTO for a service in list responses.
 
     Fields per PRD §4.3 / API_SPEC §4.4.  ``price`` is a decimal string with
     two fraction digits and currency is an ISO code.  ``image_url`` is null
-    in v1.
+    in v1.  ``business_name`` is additive (cross-business discovery) and
+    only included when requested.
     """
-    return {
+    item = {
         'id': service.id,
         'business_id': service.business_id.id,
         'name': service.name,
@@ -64,6 +65,9 @@ def _service_item(service):
         'currency': service.currency_id.name or None,
         'online_booking_enabled': bool(service.booking_enabled),
     }
+    if include_business_name:
+        item['business_name'] = service.business_id.name or None
+    return item
 
 
 def _service_detail(service):
@@ -139,13 +143,34 @@ class ServiceController(http.Controller):
         try:
             reject_unsupported_params(
                 kwargs,
-                {'business_id', 'category_id', 'search', 'staff_id',
-                 'limit', 'offset', 'sort', 'order'},
+                {'business_id', 'category_id', 'category', 'search',
+                 'staff_id', 'limit', 'offset', 'sort', 'order'},
             )
-            if not kwargs.get('business_id'):
+
+            # Normalize and validate filter parameters
+            category_raw = kwargs.get('category')
+            category_name = category_raw.strip() if category_raw else None
+            category_id_raw = kwargs.get('category_id')
+            business_id_raw = kwargs.get('business_id')
+
+            # Conflicting filters: category name + category ID together
+            if category_name and category_id_raw:
+                raise APIError('VALIDATION_ERROR',
+                               'category and category_id cannot be used together.',
+                               http_status=422)
+
+            # category_id requires business_id (business-scoped context)
+            if category_id_raw and not business_id_raw:
+                raise APIError('VALIDATION_ERROR',
+                               'business_id is required when category_id is specified.',
+                               http_status=422)
+
+            # Cross-business discovery requires a valid category name
+            if not business_id_raw and not category_name:
                 raise APIError('VALIDATION_ERROR',
                                'business_id is required.',
                                http_status=422)
+
             limit, offset = paginate_params(
                 kwargs.get('limit'), kwargs.get('offset'))
             sort = kwargs.get('sort') or 'name'
@@ -160,23 +185,73 @@ class ServiceController(http.Controller):
                                http_status=422)
 
             Service = request.env['appointment.service'].sudo()
-            domain = [('active', '=', True), ('booking_enabled', '=', True),
-                      ('business_id', '=', int(kwargs['business_id']))]
-            if kwargs.get('category_id'):
-                domain.append(('category_id', '=', int(kwargs['category_id'])))
+            Category = request.env['appointment.service.category'].sudo()
+            Business = request.env['appointment.business'].sudo()
+
+            # Base domain: active, booking-enabled services
+            domain = [('active', '=', True), ('booking_enabled', '=', True)]
+
+            # Business scoping
+            if business_id_raw:
+                domain.append(('business_id', '=', int(business_id_raw)))
+            else:
+                # Cross-business: restrict to eligible businesses
+                active_biz_ids = Business.search([
+                    ('active', '=', True),
+                    ('booking_enabled', '=', True),
+                ]).mapped('id')
+                domain.append(('business_id', 'in', list(active_biz_ids)))
+
+            # Category ID filter (business-scoped, exact ID match)
+            category_id_val = None
+            if category_id_raw:
+                category_id_val = int(category_id_raw)
+                domain.append(('category_id', '=', category_id_val))
+
+            # Category name filter (exact normalized match)
+            category_name_val = None
+            if category_name:
+                category_name_val = category_name.lower()
+                all_active_cats = Category.search([('active', '=', True)])
+                matching_cat_ids = [c.id for c in all_active_cats
+                                    if c.name.strip().lower() == category_name_val]
+                domain.append(('category_id', 'in', matching_cat_ids))
+
+            # Search filter (substring match on service name)
             if kwargs.get('search'):
                 domain.append(('name', 'ilike', kwargs['search']))
+
+            # Staff filter (services assignable to a staff member)
             if kwargs.get('staff_id'):
-                # services assignable to a staff member
                 domain.append(('staff_ids', 'in', [int(kwargs['staff_id'])]))
 
             order_str = '%s %s' % (sort, order)
-            services = Service.search(domain, order=order_str,
-                                      limit=limit, offset=offset)
-            total = Service.search_count(domain)
+            services = Service.search(domain, order=order_str)
+
+            # Python-level ownership and category filtering
+            # Ownership: service.business_id == category.business_id
+            def _service_eligible(svc):
+                if not svc.category_id:
+                    return False
+                # Ownership rule
+                if (svc.business_id.id
+                        != svc.category_id.business_id.id):
+                    return False
+                if category_id_val is not None:
+                    return svc.category_id.id == category_id_val
+                if category_name_val is not None:
+                    return svc.category_id.name.strip().lower() == category_name_val
+                return True
+
+            filtered = services.filtered(_service_eligible)
+            total = len(filtered)
+            page = filtered[offset:offset + limit]
+
+            include_business_name = not business_id_raw
 
             return success_response(
-                [_service_item(s) for s in services],
+                [_service_item(s, include_business_name=include_business_name)
+                 for s in page],
                 request_id, status=200,
                 pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:

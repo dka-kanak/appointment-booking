@@ -92,6 +92,28 @@ class CustomerRepository {
     return _list(resp, Category.fromJson);
   }
 
+  /// Aggregate categories across all eligible businesses (GET /api/v1/categories).
+  Future<List<Category>> categoriesAggregate() async {
+    final resp = await api.get('/categories', auth: false);
+    return _list(resp, Category.fromJson);
+  }
+
+  /// Services filtered by category name across businesses (GET /api/v1/services?category=).
+  Future<List<ServiceItem>> servicesByCategory({
+    required String category,
+    String? search,
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    final resp = await api.get('/services', auth: false, query: {
+      'category': category,
+      if (search != null && search.isNotEmpty) 'search': search,
+      'limit': '$limit',
+      'offset': '$offset',
+    });
+    return _list(resp, ServiceItem.fromJson);
+  }
+
   Future<List<ServiceItem>> servicesOfBusiness(int businessId) async {
     final resp =
         await api.get('/businesses/$businessId/services', auth: false);

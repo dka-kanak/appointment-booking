@@ -12,9 +12,7 @@ class SecureTokenStore implements TokenStore {
   final FlutterSecureStorage _storage;
   SecureTokenStore([FlutterSecureStorage? storage])
       : _storage = storage ??
-            const FlutterSecureStorage(
-              aOptions: AndroidOptions(encryptedSharedPreferences: true),
-            );
+            const FlutterSecureStorage(aOptions: AndroidOptions());
 
   @override
   Future<String?> read(String key) => _storage.read(key: key);

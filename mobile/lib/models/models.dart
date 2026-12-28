@@ -96,20 +96,25 @@ class Business {
 }
 
 class Category {
-  final int id;
+  final int? id;
+  final String? key;
   final String name;
   final String? imageUrl;
-  const Category({required this.id, required this.name, this.imageUrl});
+  final int? businessCount;
+  const Category({this.id, this.key, required this.name, this.imageUrl, this.businessCount});
   factory Category.fromJson(Map<String, dynamic> j) => Category(
-        id: _asInt(j['id']) ?? 0,
+        id: _asInt(j['id']),
+        key: _asStr(j['key']),
         name: _asStr(j['name']) ?? '',
         imageUrl: _asStr(j['image_url']),
+        businessCount: _asInt(j['business_count']),
       );
 }
 
 class ServiceItem {
   final int id;
   final int businessId;
+  final String? businessName;
   final String name;
   final String? code;
   final int? categoryId;
@@ -130,6 +135,7 @@ class ServiceItem {
   const ServiceItem({
     required this.id,
     required this.businessId,
+    this.businessName,
     required this.name,
     this.code,
     this.categoryId,
@@ -151,6 +157,7 @@ class ServiceItem {
   factory ServiceItem.fromJson(Map<String, dynamic> j) => ServiceItem(
         id: _asInt(j['id']) ?? 0,
         businessId: _asInt(j['business_id']) ?? 0,
+        businessName: _asStr(j['business_name']),
         name: _asStr(j['name']) ?? 'Service',
         code: _asStr(j['code']),
         categoryId: _asInt(j['category_id']),
