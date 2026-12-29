@@ -1071,6 +1071,27 @@ Filters:
 - Available staff.
 - Location, if enabled.
 
+### 5.7.1 Category filter drawer (Stage Category-UI-B)
+
+- A filter button sits next to the main search field. Tapping it opens a right-side drawer.
+- The drawer has its own category-search field, independent of the main business/service search.
+- Categories are shown in a two-column grid, each with a generic icon/image centered above its name, roughly 10 rows (20 categories) visible initially; the rest scroll inside the drawer (lazy grid, suitable for thousands of categories).
+- The selected category is highlighted; an "All categories" option resets the category filter.
+- Changing the category never clears the main search; changing the main search never clears the category. The selected category's active-chip delete clears only the category.
+- Category images stay the generic fallback until the aggregate API supplies a real image contract (v1 returns `image_url: null`).
+- Business Detail's per-business category chips are unchanged by this drawer.
+
+### 5.7.2 Location selection (Stage Category-UI-B)
+
+- **Location is optional in R1.** A compact location selector near the search area shows the current selection ("All locations", a city name, or "Near me · <radius> km"), a "Near me" action, and a clear control.
+- **Permission policy:** GPS permission (foreground/when-in-use only) is requested **only** when the user taps "Near me". Browsing, search, categories and manual city selection never require location permission. No background tracking or continuous location streams are used.
+- **Denial / disabled / timeout handling:** permission denied, permanently denied, GPS disabled, timeout and unavailable states each show a clear message with a manual fallback; the user can still browse.
+- **Manual location:** the supported city list comes from `GET /locations` (cities derived from eligible businesses — never a hardcoded list). A searchable city picker lets the user choose, change or clear the city without using GPS.
+- **Nearby radius:** default **25 km**, changeable from the UI presets (5/10/25/50/100 km; API allows 0.1–500 km). Results are limited to the radius; no result outside the radius is returned. Empty in-radius results show a clear empty state.
+- **Business coordinates:** maintained by an authorized business administrator on the business record. Coordinates are never fabricated, inferred from a city name, or parsed from a Google Maps URL as verified. Businesses without verified coordinates never appear in GPS results.
+- **Ordering:** "Near me" orders nearest first (server-side, by distance); manual city selection filters to that city; no location keeps the default browsing order.
+- **Combined filters:** search text + category + location (city or GPS+radius) always combine with AND. Clearing one filter keeps the others. When a location is active, results are businesses (so category + location + search apply together server-side); when only a category is selected, the existing service list is shown.
+
 ## 5.8 Service Details Screen
 
 Display:

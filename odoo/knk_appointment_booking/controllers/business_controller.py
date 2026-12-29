@@ -20,20 +20,24 @@ businesses; cross-business data is never returned.
 from odoo import http
 from odoo.http import request
 
+from ..services.appointment_geo import (
+    DEFAULT_RADIUS_KM, nearby_in_radius, parse_coordinate, parse_radius)
 from .api_base import (APIError, error_response, generate_request_id,
                        paginate_params, reject_unsupported_params,
                        success_response)
 from .api_base import log_unexpected_exception
 
 
-def _business_list_item(business):
+def _business_list_item(business, distance_km=None):
     """Return the documented public DTO for a business in list responses.
 
     Only documented fields are exposed.  Logo/cover URLs are null in v1
     (WP1 decision).  Internal fields (company_id, manager assignments,
     partner reference, policies, buffers, etc.) are deliberately omitted.
+    ``distance_km`` is included only when a GPS nearby query computed it
+    (rounded to 2 decimals); otherwise the key is omitted.
     """
-    return {
+    item = {
         'id': business.id,
         'name': business.name,
         'logo_url': ('/api/v1/images/business-logo/%s' % business.id) if business.logo else None,
@@ -43,6 +47,9 @@ def _business_list_item(business):
         'timezone': business.timezone or 'UTC',
         'currency': business.currency_id.name or None,
     }
+    if distance_km is not None:
+        item['distance_km'] = round(distance_km, 2)
+    return item
 
 
 def _business_detail(business):
@@ -99,13 +106,17 @@ class BusinessController(http.Controller):
         try:
             reject_unsupported_params(
                 kwargs,
-                {'search', 'category', 'limit', 'offset', 'sort', 'order'},
+                {'search', 'category', 'city', 'latitude', 'longitude',
+                 'radius_km', 'limit', 'offset', 'sort', 'order'},
             )
             limit, offset = paginate_params(
                 kwargs.get('limit'), kwargs.get('offset'))
-            sort = kwargs.get('sort') or 'name'
+            # API_SPECIFICATION §4.1.1: with latitude+longitude and no explicit
+            # sort, the default is distance asc. Without coordinates the default
+            # stays name (§4.1). Resolved after the coordinate block below.
+            sort = kwargs.get('sort') or None
             order = kwargs.get('order') or 'asc'
-            if sort not in ('name', 'id'):
+            if sort is not None and sort not in ('name', 'id', 'distance'):
                 raise APIError('VALIDATION_ERROR',
                                'Unsupported sort field: %s' % sort,
                                http_status=422)
@@ -113,6 +124,34 @@ class BusinessController(http.Controller):
                 raise APIError('VALIDATION_ERROR',
                                'Unsupported sort order: %s' % order,
                                http_status=422)
+
+            # --- Nearby GPS query (Stage Category-UI-B, Batch 4) --------
+            # latitude + longitude together enable distance filtering and
+            # nearest-first ordering. radius_km is only valid with them.
+            try:
+                lat = parse_coordinate(kwargs.get('latitude'), 'latitude')
+                lng = parse_coordinate(kwargs.get('longitude'), 'longitude')
+                radius_km = parse_radius(kwargs.get('radius_km'))
+            except ValueError as exc:
+                raise APIError('VALIDATION_ERROR', str(exc), http_status=422)
+            if (lat is None) != (lng is None):
+                raise APIError(
+                    'VALIDATION_ERROR',
+                    'latitude and longitude must be provided together.',
+                    http_status=422)
+            has_coords = lat is not None and lng is not None
+            if kwargs.get('radius_km') not in (None, '') and not has_coords:
+                raise APIError(
+                    'VALIDATION_ERROR',
+                    'radius_km requires latitude and longitude.',
+                    http_status=422)
+            if sort is None:
+                sort = 'distance' if has_coords else 'name'
+            if not has_coords and sort == 'distance':
+                # API_SPECIFICATION §4.1.1: distance sort needs coordinates.
+                raise APIError('VALIDATION_ERROR',
+                 'sort=distance requires latitude and longitude.',
+                 http_status=422)
 
             Business = request.env['appointment.business'].sudo()
             domain = [('active', '=', True), ('booking_enabled', '=', True)]
@@ -143,6 +182,47 @@ class BusinessController(http.Controller):
                         domain.append(('id', 'in', valid_biz_ids))
                     else:
                         domain.append(('id', 'in', []))
+            if kwargs.get('city'):
+                city = kwargs['city'].strip()
+                if city:
+                    # Manual-location filter: exact (case-insensitive)
+                    # city match against the eligible business's city.
+                    domain.append(('city', '=ilike', city))
+
+            if has_coords:
+                # GPS nearby: only eligible businesses with a verified,
+                # valid coordinate point are candidates. Distance is
+                # computed in Python (see services/appointment_geo.py).
+                candidates = Business.search(domain).filtered(
+                    lambda b: b._has_verified_coordinates())
+                cand_dicts = [{
+                    'id': b.id,
+                    'latitude': b.latitude,
+                    'longitude': b.longitude,
+                    'business': b,
+                } for b in candidates]
+                ranked = nearby_in_radius((lat, lng), cand_dicts, radius_km)
+                if sort == 'name':
+                    ranked.sort(key=lambda pair: (
+                        (pair[1]['business'].name or '').lower(),
+                        round(pair[0], 9), pair[1]['id']))
+                    if order == 'desc':
+                        ranked.reverse()
+                elif sort == 'id':
+                    ranked.sort(key=lambda pair: pair[1]['id'])
+                    if order == 'desc':
+                        ranked.reverse()
+                elif order == 'desc':
+                    # distance desc (ties stay by id ascending)
+                    ranked.sort(key=lambda pair: (-round(pair[0], 9), pair[1]['id']))
+                total = len(ranked)
+                page = ranked[offset:offset + limit]
+                items = [_business_list_item(pair[1]['business'], pair[0])
+                         for pair in page]
+                return success_response(
+                    items, request_id, status=200,
+                    pagination={'limit': limit, 'offset': offset,
+                                'total': total})
 
             order_str = '%s %s' % (sort, order)
             businesses = Business.search(domain, order=order_str,
@@ -182,6 +262,68 @@ class BusinessController(http.Controller):
                                http_status=404)
             return success_response(_business_detail(business), request_id,
                                     status=200)
+        except APIError as exc:
+            return error_response(exc.code, exc.message, request_id,
+                                  status=exc.http_status,
+                                  details=exc.details)
+        except Exception as exc:  # pragma: no cover - safety net
+            log_unexpected_exception(exc, request_id)
+            return error_response('INTERNAL_ERROR',
+                                  'An unexpected error occurred.',
+                                  request_id, status=500)
+
+    # ------------------------------------------------------------------
+    # Group A3 — GET /api/v1/locations (supported manual city list)
+    # ------------------------------------------------------------------
+
+    @http.route('/api/v1/locations', type='http', auth='public',
+                methods=['GET'], csrf=False, save_session=False)
+    def locations_list(self, **kwargs):
+        """Distinct cities derived from eligible businesses.
+
+        Eligible = active + booking-enabled business with a non-blank
+        ``city``. Cities are deduplicated case-insensitively (trim +
+        lowercase) and returned with a count of eligible businesses in each.
+        Optional ``search`` does a case-insensitive substring match on the
+        normalized city. Sorted by name ascending. Paginated (§1.7).
+        """
+        request_id = generate_request_id()
+        try:
+            reject_unsupported_params(kwargs,
+                                      {'search', 'limit', 'offset'})
+            limit, offset = paginate_params(
+                kwargs.get('limit'), kwargs.get('offset'))
+            Business = request.env['appointment.business'].sudo()
+            businesses = Business.search([
+                ('active', '=', True),
+                ('booking_enabled', '=', True),
+            ])
+            grouped = {}
+            for b in businesses:
+                raw = (b.city or '').strip()
+                if not raw:
+                    continue
+                key = raw.lower()
+                entry = grouped.setdefault(key, {'name': raw, 'business_count': 0})
+                if raw < entry['name']:
+                    entry['name'] = raw
+                entry['business_count'] += 1
+            search = (kwargs.get('search') or '').strip().lower()
+            items = []
+            for key, entry in grouped.items():
+                if search and search not in key:
+                    continue
+                items.append({
+                    'key': key,
+                    'name': entry['name'],
+                    'business_count': entry['business_count'],
+                })
+            items.sort(key=lambda i: (i['key'], i['name']))
+            total = len(items)
+            page = items[offset:offset + limit]
+            return success_response(
+                page, request_id, status=200,
+                pagination={'limit': limit, 'offset': offset, 'total': total})
         except APIError as exc:
             return error_response(exc.code, exc.message, request_id,
                                   status=exc.http_status,

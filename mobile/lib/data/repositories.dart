@@ -81,6 +81,102 @@ class CustomerRepository {
     return _list(resp, Business.fromJson);
   }
 
+  /// Build the business-list query map for the active AND filters:
+  /// search text, normalized category name, manual city, or GPS point+radius.
+  Map<String, String> _businessQuery({
+    String? search,
+    String? category,
+    String? city,
+    double? latitude,
+    double? longitude,
+    double? radiusKm,
+    String? sort,
+    String? order,
+    required int limit,
+    required int offset,
+  }) {
+    final q = <String, String>{
+      if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+      if (category != null && category.trim().isNotEmpty)
+        'category': category.trim(),
+      if (city != null && city.trim().isNotEmpty) 'city': city.trim(),
+      'limit': '$limit',
+      'offset': '$offset',
+    };
+    if (latitude != null && longitude != null) {
+      q['latitude'] = latitude.toStringAsFixed(6);
+      q['longitude'] = longitude.toStringAsFixed(6);
+      if (radiusKm != null) q['radius_km'] = radiusKm.toStringAsFixed(2);
+      // GPS mode defaults to nearest-first on the server.
+      q['sort'] = sort ?? 'distance';
+      q['order'] = order ?? 'asc';
+    } else if (sort != null) {
+      q['sort'] = sort;
+      if (order != null) q['order'] = order;
+    }
+    return q;
+  }
+
+  /// One page of businesses matching ALL active filters, with server total.
+  Future<Paged<Business>> businessesPage({
+    String? search,
+    String? category,
+    String? city,
+    double? latitude,
+    double? longitude,
+    double? radiusKm,
+    String? sort,
+    String? order,
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    final resp = await api.get('/businesses',
+        auth: false,
+        query: _businessQuery(
+          search: search,
+          category: category,
+          city: city,
+          latitude: latitude,
+          longitude: longitude,
+          radiusKm: radiusKm,
+          sort: sort,
+          order: order,
+          limit: limit,
+          offset: offset,
+        ));
+    return Paged<Business>(
+      items: _list(resp, Business.fromJson),
+      offset: offset,
+      limit: limit,
+      total: resp.total,
+    );
+  }
+
+  /// Supported manual-location cities (GET /api/v1/locations).
+  /// Loads all pages by `meta.total` so the picker is complete.
+  Future<List<LocationOption>> locations({String? search}) async {
+    const pageSize = 100;
+    final out = <LocationOption>[];
+    final seen = <String>{};
+    var offset = 0;
+    for (var i = 0; i < 200; i++) {
+      final resp = await api.get('/locations', auth: false, query: {
+        if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+        'limit': '$pageSize',
+        'offset': '$offset',
+      });
+      final page = _list(resp, LocationOption.fromJson);
+      if (page.isEmpty) break;
+      for (final loc in page) {
+        if (loc.key.isNotEmpty && seen.add(loc.key)) out.add(loc);
+      }
+      offset += page.length;
+      final total = resp.total;
+      if (total == null || total < 0 || offset >= total) break;
+    }
+    return out;
+  }
+
   Future<Business> business(int id) async {
     final resp = await api.get('/businesses/$id', auth: false);
     return Business.fromJson(resp.data as Map<String, dynamic>);
@@ -93,9 +189,60 @@ class CustomerRepository {
   }
 
   /// Aggregate categories across all eligible businesses (GET /api/v1/categories).
+  /// Returns the first page only (server default limit 20); use
+  /// [categoriesAggregatePage] / [allCategories] to load everything.
   Future<List<Category>> categoriesAggregate() async {
     final resp = await api.get('/categories', auth: false);
     return _list(resp, Category.fromJson);
+  }
+
+  /// One page of aggregate categories with the server-reported total.
+  Future<CategoryPage> categoriesAggregatePage({
+    int limit = 100,
+    int offset = 0,
+  }) async {
+    final resp = await api.get('/categories', auth: false, query: {
+      'limit': '$limit',
+      'offset': '$offset',
+      'sort': 'key',
+      'order': 'asc',
+    });
+    return CategoryPage(
+      items: _list(resp, Category.fromJson),
+      offset: offset,
+      limit: limit,
+      total: resp.total,
+    );
+  }
+
+  /// Loads every aggregate category by paging on `meta.total`.
+  ///
+  /// * Uses server offset pagination; no client-side category cap.
+  /// * Deduplicates across pages by normalized key (trim + lowercase), the
+  ///   same identity the backend uses for its aggregate `key`.
+  /// * Stops on an empty page, when `offset >= meta.total`, when the server
+  ///   omits/invalidates `total`, or after [maxPages] safety iterations, so a
+  ///   misbehaving server can never cause an infinite loop.
+  Future<List<Category>> allCategories({
+    int pageSize = 100,
+    int maxPages = 200,
+  }) async {
+    final seen = <String>{};
+    final out = <Category>[];
+    var offset = 0;
+    for (var i = 0; i < maxPages; i++) {
+      final page = await categoriesAggregatePage(limit: pageSize, offset: offset);
+      if (page.items.isEmpty) break;
+      for (final c in page.items) {
+        final k = (c.key ?? c.name).trim().toLowerCase();
+        if (k.isEmpty || !seen.add(k)) continue;
+        out.add(c);
+      }
+      offset += page.items.length;
+      final total = page.total;
+      if (total == null || total < 0 || offset >= total) break;
+    }
+    return out;
   }
 
   /// Services filtered by category name across businesses (GET /api/v1/services?category=).
@@ -112,6 +259,27 @@ class CustomerRepository {
       'offset': '$offset',
     });
     return _list(resp, ServiceItem.fromJson);
+  }
+
+  /// One page of services filtered by category AND search, with server total.
+  Future<Paged<ServiceItem>> servicesPage({
+    required String category,
+    String? search,
+    int limit = 20,
+    int offset = 0,
+  }) async {
+    final resp = await api.get('/services', auth: false, query: {
+      'category': category,
+      if (search != null && search.trim().isNotEmpty) 'search': search.trim(),
+      'limit': '$limit',
+      'offset': '$offset',
+    });
+    return Paged<ServiceItem>(
+      items: _list(resp, ServiceItem.fromJson),
+      offset: offset,
+      limit: limit,
+      total: resp.total,
+    );
   }
 
   Future<List<ServiceItem>> servicesOfBusiness(int businessId) async {

@@ -357,10 +357,33 @@ All list endpoints follow §1.7 pagination and §1.8 filtering. Only `active` + 
 
 ### 4.1 `GET /businesses` — Business listing
 
-- **Auth:** Public. **Filters:** `search`, `category`. **Sort:** `name` (default), `id`.
-- **Response data item:** `{ "id", "name", "logo_url", "cover_image_url", "category", "city", "timezone", "currency" }`.
+- **Auth:** Public. **Filters:** `search`, `category`, `city`, `latitude` + `longitude` (+ optional `radius_km`). **Sort:** `name` (default), `id`, `distance` (GPS queries only). **All supplied filters combine with AND (shown in §4.1.1).**
+- **Response data item:** `{ "id", "name", "logo_url", "cover_image_url", "category", "city", "timezone", "currency" }`. On a GPS nearby query the item additionally contains `distance_km` (number, rounded to 2 decimals, great-circle km from the supplied point). The field is omitted on non-GPS queries.
 - **Category filter (`category`):** exact normalized category-name match (`strip().lower()`). Returns businesses having at least one eligible service (active + booking-enabled) in the requested category, where `service.business_id == category.business_id`. Whitespace-only or missing `category` is treated as absent filter. No substring/ilike matching.
+- **City filter (`city`):** exact case-insensitive match against the eligible business `city` field (`=ilike` with no wildcard characters). Whitespace-only/missing is treated as absent. Used for manual location selection; it is not a coordinate search.
 - **Errors:** `422 VALIDATION_ERROR` (bad filter/sort/page).
+
+#### 4.1.1 Nearby (GPS) query and location semantics (Stage Category-UI-B)
+
+- **Parameters:** `latitude` (-90..90) and `longitude` (-180..180) **must be supplied together**; one without the other → `422`. Both must be finite numbers. `radius_km` is optional with `latitude`/`longitude` (default **25 km**; allowed range **0.1–500 km**). Supplying `radius_km` without coordinates → `422`. Invalid values → `422`.
+- **Eligibility:** the base eligibility rules still apply (business `active=true` and `booking_enabled=true`; plus `search`/`category`/`city` when present). In addition, a business is a GPS candidate **only when it has verified coordinates**: `coordinates_verified=true` and a valid `latitude`/`longitude`. Businesses without verified coordinates **never** appear in GPS results. Inactive or non-bookable businesses never appear.
+- **Distance:** great-circle distance (haversine, mean Earth radius 6371.0088 km) computed server-side from the supplied point to each candidate's verified coordinates. Results are limited to `distance <= radius_km` (inclusive).
+- **Ordering:** when `latitude`+`longitude` are supplied, the default sort is `distance` ascending (nearest first; ties broken by smallest business `id`). `sort=name`/`sort=id` are also allowed. `sort=distance` is rejected (`422`) without coordinates.
+- **Pagination:** offset/limit apply **after** filtering and distance ranking; `meta.total` is the count of eligible businesses inside the radius (before the page slice).
+- **Coordinate source / maintenance:** coordinates are entered by an authorized business administrator on the `appointment.business` record (`latitude`, `longitude`, `coordinates_verified`). They are **never** inferred from the city name or parsed from `google_maps_url`. A business with `coordinates_verified=false` is excluded from GPS results until an administrator confirms the point.
+- **Distance calculation decision:** computed in Python (`services/appointment_geo.py`) over the eligible, verified-coordinate businesses rather than a PostgreSQL/PostGIS query, to avoid an extension dependency in the existing architecture. Eligibility, radius filtering, sorting and pagination remain server-side.
+- **Empty state:** when no eligible verified business is inside the radius, HTTP 200 with `data: []`, `meta.total: 0`.
+
+#### 4.1.2 Combined filters (all AND)
+
+`GET /businesses?search=&category=&city=&latitude=&longitude=&radius_km=` applies every supplied filter together: a business must match `search` (name ilike), `category` (eligible service in the normalized category), `city` (exact city), and — when coordinates are given — have verified coordinates within `radius_km`. Example: `search=bridal&category=makeup&latitude=18.52&longitude=73.86&radius_km=25` returns businesses named like "bridal" that have an eligible Makeup service and are within 25 km of (18.52, 73.86).
+
+#### 4.1.3 `GET /locations` — Supported manual locations
+
+- **Auth:** Public. **Filters:** `search` (case-insensitive substring on the normalized city), `limit`, `offset` (§1.7).
+- **Response data item:** `{ "key", "name", "business_count" }` — distinct cities derived from eligible businesses (`active=true`, `booking_enabled=true`, non-blank `city`), deduplicated by `trim().lower()`. `name` is the lexicographically smallest original city spelling; `business_count` is the number of eligible businesses in that city. Sorted by `key` ascending. Paginated (`meta.total` = distinct cities).
+- **No fabricated locations:** only cities present on eligible business records are returned; there is no hardcoded city list. A city with zero eligible businesses does not exist in the response.
+- **Errors:** `422 VALIDATION_ERROR` (bad page/search). Empty → HTTP 200 `[]`.
 
 ### 4.2 `GET /businesses/{business_id}` — Business detail
 

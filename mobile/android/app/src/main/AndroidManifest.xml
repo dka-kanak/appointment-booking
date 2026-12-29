@@ -1,5 +1,10 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Stage Category-UI-B: foreground-only location for the optional
+         "Near me" nearby-business search. Requested only when the user
+         taps "Near me"; no background location permission is declared. -->
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION"/>
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION"/>
     <application
         android:label="appointment_booking"
         android:name="${applicationName}"

@@ -66,5 +66,7 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Used only when you tap Near me to show nearby businesses. You can browse and pick a city manually without sharing location.</string>
 </dict>
 </plist>

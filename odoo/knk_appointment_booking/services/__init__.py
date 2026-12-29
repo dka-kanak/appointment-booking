@@ -7,3 +7,4 @@ from . import booking_service
 from . import appointment_device_service
 from . import appointment_notification_service
 from . import appointment_notification_delivery_service
+from . import appointment_geo

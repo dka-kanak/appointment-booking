@@ -25,3 +25,5 @@ from . import test_api_device_notification_service
 from . import test_api_notification_controller
 from . import test_api_res_config_settings
 from . import test_mark_as_paid
+
+from . import test_api_nearby_location

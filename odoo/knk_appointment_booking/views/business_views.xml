@@ -54,6 +54,11 @@
                             <field name="country_id"/>
                             <field name="google_maps_url" widget="url"/>
                         </group>
+                        <group string="Location Coordinates">
+                            <field name="latitude" digits="[10, 7]"/>
+                            <field name="longitude" digits="[10, 7]"/>
+                            <field name="coordinates_verified"/>
+                        </group>
                     </group>
                     <notebook>
                         <page string="About">

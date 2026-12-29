@@ -218,90 +218,93 @@ class _SlotSelectScreenState extends State<SlotSelectScreen> {
     return Scaffold(
       appBar: AppBar(
           title: Text(widget.forReschedule ? 'Reschedule' : 'Choose date & time')),
-      body: Column(
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          if (_timezone != null)
+      body: SafeArea(
+        top: false,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            if (_timezone != null)
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+                child: Text('All times in $_timezone',
+                    style: Theme.of(context).textTheme.bodySmall),
+              ),
+            SizedBox(
+              height: 72,
+              child: _dates.isEmpty
+                  ? const Center(child: Text('No dates in the booking window.'))
+                  : ListView.separated(
+                      scrollDirection: Axis.horizontal,
+                      padding: const EdgeInsets.all(12),
+                      itemCount: _dates.length,
+                      separatorBuilder: (_, __) => const SizedBox(width: 8),
+                      itemBuilder: (context, i) {
+                        final d = _dates[i];
+                        final selected = d.date == _date;
+                        return ChoiceChip(
+                          label: Text(d.date),
+                          selected: selected,
+                          onSelected:
+                              d.available ? (_) => _selectDate(d.date) : null,
+                        );
+                      },
+                    ),
+            ),
+            if (_error != null)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: Text(_error!,
+                    style: TextStyle(color: Theme.of(context).colorScheme.error)),
+              ),
+            Expanded(
+              child: _loadingSlots
+                  ? const Center(child: CircularProgressIndicator())
+                  : _slots.isEmpty
+                      ? const Center(child: Text('No slots on this date.'))
+                      : ListView(
+                          padding: const EdgeInsets.all(16),
+                          children: [
+                            for (final group in ['Morning', 'Afternoon', 'Evening'])
+                              if (_slots.any((s) => _groupOf(s.start) == group)) ...[
+                                Text(group,
+                                    style: Theme.of(context).textTheme.titleSmall),
+                                const SizedBox(height: 8),
+                                Wrap(
+                                  spacing: 8,
+                                  runSpacing: 8,
+                                  children: _slots
+                                      .where((s) => _groupOf(s.start) == group)
+                                      .map((s) => ChoiceChip(
+                                            label: Text(s.start),
+                                            selected: _start == s.start,
+                                            onSelected: (_) =>
+                                                setState(() => _start = s.start),
+                                          ))
+                                      .toList(),
+                                ),
+                                const SizedBox(height: 16),
+                              ],
+                          ],
+                        ),
+            ),
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
-              child: Text('All times in $_timezone',
-                  style: Theme.of(context).textTheme.bodySmall),
+              padding: const EdgeInsets.all(16),
+              child: FilledButton(
+                onPressed: (_date == null || _start == null)
+                    ? null
+                    : () {
+                        if (widget.forReschedule) {
+                          Navigator.of(context)
+                              .pop((date: _date!, start: _start!));
+                        } else {
+                          widget.onSelected?.call(_date!, _start!);
+                        }
+                      },
+                child: Text(widget.forReschedule ? 'Select' : 'Continue'),
+              ),
             ),
-          SizedBox(
-            height: 72,
-            child: _dates.isEmpty
-                ? const Center(child: Text('No dates in the booking window.'))
-                : ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    padding: const EdgeInsets.all(12),
-                    itemCount: _dates.length,
-                    separatorBuilder: (_, __) => const SizedBox(width: 8),
-                    itemBuilder: (context, i) {
-                      final d = _dates[i];
-                      final selected = d.date == _date;
-                      return ChoiceChip(
-                        label: Text(d.date),
-                        selected: selected,
-                        onSelected:
-                            d.available ? (_) => _selectDate(d.date) : null,
-                      );
-                    },
-                  ),
-          ),
-          if (_error != null)
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 16),
-              child: Text(_error!,
-                  style: TextStyle(color: Theme.of(context).colorScheme.error)),
-            ),
-          Expanded(
-            child: _loadingSlots
-                ? const Center(child: CircularProgressIndicator())
-                : _slots.isEmpty
-                    ? const Center(child: Text('No slots on this date.'))
-                    : ListView(
-                        padding: const EdgeInsets.all(16),
-                        children: [
-                          for (final group in ['Morning', 'Afternoon', 'Evening'])
-                            if (_slots.any((s) => _groupOf(s.start) == group)) ...[
-                              Text(group,
-                                  style: Theme.of(context).textTheme.titleSmall),
-                              const SizedBox(height: 8),
-                              Wrap(
-                                spacing: 8,
-                                runSpacing: 8,
-                                children: _slots
-                                    .where((s) => _groupOf(s.start) == group)
-                                    .map((s) => ChoiceChip(
-                                          label: Text(s.start),
-                                          selected: _start == s.start,
-                                          onSelected: (_) =>
-                                              setState(() => _start = s.start),
-                                        ))
-                                    .toList(),
-                              ),
-                              const SizedBox(height: 16),
-                            ],
-                        ],
-                      ),
-          ),
-          Padding(
-            padding: const EdgeInsets.all(16),
-            child: FilledButton(
-              onPressed: (_date == null || _start == null)
-                  ? null
-                  : () {
-                      if (widget.forReschedule) {
-                        Navigator.of(context)
-                            .pop((date: _date!, start: _start!));
-                      } else {
-                        widget.onSelected?.call(_date!, _start!);
-                      }
-                    },
-              child: Text(widget.forReschedule ? 'Select' : 'Continue'),
-            ),
-          ),
-        ],
+          ],
+        ),
       ),
     );
   }

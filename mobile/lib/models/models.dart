@@ -6,6 +6,7 @@
 int? _asInt(dynamic v) => v is int ? v : (v is num ? v.toInt() : null);
 String? _asStr(dynamic v) => v?.toString();
 bool _asBool(dynamic v) => v == true;
+double? _asDouble(dynamic v) => v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
 
 class PaymentOption {
   final String code; // 'online' | 'pay_at_business'
@@ -50,6 +51,9 @@ class Business {
   final String? privacyPolicy;
   final List<PaymentOption> paymentOptions;
 
+  /// Kilometres from the queried GPS point; present only on nearby responses.
+  final double? distanceKm;
+
   const Business({
     required this.id,
     required this.name,
@@ -70,6 +74,7 @@ class Business {
     this.termsAndConditions,
     this.privacyPolicy,
     this.paymentOptions = const [],
+    this.distanceKm,
   });
 
   factory Business.fromJson(Map<String, dynamic> j) => Business(
@@ -92,7 +97,32 @@ class Business {
         termsAndConditions: _asStr(j['terms_and_conditions']),
         privacyPolicy: _asStr(j['privacy_policy']),
         paymentOptions: parsePaymentOptions(j['payment_options']),
+        distanceKm: _asDouble(j['distance_km']),
       );
+}
+
+/// One supported manual-location city (GET /api/v1/locations).
+class LocationOption {
+  final String key;
+  final String name;
+  final int businessCount;
+  const LocationOption(
+      {required this.key, required this.name, this.businessCount = 0});
+  factory LocationOption.fromJson(Map<String, dynamic> j) => LocationOption(
+        key: (_asStr(j['key']) ?? '').trim().toLowerCase(),
+        name: _asStr(j['name']) ?? (_asStr(j['key']) ?? ''),
+        businessCount: _asInt(j['business_count']) ?? 0,
+      );
+}
+
+/// Generic paged list result with the server-reported total.
+class Paged<T> {
+  final List<T> items;
+  final int offset;
+  final int limit;
+  final int? total;
+  const Paged(
+      {required this.items, required this.offset, required this.limit, this.total});
 }
 
 class Category {
@@ -109,6 +139,20 @@ class Category {
         imageUrl: _asStr(j['image_url']),
         businessCount: _asInt(j['business_count']),
       );
+}
+
+/// One page of aggregate categories plus the server-reported total.
+class CategoryPage {
+  final List<Category> items;
+  final int offset;
+  final int limit;
+  final int? total;
+  const CategoryPage({
+    required this.items,
+    required this.offset,
+    required this.limit,
+    this.total,
+  });
 }
 
 class ServiceItem {

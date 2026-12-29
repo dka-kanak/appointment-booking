@@ -4,4 +4,8 @@
          to allow setting breakpoints, to provide hot reload, etc.
     -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <!-- Allow cleartext HTTP to the Odoo development LAN host (debug only).
+         Release builds keep cleartext disabled for security (targetSdk >= 28 defaults to false).
+    -->
+    <application android:usesCleartextTraffic="true"/>
 </manifest>

@@ -4,6 +4,8 @@ from odoo import SUPERUSER_ID, api, fields, models, _
 from odoo.addons.base.models.res_partner import _tz_get
 from odoo.exceptions import ValidationError
 
+from ..services.appointment_geo import is_valid_lat_lng, is_valid_latitude, is_valid_longitude
+
 
 class AppointmentBusiness(models.Model):
     """Business profile and its booking configuration (PRD §4.2, §11.1).
@@ -85,6 +87,31 @@ class AppointmentBusiness(models.Model):
         'res.country', string='Country',
         default=lambda self: self.env.company.country_id)
     google_maps_url = fields.Char(string='Google Maps Location URL')
+
+    # --- Verified coordinates (Stage Category-UI-B, Batch 4) -----------
+    # Maintained manually by an authorized business administrator.
+    # Coordinates are never inferred from city names or Google Maps URLs.
+    # Both latitude and longitude must be set together for a usable point;
+    # `coordinates_verified` marks a point as entered/confirmed by the
+    # administrator. Only verified points are used for GPS nearby results;
+    # businesses without a verified point never appear in distance results.
+    latitude = fields.Float(
+        string='Latitude', digits=(10, 7),
+        help='Geographic latitude in decimal degrees (-90 to 90). ')
+    longitude = fields.Float(
+        string='Longitude', digits=(10, 7),
+        help='Geographic longitude in decimal degrees (-180 to 180). ')
+    coordinates_verified = fields.Boolean(
+        string='Coordinates Verified', default=False,
+        help='Set by an administrator when latitude/longitude have been '
+             'checked against the real business location.')
+
+    def _has_verified_coordinates(self):
+        """True when this business has a valid, verified lat/lng point."""
+        self.ensure_one()
+        return bool(
+            self.coordinates_verified
+            and is_valid_lat_lng(self.latitude, self.longitude))
 
     # --- Business configuration (PRD §4.2, §11.1) ----------------------
     timezone = fields.Selection(
@@ -230,6 +257,46 @@ class AppointmentBusiness(models.Model):
             for item in self._get_effective_payment_options(service=service)
             if item['available']
         }
+
+    @api.constrains('latitude', 'longitude', 'coordinates_verified')
+    def _check_coordinates(self):
+        """Coordinates must be finite values inside geographic bounds.
+
+        Storage semantics (Odoo Float fields have no NULL; unset = 0.0):
+
+        * Unverified, lat=0 and lng=0 -> the default "unset" state. Allowed;
+          never GPS-eligible.
+        * Verified, lat=0 and lng=0 -> a real point (Gulf of Guinea). Allowed
+          and GPS-eligible.
+        * Verified, lat=18.5, lng=0.0 -> 0.0 is a valid longitude (the
+          Greenwich meridian). Allowed and GPS-eligible. It is NOT rejected
+          as an omitted pair.
+        * Unverified partial values (e.g. lat=18.5, lng=0.0) -> stored, but
+          never GPS-eligible because _has_verified_coordinates() requires
+          coordinates_verified=True.
+
+        The storage layer cannot tell an omitted longitude from an explicit
+        0.0, so no pair-completeness rule is enforced beyond the verified
+        flag. Changing that would need a nullable-field redesign (out of
+        scope)."""
+        for business in self:
+            lat = business.latitude
+            lng = business.longitude
+            # Odoo stores unset float fields as 0.0; treat the pair as
+            # 'unset' only when both are zero AND not verified (0/0 is a
+            # real point in the Gulf of Guinea, so a verified point may use it).
+            has_lat = lat not in (0.0, None, False)
+            has_lng = lng not in (0.0, None, False)
+            if has_lat or has_lng or business.coordinates_verified:
+                if not is_valid_latitude(lat):
+                    raise ValidationError(_(
+                        "Latitude must be a finite number between -90 and 90."))
+                if not is_valid_longitude(lng):
+                    raise ValidationError(_(
+                        "Longitude must be a finite number between -180 and 180."))
+                if business.coordinates_verified and not is_valid_lat_lng(lat, lng):
+                    raise ValidationError(_(
+                        "Verified coordinates require a valid latitude and longitude."))
 
     @api.constrains('state_id', 'country_id')
     def _check_state_country(self):
