@@ -22,6 +22,7 @@ Security properties:
 * the plaintext OTP is never returned, logged or persisted.
 """
 
+import re
 from datetime import timedelta
 
 from odoo import api, fields, models, _
@@ -60,25 +61,133 @@ class AppointmentOtPService(models.AbstractModel):
 
     @api.model
     def _normalize_mobile(self, mobile_number):
-        """Normalize a mobile number to E.164 form server-side.
+        """Normalize a mobile number to its canonical E.164 identity.
 
-        Strips whitespace and internal separators.  Does not add a country
-        prefix; callers must supply a complete E.164 number.  Returns the
-        normalized string or raises ``ValidationError`` when empty.
+        One shared normalization for OTP issuance, verification and
+        customer identity resolution, so equivalent formats resolve to
+        the same verified identity:
+
+        * separators (spaces, dashes, dots, parentheses) are removed;
+        * a leading ``00`` international prefix becomes ``+``;
+        * Indian national forms -- 10 digits, ``91`` + 10 digits, or
+          trunk ``0`` + 10 digits -- canonicalize to ``+91`` + 10 digits
+          (a ``91`` country code is India by definition, so 12-digit
+          ``91...`` input is treated the same with or without ``+``);
+        * any other international number must carry an explicit ``+``
+          (or ``00``) prefix with 10-15 digits and is kept as-is.
+
+        No country code is invented for other-country numbers and no
+        Indian series restriction is enforced (structural validity
+        only, so test numbers such as ``+911111111111`` stay valid).
+        Raises ``ValidationError`` for empty or invalid input.
         """
         if not isinstance(mobile_number, str):
             raise ValidationError(_('A mobile number is required.'))
         stripped = mobile_number.strip()
         if not stripped:
             raise ValidationError(_('A mobile number is required.'))
-        # Remove spaces and dashes but preserve the leading '+' if present.
-        if stripped.startswith('+'):
-            normalized = '+' + ''.join(ch for ch in stripped[1:] if ch.isdigit())
-        else:
-            normalized = ''.join(ch for ch in stripped if ch.isdigit())
-        if not normalized or (normalized.startswith('+') and len(normalized) < 2):
+        cleaned = re.sub(r'[\s\-\.\(\)]', '', stripped)
+        if cleaned.startswith('00'):
+            cleaned = '+' + cleaned[2:]
+        has_plus = cleaned.startswith('+')
+        digits = cleaned[1:] if has_plus else cleaned
+        if not digits or not digits.isdigit():
             raise ValidationError(_('A valid mobile number is required.'))
-        return normalized
+        if not has_plus:
+            if len(digits) == 10:
+                return '+91' + digits
+            if len(digits) == 11 and digits.startswith('0'):
+                return '+91' + digits[1:]
+            if len(digits) == 12 and digits.startswith('91'):
+                return '+91' + digits[2:]
+            raise ValidationError(_('A valid mobile number is required.'))
+        # Explicit '+' international form.
+        if len(digits) == 12 and digits.startswith('91'):
+            return '+91' + digits[2:]
+        if 10 <= len(digits) <= 15 and not digits.startswith('0'):
+            return '+' + digits
+        raise ValidationError(_('A valid mobile number is required.'))
+
+    @api.model
+    def resolve_existing_customer(self, mobile_number):
+        """Return the canonical existing customer for a verified mobile.
+
+        Read-only lookup (never creates): active partners whose stored
+        ``phone`` canonicalizes to the same identity.  Legacy matches
+        (same canonical phone on several partners, from before this
+        resolution existed) are ranked deterministically -- most
+        bookings first, then most recent session, then lowest id --
+        so the partner owning booking history wins over an empty
+        duplicate.  Archived partners are ignored.  Returns an empty
+        recordset when no active customer matches.
+        """
+        canonical = self._normalize_mobile(mobile_number)
+        core = canonical[1:]
+        Partner = self.env['res.partner'].sudo()
+        Booking = self.env['appointment.booking'].sudo()
+        Session = self.env['appointment.auth.session'].sudo()
+        candidates = Partner.search([
+            ('active', '=', True),
+            ('phone_sanitized', 'ilike', '%' + core[-10:]),
+        ])
+        matched = Partner.browse()
+        for partner in candidates:
+            if not partner.phone:
+                continue
+            try:
+                if self._normalize_mobile(partner.phone) == canonical:
+                    matched |= partner
+            except ValidationError:
+                continue
+        if not matched:
+            return matched
+
+        def _rank(partner):
+            booking_count = Booking.search_count([
+                ('customer_id', '=', partner.id)])
+            latest_session = Session.search(
+                [('customer_id', '=', partner.id)],
+                order='create_date desc', limit=1)
+            latest_ts = (latest_session.create_date.timestamp()
+                         if latest_session else 0)
+            return (-booking_count, -latest_ts, partner.id)
+
+        return sorted(matched, key=_rank)[0]
+
+    @api.model
+    def resolve_or_create_verified_customer(self, challenge, name=None):
+        """Resolve (locked) or create the canonical customer.
+
+        Called only after a successful OTP verification.  A
+        transaction-scoped PostgreSQL advisory lock on the canonical
+        mobile (same key family as OTP issuance) serializes concurrent
+        verifications, so two simultaneous logins for one mobile can
+        never create two partners.  An existing customer is reused
+        unchanged (its name is never overwritten); a new partner is
+        created only when no active customer matches, and then a name
+        is required.  The consumed challenge is linked to the resolved
+        customer for audit.
+        """
+        Otp = self.env['appointment.otp.challenge']
+        canonical = self._normalize_mobile(challenge.mobile_number)
+        self.env.cr.execute(
+            'SELECT pg_advisory_xact_lock(%s)',
+            [Otp._advisory_lock_key(canonical, challenge.purpose or 'login')])
+        customer = challenge.customer_id
+        if not customer:
+            customer = self.resolve_existing_customer(canonical)
+        if not customer:
+            if not isinstance(name, str) or not name.strip():
+                raise ValidationError(
+                    _('A name is required for registration.'))
+            customer = self.env['res.partner'].sudo().create({
+                'name': name.strip(),
+                'phone': canonical,
+            })
+        if not challenge.customer_id:
+            challenge._write_internal(
+                {'customer_id': customer.id}, token=Otp._INTERNAL_TOKEN)
+        return customer
 
     @api.model
     def _consume_rate_limit(self, bucket, key, limit, now=None):
@@ -155,6 +264,10 @@ class AppointmentOtPService(models.AbstractModel):
         """
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         mobile_number = self._normalize_mobile(mobile_number)
+        if customer is None:
+            # Best-effort linkage for the new-customer name gate only;
+            # the authoritative resolution happens locked at verify time.
+            customer = self.resolve_existing_customer(mobile_number) or None
 
         # Per-IP rate limit (independent of the per-mobile lock).
         if ip_address:

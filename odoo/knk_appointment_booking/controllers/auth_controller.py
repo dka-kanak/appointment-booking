@@ -129,19 +129,18 @@ class AuthController(http.Controller):
             except (AuthSecurityError, AuthKeyringError) as exc:
                 return map_service_error(exc, request_id)
 
-            # Resolve the customer server-side from the verified challenge.
-            # A client-supplied customer ID is never accepted as identity.
-            customer = challenge.customer_id
-            if not customer:
-                # New registration: a name is required to create the partner.
-                if not isinstance(name, str) or not name.strip():
-                    raise APIError('VALIDATION_ERROR',
-                                   'A name is required for registration.',
-                                   http_status=422)
-                customer = request.env['res.partner'].sudo().create({
-                    'name': name.strip(),
-                    'phone': challenge.mobile_number,
-                })
+            # Resolve the canonical customer server-side under a
+            # per-mobile advisory lock: reuse the existing partner
+            # for this verified number, create only for a genuinely
+            # new customer. A client-supplied customer ID is never
+            # accepted as identity.
+            try:
+                customer = OtpService.resolve_or_create_verified_customer(
+                    challenge, name=name)
+            except ValidationError:
+                raise APIError('VALIDATION_ERROR',
+                               'A name is required for registration.',
+                               http_status=422)
 
             # Narrow elevation: only the trusted session-creation calls
             # below run as sudo; identity still comes from the verified

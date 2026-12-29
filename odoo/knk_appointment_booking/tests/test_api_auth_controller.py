@@ -139,7 +139,8 @@ class TestAuthController(HttpCase):
         session.invalidate_recordset()
         return session, session_key, refresh_token
 
-    def _seed_otp_challenge(self, mobile, code=OTP_CODE):
+    def _seed_otp_challenge(self, mobile, code=OTP_CODE, now=None,
+                            customer=None):
         """Commit a known-code OTP challenge for HTTP verify tests.
 
         Production issuance generates a random code, so HTTP verify tests
@@ -152,7 +153,8 @@ class TestAuthController(HttpCase):
             env = api.Environment(cr, SUPERUSER_ID, {})
             Otp = env['appointment.otp.challenge']
             Otp._create_challenge(
-                mobile, code, secret=TEST_SECRET, token=Otp._INTERNAL_TOKEN)
+                mobile, code, now=now, customer=customer,
+                secret=TEST_SECRET, token=Otp._INTERNAL_TOKEN)
             cr.commit()
         finally:
             cr.close()
@@ -220,9 +222,12 @@ class TestAuthController(HttpCase):
     # ------------------------------------------------------------------
 
     def test_verify_otp_success_returns_tokens(self):
-        self._seed_otp_challenge(MOBILE)
+        # Fresh mobile with no existing partner: creation path.
+        fresh_mobile = '+919876543297'
+        self._seed_otp_challenge(fresh_mobile)
         resp = self._post('/api/v1/auth/verify-otp', {
-            'mobile_number': MOBILE, 'otp': OTP_CODE, 'name': 'New Customer',
+            'mobile_number': fresh_mobile, 'otp': OTP_CODE,
+            'name': 'New Customer',
         })
         self.assertEqual(resp.status_code, 200)
         body = resp.json()
@@ -234,7 +239,7 @@ class TestAuthController(HttpCase):
         self.assertEqual(data['access_expires_in_seconds'], 1800)
         self.assertIn('customer', data)
         self.assertEqual(data['customer']['name'], 'New Customer')
-        self.assertEqual(data['customer']['mobile_number'], MOBILE)
+        self.assertEqual(data['customer']['mobile_number'], fresh_mobile)
         # A session row must exist for the verified customer.
         self.assertEqual(
             self.SessionModel.sudo().search_count([
@@ -243,6 +248,147 @@ class TestAuthController(HttpCase):
         self.assertNotIn('phone_e164', str(body))
         self.assertEqual(resp.headers.get('X-Request-ID'),
                          body['meta']['request_id'])
+
+    # ------------------------------------------------------------------
+    # Canonical customer identity: one verified mobile = one customer
+    # ------------------------------------------------------------------
+
+    def _partners_with_phone(self, phone):
+        return self.Partner.sudo().search([('phone', '=', phone)])
+
+    def _make_booking_for(self, customer, label):
+        Business = self.env['appointment.business']
+        Service = self.env['appointment.service']
+        Staff = self.env['appointment.staff']
+        business = Business.create({
+            'name': f'Identity Biz {label}', 'booking_enabled': True,
+            'timezone': 'UTC'})
+        service = Service.create({
+            'name': f'Identity Service {label}',
+            'business_id': business.id, 'duration': 30,
+            'booking_enabled': True,
+            'currency_id': business.currency_id.id})
+        staff = Staff.create({
+            'name': f'Identity Staff {label}', 'business_id': business.id})
+        service.write({'staff_ids': [(6, 0, [staff.id])]})
+        return self.env['appointment.booking'].create({
+            'business_id': business.id, 'service_id': service.id,
+            'staff_id': staff.id, 'customer_id': customer.id,
+            'appointment_date': '2027-01-10',
+            'start_datetime': '2027-01-10 11:00:00',
+            'end_datetime': '2027-01-10 11:30:00'})
+
+    def test_second_login_reuses_same_customer(self):
+        mobile = '+919876543260'
+        self._seed_otp_challenge(mobile, now=self.T0)
+        resp1 = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE, 'name': 'First Login'})
+        self.assertEqual(resp1.status_code, 200)
+        first_id = resp1.json()['data']['customer']['id']
+        self._seed_otp_challenge(
+            mobile, now=self.T0 + timedelta(seconds=31))
+        resp2 = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE,
+            'name': 'Changed Name'})
+        self.assertEqual(resp2.status_code, 200)
+        data2 = resp2.json()['data']
+        self.assertEqual(data2['customer']['id'], first_id)
+        # Existing profile name is never overwritten on login.
+        self.assertEqual(data2['customer']['name'], 'First Login')
+        self.assertEqual(len(self._partners_with_phone(mobile)), 1)
+        challenge = self.env['appointment.otp.challenge'].sudo().search([
+            ('mobile_number', '=', mobile), ('state', '=', 'consumed')],
+            order='id desc', limit=1)
+        self.assertEqual(challenge.customer_id.id, first_id)
+
+    def test_repeated_logins_do_not_create_duplicates(self):
+        mobile = '+919876543261'
+        ids = set()
+        for offset in (0, 31, 62):
+            self._seed_otp_challenge(
+                mobile, now=self.T0 + timedelta(seconds=offset))
+            resp = self._post('/api/v1/auth/verify-otp', {
+                'mobile_number': mobile, 'otp': OTP_CODE,
+                'name': 'Repeat Customer'})
+            self.assertEqual(resp.status_code, 200)
+            ids.add(resp.json()['data']['customer']['id'])
+        self.assertEqual(len(ids), 1)
+        self.assertEqual(len(self._partners_with_phone(mobile)), 1)
+
+    def test_format_variant_reuses_existing_customer(self):
+        mobile = '+919876543270'
+        existing = self.Partner.create(
+            {'name': 'Variant Owner', 'phone': mobile})
+        self._seed_otp_challenge(mobile, now=self.T0)
+        resp = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': '91 98765 43270', 'otp': OTP_CODE,
+            'name': 'Someone Else'})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['customer']['id'], existing.id)
+        self.assertEqual(data['customer']['name'], 'Variant Owner')
+
+    def test_request_otp_links_existing_customer(self):
+        mobile = '+919876543271'
+        existing = self.Partner.create(
+            {'name': 'Linked Owner', 'phone': mobile})
+        resp = self._post('/api/v1/auth/request-otp',
+                          {'mobile_number': mobile})
+        self.assertEqual(resp.status_code, 200)
+        challenge = self.env['appointment.otp.challenge'].sudo().search([
+            ('mobile_number', '=', mobile)], order='id desc', limit=1)
+        self.assertEqual(challenge.customer_id.id, existing.id)
+
+    def test_verify_without_name_existing_customer_succeeds(self):
+        mobile = '+919876543272'
+        existing = self.Partner.create(
+            {'name': 'Nameless Login', 'phone': mobile})
+        self._seed_otp_challenge(mobile, now=self.T0, customer=existing)
+        resp = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['customer']['id'], existing.id)
+
+    def test_legacy_multiple_matches_prefers_booking_owner(self):
+        # Legacy duplicates share one canonical phone. Deterministic
+        # rule: most bookings first, then most recent session, then
+        # lowest id -- the partner owning booking history (like
+        # customer 7 / APT00002) must win over empty duplicates.
+        mobile = '+919876543273'
+        self.Partner.create({'name': 'Legacy Empty', 'phone': mobile})
+        owner = self.Partner.create({'name': 'Legacy Owner', 'phone': mobile})
+        self.Partner.create({'name': 'Legacy New', 'phone': mobile})
+        self._make_booking_for(owner, 'owner')
+        self._seed_otp_challenge(mobile, now=self.T0)
+        resp = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE, 'name': 'Whoever'})
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()['data']['customer']['id'], owner.id)
+
+    def test_bookings_visible_after_relogin_and_cross_customer_404(self):
+        mobile = '+919876543274'
+        owner = self.Partner.create(
+            {'name': 'History Owner', 'phone': mobile})
+        booking = self._make_booking_for(owner, 'history')
+        other = self.Partner.create(
+            {'name': 'Other Customer', 'phone': '+919876543275'})
+        other_booking = self._make_booking_for(other, 'other')
+        self._seed_otp_challenge(mobile, now=self.T0)
+        resp = self._post('/api/v1/auth/verify-otp', {
+            'mobile_number': mobile, 'otp': OTP_CODE,
+            'name': 'History Owner'})
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['customer']['id'], owner.id)
+        token = data['access_token']
+        listing = self._get('/api/v1/bookings',
+                            headers=self._bearer(token))
+        self.assertEqual(listing.status_code, 200)
+        ids = [row['booking_id'] for row in listing.json()['data']]
+        self.assertIn(booking.id, ids)
+        detail = self._get(f'/api/v1/bookings/{other_booking.id}',
+                           headers=self._bearer(token))
+        self.assertEqual(detail.status_code, 404)
 
     def test_verify_otp_missing_mobile_number(self):
         resp = self._post('/api/v1/auth/verify-otp', {'otp': OTP_CODE})

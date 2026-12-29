@@ -394,6 +394,26 @@ class TestAppointmentOtPService(TransactionCase):
         with self.assertRaises(ValidationError):
             self.Service._normalize_mobile('   ')
 
+    def test_normalize_mobile_equivalent_indian_formats(self):
+        canonical = '+919876543210'
+        for raw in ('9876543210', '919876543210', '09876543210',
+                    '+919876543210', '+91 98765 43210', '+91-98765-43210',
+                    '00919876543210', '91 98765 43210'):
+            self.assertEqual(
+                self.Service._normalize_mobile(raw), canonical, raw)
+
+    def test_normalize_mobile_international_passthrough(self):
+        self.assertEqual(
+            self.Service._normalize_mobile('+14155552671'), '+14155552671')
+        self.assertEqual(
+            self.Service._normalize_mobile('0044155552671'), '+44155552671')
+
+    def test_normalize_mobile_rejects_invalid(self):
+        for raw in ('12345', '+91999', 'abcdefghij', '+91abcdefghij',
+                    '++919876543210'):
+            with self.assertRaises(ValidationError, msg=raw):
+                self.Service._normalize_mobile(raw)
+
     # ------------------------------------------------------------------
     # WP2-B carry-forward: genuine independent-transaction concurrency
     # (run last to avoid timestamp side-effects on subsequent tests)
@@ -472,6 +492,74 @@ class TestAppointmentOtPService(TransactionCase):
         # locked (CHECK_ATTEMPTS).  Neither can increment beyond 5.
         self.assertGreaterEqual(len(results), 2)
         self.assertEqual(results.count(self.Otp.CHECK_ATTEMPTS), len(results))
+
+    def test_concurrent_resolve_creates_single_customer(self):
+        """Interleaved independent transactions resolving the same
+        verified mobile create exactly one partner: while the first
+        transaction holds the per-mobile advisory lock (uncommitted
+        create), the second cannot acquire it; after the first
+        commits, the second reuses the same customer."""
+        unique_mobile = '+91991%07d' % (
+            int.from_bytes(os.urandom(4), 'big') % 10000000)
+        with db_connect(self.env.cr.dbname).cursor() as cr_setup:
+            env_setup = api.Environment(cr_setup, SUPERUSER_ID, {})
+            OtpSetup = env_setup['appointment.otp.challenge']
+            now_setup = T0 + timedelta(seconds=self._next_now_offset())
+            challenge = OtpSetup._create_challenge(
+                unique_mobile, '123456', now=now_setup, secret=SECRET,
+                token=type(OtpSetup)._INTERNAL_TOKEN)
+            challenge_id = challenge.id
+            cr_setup.commit()
+
+        # Transaction 1: resolve (acquires lock, creates partner),
+        # deliberately left uncommitted.
+        cr1 = db_connect(self.env.cr.dbname).cursor()
+        env1 = api.Environment(cr1, SUPERUSER_ID, {})
+        customer1 = env1['appointment.otp.service'] \
+            .resolve_or_create_verified_customer(
+                env1['appointment.otp.challenge'].browse(challenge_id),
+                name='Concurrent Customer')
+
+        # Transaction 2: the advisory lock is held by transaction 1,
+        # so acquiring the same lock must time out instead of letting
+        # a second partner be created concurrently.
+        cr2 = db_connect(self.env.cr.dbname).cursor()
+        try:
+            env2 = api.Environment(cr2, SUPERUSER_ID, {})
+            lock_key = env2['appointment.otp.challenge'] \
+                ._advisory_lock_key(unique_mobile, 'login')
+            cr2.execute("SET LOCAL lock_timeout = '300ms'")
+            with self.assertRaises(psycopg2.errors.LockNotAvailable):
+                cr2.execute('SELECT pg_advisory_xact_lock(%s)', [lock_key])
+        finally:
+            cr2.rollback()
+
+        cr1.commit()
+        cr1.close()
+
+        # After transaction 1 commits, transaction 2 resolves to the
+        # same partner instead of creating a duplicate.
+        customer2 = env2['appointment.otp.service'] \
+            .resolve_or_create_verified_customer(
+                env2['appointment.otp.challenge'].browse(challenge_id),
+                name='Concurrent Customer')
+        cr2.commit()
+
+        self.assertEqual(customer1.id, customer2.id)
+        with db_connect(self.env.cr.dbname).cursor() as cr_check:
+            env_check = api.Environment(cr_check, SUPERUSER_ID, {})
+            count = env_check['res.partner'].sudo().search_count([
+                ('phone', '=', unique_mobile)])
+            self.assertEqual(count, 1)
+            # Expire the committed challenge so global pending-count
+            # assertions in other tests are not polluted.
+            ch_check = env_check['appointment.otp.challenge'] \
+                .browse(challenge_id)
+            ch_check._write_internal(
+                {'state': 'expired'},
+                token=type(ch_check)._INTERNAL_TOKEN)
+            cr_check.commit()
+        cr2.close()
 
     def _next_now_offset(self):
         """Return and advance a monotonic offset for concurrency test
