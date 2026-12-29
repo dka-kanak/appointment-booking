@@ -71,7 +71,7 @@ The first version must include:
 - Appointment cancellation and rescheduling.
 - Customer management.
 - Appointment reminders.
-- Payment option selection at booking: **Online Payment (Razorpay)** or **Pay at Business** (see §9 — final policy, exactly these two options).
+- Payment option selection at booking: **Online Payment (Razorpay)** or **Pay at Business** (see §9 — final policy, exactly these two options architecturally; R1 customer-facing exposes **Pay at Business only**, see §9.11).
 - Flutter Android application (Mobile Rollout Phase 1, first release). iOS application development is a later rollout (future, shared Flutter codebase planned) and is not part of the current development scope.
 - Secure API integration.
 - Odoo dashboard and reports.
@@ -821,6 +821,8 @@ This subsection is the authoritative summary of the payment policy. §9 holds th
 1. **Online Payment (Razorpay)** — the customer must pay **100% of the payable amount** during booking. No partial payment, percentage advance, fixed advance or remaining-balance model. Underpayment must never be treated as successful payment. The amount, currency, transaction status and signature are verified server-side. Only a verified successful online transaction can mark the booking payment as paid. Native Odoo `payment.transaction` is used for the online transaction lifecycle and tracking.
 2. **Pay at Business** — the customer books without online payment. The booking is created successfully with payment status `unpaid`. The customer pays the business directly after receiving the service (cash, UPI, card or any other method, outside the system). The application does **not** record the payment method and does not maintain a collection ledger. No separate Pay Later option exists. No `payment.transaction` is created for Pay at Business.
 
+**R1/R2 payment policy scope (see §9.11):** Architecturally both `online` (Razorpay) and `pay_at_business` exist in the codebase and the API DTOs represent both options. **R1 customer-facing exposes Pay at Business only.** Online Payment (Razorpay) remains disabled and unexposed for R1 customers; no live Razorpay provider calls, no real third-party credentials, no fake payment-success records are permitted in R1. Internal unit, mock, stub and provider-independent tests are allowed in R1. Live Razorpay/FCM/SMS provider E2E testing is deferred to R2 and requires separate PO authorization.
+
 ### 4.10.2 Booking status and payment status are independent
 
 A booking may be `completed + unpaid`; this is a valid state. For Pay at Business, the booking can complete while payment remains `unpaid`; an authorized Business Owner/Manager later uses a controlled **Mark as Paid** action (§9.3). After confirmation the payment status becomes `paid` and the booking status remains `completed`. The UI shows Paid in green and Unpaid with a warning indicator.
@@ -1493,7 +1495,7 @@ Requirements:
 
 > **Status: FINAL APPROVED CONTRACT (WP2-E-5-E3).** This section supersedes earlier payment wording in this PRD, `docs/API_SPECIFICATION.md` and `docs/DEVELOPMENT_PLAN.md`.
 
-The MVP exposes **exactly two customer-facing payment options**: `online` (**Online Payment (Razorpay)**) and `pay_at_business` (**Pay at Business**). Store the selected option in the booking's `payment_option` snapshot. Zero-payable bookings have no option, not a third option (§9.5).
+The MVP supports **exactly two payment options architecturally**: `online` (**Online Payment (Razorpay)**) and `pay_at_business` (**Pay at Business**). Store the selected option in the booking's `payment_option` snapshot. Zero-payable bookings have no option, not a third option (§9.5). **R1 customer-facing exposes Pay at Business only** (§9.11).
 
 ## 9.1 Online Payment (Razorpay)
 
@@ -1672,6 +1674,33 @@ The migration/compatibility strategy is:
 ## 9.10 Security
 
 **Security:** Never store card numbers, CVV or sensitive payment credentials in custom Odoo models. Payment information is handled by the approved provider (Razorpay) through provider-hosted handling only. Server-side verification only — a client "success" callback is never trusted. No automatic refunds in the MVP.
+
+## 9.11 R1/R2 Payment Policy Scope
+
+**A. Architecture availability (R1):**
+- Razorpay provider integration code remains present in the R1 codebase (provider code `appointment_razorpay`, custom webhook controller, secure raw-body signature verification, event deduplication, business-specific account/environment routing).
+- Odoo's standard `payment_razorpay` addon is **not** installed, not depended on, and must never be added to any manifest (§9.7).
+- FCM integration code remains present in the R1 codebase (Android push transport; iOS/APNs is a later rollout).
+- SMS provider integration code remains present in the R1 codebase.
+- No third-party integration code is removed merely because live testing is deferred.
+
+**B. R1 customer-facing behavior:**
+- Customer-facing R1 payment option is **Pay at Business only**.
+- Online payment is **disabled and unexposed** for R1 customers (`payment_online_enabled` defaults to `False`; `_is_online_payment_ready()` returns `False`).
+- No live Razorpay API calls, no real FCM provider calls, no real SMS provider calls, no real OTP delivery in R1.
+- No real third-party credentials in seed data.
+- No fake payment-success records.
+
+**C. R1 internal testing:**
+- Internal unit tests, mock tests, stub tests, source guards and provider-independent lifecycle tests are permitted in R1.
+- Online-payment architecture tests (idempotency, locking, state transitions, validation) may run when they make no real provider calls.
+- Do not remove or skip tests simply because online payment is disabled for customers.
+
+**D. R2 (deferred):**
+- Live/sandbox Razorpay provider E2E testing, webhook verification and real provider verification testing are deferred to R2.
+- FCM real push notification testing is deferred to R2.
+- SMS/OTP real delivery testing is deferred to R2.
+- Activation of deferred customer-facing integrations requires separate PO authorization.
 
 ---
 
