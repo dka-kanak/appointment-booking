@@ -10,6 +10,13 @@
               groups="group_appointment_user"
               sequence="35"/>
 
+    <menuitem id="menu_appointment_dashboard"
+              name="Dashboard"
+              parent="menu_appointment_booking_root"
+              action="appointment_dashboard_action"
+              groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+              sequence="1"/>
+
     <menuitem id="menu_appointment_business"
               name="Businesses"
               parent="menu_appointment_booking_root"

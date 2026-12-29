@@ -20,8 +20,10 @@ access_question_reader,Appointment Question Reader,appointment.question,group_ap
 access_question_manager,Appointment Question Manager,appointment.question,group_appointment_manager,cru,"[('business_id.manager_user_ids', 'in', [user.id])]"
 access_question_admin,Appointment Question Administrator,appointment.question,base.group_system,crud,
 access_booking_user,Appointment Booking User,appointment.booking,group_appointment_user,r,"[('business_id.manager_user_ids', 'in', [user.id])]"
-access_booking_reader,Appointment Booking Reader,appointment.booking,group_appointment_user,r,"[('business_id.user_user_ids', 'in', [user.id])]"
+access_booking_reader,Appointment Booking Reader,appointment.booking,group_appointment_user,r,"[('business_id.user_user_ids', 'in', [user.id]), ('staff_id.user_id', 'in', [user.id])]"
 access_booking_manager,Appointment Booking Manager,appointment.booking,group_appointment_manager,cru,"[('business_id.manager_user_ids', 'in', [user.id])]"
 access_booking_admin,Appointment Booking Administrator,appointment.booking,base.group_system,crud,
 access_answer_manager,Appointment Answer Manager,appointment.answer,group_appointment_manager,cru,"[('booking_id.business_id.manager_user_ids', 'in', [user.id])]"
 access_answer_admin,Appointment Answer Administrator,appointment.answer,base.group_system,crud,
+access_appointment_dashboard_manager,Appointment Dashboard Manager,appointment.dashboard,group_appointment_manager,cru,"[('create_uid', '=', user.id)]"
+access_appointment_dashboard_admin,Appointment Dashboard Administrator,appointment.dashboard,base.group_system,crud,

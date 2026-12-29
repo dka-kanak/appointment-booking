@@ -4,6 +4,7 @@ from . import appointment_service
 from . import appointment_staff
 from . import appointment_question
 from . import appointment_booking
+from . import appointment_dashboard
 from . import appointment_answer
 from . import appointment_availability
 from . import appointment_idempotency_request

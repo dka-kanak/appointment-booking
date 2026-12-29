@@ -61,7 +61,9 @@ class TestAppointmentAnswer(TransactionCase):
             'price': 900.0,
         })
         cls.staff_1 = cls.Staff.create({
-            'name': 'Priya', 'business_id': cls.business_1.id})
+            'name': 'Priya', 'business_id': cls.business_1.id,
+            # Q5: the reader user is this staff member's login.
+            'user_id': cls.reader.id})
         cls.staff_2 = cls.Staff.create({
             'name': 'Neha', 'business_id': cls.business_2.id})
         cls.service_1.write({'staff_ids': [(6, 0, [cls.staff_1.id])]})

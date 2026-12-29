@@ -64,6 +64,8 @@ class TestAppointmentBooking(TransactionCase):
         cls.staff_1 = cls.Staff.create({
             'name': 'Priya',
             'business_id': cls.business_1.id,
+            # Q5: the reader user is this staff member's login.
+            'user_id': cls.reader.id,
         })
         cls.staff_1b = cls.Staff.create({
             'name': 'Rahul',
