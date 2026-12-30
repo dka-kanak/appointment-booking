@@ -1656,6 +1656,75 @@ class TestReminderCron(TransactionCase):
     def test_concurrent_reminder_workers_no_duplicates(self):
         marker = uuid4().hex
         rem_date = _next_weekday(7)
+        # Fixtures below are committed through independent connections
+        # on purpose (concurrent workers), so the test transaction
+        # rollback cannot remove them. Track their exact IDs and
+        # delete only those records in addCleanup, which runs after
+        # every worker connection has been closed above and reports
+        # cleanup failures distinctly from the test outcome.
+        fixture_ids = {}
+
+        def _cleanup_committed_fixtures():
+            if not fixture_ids:
+                return
+            with db_connect(self.env.cr.dbname).cursor() as cr_clean:
+                try:
+                    env_clean = api.Environment(cr_clean, SUPERUSER_ID, {})
+                    booking_id = fixture_ids.get('booking')
+                    if booking_id:
+                        notifications = \
+                            env_clean['appointment.notification'].search(
+                                [('booking_id', '=', booking_id)])
+                        if notifications:
+                            notification_ids = list(notifications.ids)
+                            # Protected audit-retained models: use parameterized
+                            # SQL DELETE to bypass the unlink() overrides that
+                            # retain records as audit evidence. Only exact
+                            # notification IDs linked to the tracked booking are
+                            # touched; no broad or prefix-based conditions.
+                            cr_clean.execute(
+                                "DELETE FROM appointment_notification_delivery "
+                                "WHERE notification_id IN %s",
+                                [tuple(notification_ids)])
+                            cr_clean.execute(
+                                "DELETE FROM appointment_notification "
+                                "WHERE id IN %s",
+                                [tuple(notification_ids)])
+                        idempotency_ids = env_clean[
+                            'appointment.idempotency.request'
+                        ].search([
+                            ('booking_id', '=', booking_id)
+                        ]).ids
+
+                        if idempotency_ids:
+                            cr_clean.execute(
+                                "DELETE FROM appointment_idempotency_request "
+                                "WHERE id IN %s",
+                                [tuple(idempotency_ids)],
+                            )
+                        env_clean['appointment.answer'].search(
+                            [('booking_id', '=', booking_id)]).unlink()
+                        booking = env_clean['appointment.booking'] \
+                            .browse(booking_id)
+                        if booking.exists():
+                            booking.unlink()
+                    for model, key in (
+                            ('appointment.service', 'service'),
+                            ('appointment.staff', 'staff'),
+                            ('appointment.business', 'business'),
+                            ('resource.calendar', 'calendar'),
+                            ('res.partner', 'customer')):
+                        record_id = fixture_ids.get(key)
+                        if record_id:
+                            record = env_clean[model].browse(record_id)
+                            if record.exists():
+                                record.unlink()
+                    cr_clean.commit()
+                except Exception:
+                    cr_clean.rollback()
+                    raise
+
+        self.addCleanup(_cleanup_committed_fixtures)
         with db_connect(self.env.cr.dbname).cursor() as cr_setup:
             env_s = api.Environment(cr_setup, SUPERUSER_ID, {})
             cal = env_s['resource.calendar'].create({
@@ -1699,6 +1768,11 @@ class TestReminderCron(TransactionCase):
                 cust, biz, svc, rem_date, '10:00', staff=stf,
                 idempotency_context={'key': 'conc-rem-%s' % marker})
             booking_id = res['booking_id']
+            fixture_ids.update({
+                'calendar': cal.id, 'business': biz.id, 'staff': stf.id,
+                'service': svc.id, 'customer': cust.id,
+                'booking': booking_id,
+            })
             booking_obj = env_s['appointment.booking'].browse(booking_id)
             rem_now = (
                 fields.Datetime.to_datetime(booking_obj.start_datetime)
@@ -1739,13 +1813,11 @@ class TestReminderCron(TransactionCase):
                 ])
                 self.assertEqual(notif_count, 1)
         finally:
-            with db_connect(self.env.cr.dbname).cursor() as cr_clean:
-                env_clean = api.Environment(cr_clean, SUPERUSER_ID, {})
-                b = env_clean['appointment.booking'].browse(booking_id)
-                if b.exists() and b.booking_status != 'cancelled':
-                    env_clean['appointment.booking.service']._cancel_booking(
-                        b.customer_id, b, 'Concurrent test cleanup')
-                cr_clean.commit()
+            # Teardown of the committed fixtures runs via addCleanup
+            # (registered above), after all worker connections have
+            # been closed. Cancelling here would leave the booking
+            # and its fixtures behind as committed pollution.
+            pass
 
     def test_reminder_cron_does_not_modify_booking_status(self):
         booking = self._make_booking(self.TEST_DATE, '10:00', 'confirmed')

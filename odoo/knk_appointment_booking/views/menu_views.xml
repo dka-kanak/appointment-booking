@@ -38,6 +38,13 @@
               groups="group_appointment_user"
               sequence="6"/>
 
+    <menuitem id="menu_appointment_reports"
+              name="Reports"
+              parent="menu_appointment_booking_root"
+              action="appointment_reports_action"
+              groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+              sequence="7"/>
+
     <menuitem id="menu_appointment_service_category"
               name="Service Categories"
               parent="menu_appointment_booking_root"

@@ -149,6 +149,8 @@
                         domain="[('booking_status', '=', 'draft')]"/>
                 <filter name="pending_confirmation" string="Pending Confirmation"
                         domain="[('booking_status', '=', 'pending_confirmation')]"/>
+                <filter name="pending_payment" string="Pending Payment"
+                        domain="[('booking_status', '=', 'pending_payment')]"/>
                 <filter name="confirmed" string="Confirmed"
                         domain="[('booking_status', '=', 'confirmed')]"/>
                 <filter name="checked_in" string="Checked In"
@@ -163,6 +165,11 @@
                         domain="[('booking_status', '=', 'no_show')]"/>
                 <filter name="rejected" string="Rejected"
                         domain="[('booking_status', '=', 'rejected')]"/>
+                <separator/>
+                <filter name="paid" string="Paid"
+                        domain="[('payment_status', '=', 'paid')]"/>
+                <filter name="unpaid" string="Unpaid"
+                        domain="[('payment_status', '=', 'unpaid')]"/>
                 <separator/>
                 <filter name="source_ios" string="iOS"
                         domain="[('booking_source', '=', 'ios')]"/>
@@ -179,6 +186,12 @@
                             context="{'group_by': 'booking_status'}"/>
                     <filter name="group_date" string="Appointment Date"
                             context="{'group_by': 'appointment_date'}"/>
+                    <filter name="group_payment_status" string="Payment Status"
+                            context="{'group_by': 'payment_status'}"/>
+                    <filter name="group_payment_option" string="Payment Option"
+                            context="{'group_by': 'payment_option'}"/>
+                    <filter name="group_currency" string="Currency"
+                            context="{'group_by': 'currency_id'}"/>
                 </group>
             </search>
         </field>
