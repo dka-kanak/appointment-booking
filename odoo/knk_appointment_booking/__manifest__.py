@@ -1,6 +1,6 @@
 {
     "name": "Appointment & Booking Management",
-    "version": "20.0.1.0.2",
+    "version": "20.0.1.0.3",
     "author": "Kanak",
     "category": "Services/Appointment",
     "summary": "Appointment and booking management backend for Odoo 20 (foundation)",
@@ -34,6 +34,7 @@ notifications and payments follow in later steps.
         "views/staff_views.xml",
         "views/question_views.xml",
         "views/booking_views.xml",
+        "views/calendar_views.xml",
         "views/dashboard_views.xml",
         "views/menu_views.xml",
         "views/appointment_settings_views.xml",

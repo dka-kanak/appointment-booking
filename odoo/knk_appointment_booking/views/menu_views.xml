@@ -31,6 +31,13 @@
               groups="group_appointment_user"
               sequence="5"/>
 
+    <menuitem id="menu_appointment_calendar"
+              name="Calendar"
+              parent="menu_appointment_booking_root"
+              action="appointment_booking_calendar_action"
+              groups="group_appointment_user"
+              sequence="6"/>
+
     <menuitem id="menu_appointment_service_category"
               name="Service Categories"
               parent="menu_appointment_booking_root"

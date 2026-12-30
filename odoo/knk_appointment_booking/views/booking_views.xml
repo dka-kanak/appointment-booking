@@ -142,6 +142,8 @@
                         domain="[('appointment_date', '&gt;=', 'today'),
                                 ('booking_status', 'not in',
                                  ['completed', 'cancelled', 'no_show', 'rejected'])]"/>
+                <filter name="filter_start_date" string="Date"
+                        date="start_datetime"/>
                 <separator/>
                 <filter name="draft" string="Draft"
                         domain="[('booking_status', '=', 'draft')]"/>
@@ -185,7 +187,7 @@
     <record id="appointment_booking_action" model="ir.actions.act_window">
         <field name="name">Appointments</field>
         <field name="res_model">appointment.booking</field>
-        <field name="view_mode">list,kanban,graph,form</field>
+        <field name="view_mode">list,calendar,kanban,graph,form</field>
         <field name="help" type="html">
             <p class="o_view_nocontent_smiling_face">
                 Create an appointment for a business, service and staff member.

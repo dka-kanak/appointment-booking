@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Batch 2.2 appointment calendar (PRD §4.8): native Odoo 20
+         calendar view (provided by the web/base modules, no calendar
+         addon dependency), strictly read-only: create/edit/delete and
+         quick-create are disabled in the arch, so drag-and-drop and
+         date editing are impossible; the model write guards remain as
+         server-side defence in depth. Records are filtered by the
+         existing ir.access rules (manager = assigned businesses,
+         staff reader = own appointments, admin unchanged). Datetimes
+         are stored in UTC and displayed by the web client in the
+         current user's timezone; no conversion is done here. -->
+
+    <record id="appointment_booking_calendar" model="ir.ui.view">
+        <field name="name">appointment.booking.calendar</field>
+        <field name="model">appointment.booking</field>
+        <field name="arch" type="xml">
+            <calendar string="Appointments"
+                      date_start="start_datetime"
+                      date_stop="end_datetime"
+                      color="booking_status"
+                      mode="week"
+                      scales="day,week,month"
+                      create="0" edit="0" delete="0" quick_create="0"
+                      event_limit="5">
+                <field name="customer_name"/>
+                <field name="service_name"/>
+                <field name="staff_name"/>
+                <field name="business_id"/>
+                <field name="booking_status"/>
+                <field name="staff_id" filters="1" invisible="1"/>
+                <field name="service_id" filters="1" invisible="1"/>
+            </calendar>
+        </field>
+    </record>
+
+    <record id="appointment_booking_calendar_action" model="ir.actions.act_window">
+        <field name="name">Appointment Calendar</field>
+        <field name="res_model">appointment.booking</field>
+        <field name="view_mode">calendar,list,form</field>
+        <field name="view_id" ref="appointment_booking_calendar"/>
+        <field name="search_view_id" ref="appointment_booking_search"/>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Appointments on a calendar. Read-only: open an
+                appointment to view its details.
+            </p>
+        </field>
+    </record>
+
+</odoo>
