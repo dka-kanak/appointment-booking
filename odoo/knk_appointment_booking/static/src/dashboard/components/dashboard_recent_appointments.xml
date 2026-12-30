@@ -1,0 +1,59 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates xml:space="preserve">
+    <t t-name="knk_appointment_booking.DashboardRecentAppointments">
+        <div class="o_dashboard_recent_card">
+            <div t-if="!this.rows.length" class="o_dashboard_recent_empty">
+                <i class="fa fa-calendar-o"/>
+                <span>No appointments in this scope.</span>
+            </div>
+            <div t-else="" class="table-responsive o_dashboard_table_wrap">
+                <table class="table table-sm table-hover align-middle mb-0 o_dashboard_recent_table">
+                    <thead>
+                        <tr>
+                            <th scope="col">Booking</th>
+                            <th scope="col">Customer</th>
+                            <th scope="col">Service</th>
+                            <th scope="col">Staff</th>
+                            <th scope="col">Date / Time</th>
+                            <th scope="col">Status</th>
+                            <th scope="col">Payment</th>
+                            <th scope="col" class="text-end">Amount</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        <t t-foreach="this.props.rows" t-as="row" t-key="row.id">
+                            <tr t-att-class="'o_dashboard_recent_row'" t-on-click="() => this.openRow(row)">
+                                <td class="o_dashboard_booking_ref">
+                                    <button type="button" class="btn btn-link btn-sm p-0"
+                                            t-on-click.stop="() => this.openRow(row)">
+                                        <t t-esc="row.name"/>
+                                    </button>
+                                </td>
+                                <td t-esc="row.customer_name or '—'"/>
+                                <td t-esc="row.service_name or '—'"/>
+                                <td t-esc="row.staff_name or '—'"/>
+                                <td class="text-nowrap">
+                                    <div t-esc="this.props.formatDate ? this.props.formatDate(row.appointment_date) : row.appointment_date"/>
+                                    <small class="text-muted d-block"
+                                           t-esc="this.props.formatDateTime ? this.props.formatDateTime(row.start_datetime) : row.start_datetime"/>
+                                </td>
+                                <td>
+                                    <span class="o_dashboard_badge" t-att-class="this.statusClass(row.booking_status)">
+                                        <t t-esc="this.statusLabel(row.booking_status)"/>
+                                    </span>
+                                </td>
+                                <td>
+                                    <span class="o_dashboard_badge" t-att-class="this.paymentClass(row.payment_status)">
+                                        <t t-esc="this.paymentLabel(row.payment_status)"/>
+                                    </span>
+                                    <small class="text-muted d-block" t-esc="this.paymentOptionLabel(row.payment_option)"/>
+                                </td>
+                                <td class="text-end text-nowrap o_dashboard_amount" t-esc="row.formatted_amount"/>
+                            </tr>
+                        </t>
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    </t>
+</templates>

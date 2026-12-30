@@ -13,7 +13,7 @@ assigned-business access, administrators unchanged.
 from datetime import date, datetime, timedelta, timezone
 
 from odoo import fields
-from odoo.exceptions import AccessError
+from odoo.exceptions import AccessError, ValidationError
 from odoo.tests.common import TransactionCase, new_test_user
 
 
@@ -256,9 +256,14 @@ class TestDashboardViews(TransactionCase):
         self.assertIn(manager_group, menu.group_ids)
         self.assertIn(system_group, menu.group_ids)
         self.assertFalse(menu.group_ids & self.staff1_user.group_ids)
-        action = self.env.ref(
+        legacy_action = self.env.ref(
             'knk_appointment_booking.appointment_dashboard_action')
-        self.assertEqual(action.res_model, 'appointment.dashboard')
+        self.assertEqual(legacy_action._name, 'ir.actions.act_window')
+        action = self.env.ref(
+            'knk_appointment_booking.appointment_dashboard_client_action')
+        self.assertEqual(action._name, 'ir.actions.client')
+        self.assertEqual(action.tag, 'knk_appointment_booking.dashboard')
+        self.assertEqual(menu.action, action)
 
     # ------------------------------------------------------------------
     # Staff-level record security (Q5)
@@ -341,3 +346,157 @@ class TestDashboardViews(TransactionCase):
     def test_portal_has_no_booking_access(self):
         with self.assertRaises(AccessError):
             self.Booking.with_user(self.portal).search([])
+
+    # ------------------------------------------------------------------
+    # Structured OWL Dashboard data contract
+    # ------------------------------------------------------------------
+
+    def _data(self, user=None, filters=None):
+        dash = self._dashboard(user or self.manager)
+        return dash.get_dashboard_data(filters)
+
+    def _kpi(self, data, key):
+        return data['kpis'][key]
+
+    def test_owl_action_registration_and_fallback_view(self):
+        legacy_action = self.env.ref(
+            'knk_appointment_booking.appointment_dashboard_action')
+        self.assertEqual(legacy_action._name, 'ir.actions.act_window')
+        self.assertEqual(legacy_action.res_model, 'appointment.dashboard')
+        action = self.env.ref(
+            'knk_appointment_booking.appointment_dashboard_client_action')
+        self.assertEqual(action._name, 'ir.actions.client')
+        self.assertEqual(action.tag, 'knk_appointment_booking.dashboard')
+        view = self.env.ref(
+            'knk_appointment_booking.appointment_dashboard_form')
+        self.assertEqual(view.model, 'appointment.dashboard')
+        menu = self.env.ref(
+            'knk_appointment_booking.menu_appointment_dashboard')
+        self.assertEqual(menu.action, action)
+
+    def test_dashboard_data_today_counts_and_values(self):
+        data = self._data()
+        self.assertEqual(data['filters']['range'], 'today')
+        self.assertEqual(data['kpis']['total'], 5)
+        self.assertEqual(data['kpis']['confirmed'], 1)
+        self.assertEqual(data['kpis']['pending'], 1)
+        self.assertEqual(data['kpis']['completed'], 2)
+        self.assertEqual(data['kpis']['cancelled'], 1)
+        self.assertEqual(data['kpis']['upcoming'], 3)
+        self.assertEqual(data['kpis']['customers'], 3)
+        booking_values = {row['currency_name']: row['amount']
+                          for row in data['booking_value']}
+        self.assertEqual(booking_values[self.currency_a.name], 200.0)
+        paid_values = {row['currency_name']: row['amount']
+                       for row in data['recorded_paid_value']}
+        self.assertEqual(paid_values[self.currency_a.name], 40.0)
+        self.assertIn('not collected revenue', data['financial_note'])
+
+    def test_dashboard_data_currency_separation(self):
+        if not self.currency_b or not self.business3:
+            self.skipTest('no second currency available')
+        self._make_booking(
+            self.cust_a, self.staff_biz3, self.service3, self.business3,
+            datetime.now(timezone.utc).date(), 'confirmed', 'unpaid', 30.0,
+            currency=self.currency_b)
+        data = self._data()
+        values = {row['currency_name']: row['amount']
+                  for row in data['booking_value']}
+        self.assertEqual(values[self.currency_a.name], 200.0)
+        self.assertEqual(values[self.currency_b.name], 30.0)
+        self.assertEqual(len(data['booking_value']), 2)
+
+    def test_dashboard_data_business_filter_and_business_isolation(self):
+        data = self._data(filters={'business_id': self.business1.id})
+        self.assertEqual(data['selected_business_id'], self.business1.id)
+        self.assertEqual(data['scope']['business_count'], 1)
+        self.assertEqual([item['id'] for item in data['businesses']],
+                         [self.business1.id])
+        self.assertEqual(data['kpis']['total'], 5)
+        with self.assertRaises(ValidationError):
+            self._data(filters={'business_id': self.business2.id})
+
+    def test_dashboard_data_admin_global_scope(self):
+        data = self._data(user=self.admin)
+        business_ids = {item['id'] for item in data['businesses']}
+        self.assertIn(self.business1.id, business_ids)
+        self.assertIn(self.business2.id, business_ids)
+        self.assertGreaterEqual(data['scope']['business_count'], 2)
+
+    def test_dashboard_data_staff_and_portal_denied(self):
+        with self.assertRaises(AccessError):
+            self._data(user=self.staff1_user)
+        with self.assertRaises(AccessError):
+            self._data(user=self.portal)
+
+    def test_dashboard_data_invalid_filters(self):
+        with self.assertRaises(ValidationError):
+            self._data(filters={'range': 'forever'})
+        with self.assertRaises(ValidationError):
+            self._data(filters={'range': 'custom', 'date_from': '2026-01-01'})
+        with self.assertRaises(ValidationError):
+            self._data(filters={
+                'range': 'custom',
+                'date_from': 'not-a-date', 'date_to': '2026-01-02'})
+        with self.assertRaises(ValidationError):
+            self._data(filters={
+                'range': 'custom',
+                'date_from': '2026-01-03', 'date_to': '2026-01-02'})
+        with self.assertRaises(ValidationError):
+            self._data(filters={'business_id': 'not-an-id'})
+
+    def test_dashboard_data_date_ranges(self):
+        today = datetime.now(timezone.utc).date()
+        yesterday_data = self._data(filters={'range': 'yesterday'})
+        self.assertEqual(yesterday_data['kpis']['total'], 0)
+        last_7_days = self._data(filters={'range': 'last_7_days'})
+        self.assertEqual(last_7_days['kpis']['total'], 5)
+        last_30_days = self._data(filters={'range': 'last_30_days'})
+        self.assertEqual(last_30_days['kpis']['total'], 5)
+        this_month = self._data(filters={'range': 'this_month'})
+        self.assertGreaterEqual(this_month['kpis']['total'], 5)
+        custom = self._data(filters={
+            'range': 'custom',
+            'date_from': fields.Date.to_string(today),
+            'date_to': fields.Date.to_string(today + timedelta(days=1)),
+        })
+        self.assertEqual(custom['kpis']['total'], 6)
+        self.assertIn(fields.Date.to_string(today),
+                      {row['id'] for row in custom['charts']['by_day']})
+
+    def test_dashboard_data_chart_and_recent_aggregations(self):
+        data = self._data(filters={'range': 'today'})
+        charts = data['charts']
+        self.assertTrue(charts['by_day'])
+        self.assertTrue(charts['by_service'])
+        self.assertTrue(charts['by_staff'])
+        status = {row['id']: row['count'] for row in charts['status']}
+        self.assertEqual(status.get('confirmed'), 1)
+        self.assertEqual(status.get('pending_confirmation'), 1)
+        self.assertEqual(status.get('completed'), 2)
+        self.assertEqual(status.get('cancelled'), 1)
+        service_counts = {row['name']: row['count'] for row in charts['by_service']}
+        self.assertEqual(service_counts.get(self.service1.name), 5)
+        self.assertEqual(len(data['recent_appointments']), 5)
+        self.assertLessEqual(len(data['recent_appointments']), data['recent_limit'])
+        row = data['recent_appointments'][0]
+        self.assertTrue(row['name'])
+        self.assertIn('customer_name', row)
+        self.assertIn('formatted_amount', row)
+        self.assertLessEqual(len(data['recent_appointments']), 50)
+
+    def test_dashboard_data_excludes_inaccessible_customer_and_business(self):
+        data = self._data()
+        customers = {row['customer_name']
+                     for row in data['recent_appointments']}
+        self.assertNotIn(self.cust_d.name, customers)
+        self.assertNotIn(self.business2.id,
+                         {row['business_id'] for row in data['recent_appointments']})
+
+    def test_dashboard_data_navigation_links(self):
+        data = self._data()
+        keys = [item['key'] for item in data['navigation']]
+        self.assertEqual(keys, ['appointments', 'calendar', 'services',
+                                'staff', 'reports'])
+        for item in data['navigation']:
+            self.env.ref(item['xmlid'])

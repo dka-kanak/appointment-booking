@@ -40,6 +40,19 @@ notifications and payments follow in later steps.
         "views/menu_views.xml",
         "views/appointment_settings_views.xml",
     ],
+    "assets": {
+        "web.assets_backend": [
+            "knk_appointment_booking/static/src/dashboard/dashboard.scss",
+            "knk_appointment_booking/static/src/dashboard/dashboard.xml",
+            "knk_appointment_booking/static/src/dashboard/components/dashboard_kpi_card.xml",
+            "knk_appointment_booking/static/src/dashboard/components/dashboard_chart.xml",
+            "knk_appointment_booking/static/src/dashboard/components/dashboard_recent_appointments.xml",
+            "knk_appointment_booking/static/src/dashboard/components/dashboard_kpi_card.js",
+            "knk_appointment_booking/static/src/dashboard/components/dashboard_chart.js",
+            "knk_appointment_booking/static/src/dashboard/components/dashboard_recent_appointments.js",
+            "knk_appointment_booking/static/src/dashboard/dashboard.js",
+        ],
+    },
     "installable": True,
     "application": True,
 }

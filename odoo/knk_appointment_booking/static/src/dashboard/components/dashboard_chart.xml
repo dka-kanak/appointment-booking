@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates xml:space="preserve">
+    <t t-name="knk_appointment_booking.DashboardChart">
+        <div class="o_dashboard_chart_card">
+            <div class="o_dashboard_chart_header">
+                <h3 t-esc="this.props.title"/>
+                <span class="o_dashboard_chart_count" t-if="this.hasData">
+                    <t t-esc="this.rows.length"/> group<t t-if="this.rows.length !== 1">s</t>
+                </span>
+            </div>
+            <div t-if="this.hasData" class="o_dashboard_chart_canvas_wrap">
+                <canvas t-ref="this.chart.ref"/>
+            </div>
+            <div t-else="" class="o_dashboard_chart_empty">
+                <i class="fa fa-bar-chart"/>
+                <span>No data for the selected scope.</span>
+            </div>
+        </div>
+    </t>
+</templates>

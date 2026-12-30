@@ -13,7 +13,7 @@
     <menuitem id="menu_appointment_dashboard"
               name="Dashboard"
               parent="menu_appointment_booking_root"
-              action="appointment_dashboard_action"
+              action="appointment_dashboard_client_action"
               groups="knk_appointment_booking.group_appointment_manager,base.group_system"
               sequence="1"/>
 

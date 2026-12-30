@@ -1,0 +1,253 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates xml:space="preserve">
+
+    <t t-name="knk_appointment_booking.Dashboard">
+        <div class="o_action o_appointment_dashboard" role="main">
+            <div t-if="this.state.initialLoading and !this.data.kpis.total" class="o_appointment_dashboard_loading p-3">
+            <div class="o_appointment_dashboard_loading_header mb-3">
+                <div class="placeholder-glow">
+                    <span class="placeholder col-4 placeholder-lg"/>
+                </div>
+            </div>
+            <div class="row g-3">
+                <div t-foreach="[1, 2, 3, 4, 5, 6]" t-as="item" t-key="item" class="col-12 col-sm-6 col-lg-4">
+                    <div class="o_appointment_dashboard_skeleton_card">
+                        <div class="placeholder-glow">
+                            <span class="placeholder col-5 mb-2"/>
+                            <span class="placeholder col-7 placeholder-lg"/>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            <div class="o_appointment_dashboard_skeleton_panel mt-3 placeholder-glow">
+                <span class="placeholder col-4"/>
+                <span class="placeholder col-10 mt-3"/>
+            </div>
+        </div>
+
+        <t t-else="">
+                <div class="o_appointment_dashboard_header px-3 px-lg-4 pt-3 pb-2">
+                    <div class="d-flex flex-wrap align-items-start justify-content-between gap-3">
+                        <div class="o_appointment_dashboard_title_block">
+                            <div class="d-flex align-items-center gap-2">
+                                <div class="o_appointment_dashboard_title_icon">
+                                    <i class="fa fa-calendar-check-o"/>
+                                </div>
+                                <div>
+                                    <h1 class="mb-0">Appointment Dashboard</h1>
+                                    <div class="o_appointment_dashboard_subtitle">
+                                        <t t-esc="this.selectedRangeLabel"/> · <t t-esc="this.businessCountLabel"/>
+                                        <span t-if="this.data.scope and this.data.scope.timezone and this.data.scope.timezone !== 'Business-local'"> · <t t-esc="this.data.scope.timezone"/></span>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="o_appointment_dashboard_top_actions d-flex flex-wrap align-items-center gap-2">
+                            <label class="o_dashboard_filter_label mb-0" for="dashboard_business_filter">Business</label>
+                            <select id="dashboard_business_filter" class="form-select o_dashboard_filter"
+                                    t-on-change="this.onBusinessChange" aria-label="Business filter">
+                                <option value="">All assigned businesses</option>
+                                <t t-foreach="this.data.businesses || []" t-as="business" t-key="business.id">
+                                    <option t-att-value="business.id"
+                                            t-att-selected="this.state.selectedBusinessId === business.id">
+                                        <t t-esc="business.name"/>
+                                    </option>
+                                </t>
+                            </select>
+                            <select class="form-select o_dashboard_filter"
+                                    t-on-change="this.onRangeChange" aria-label="Date range filter">
+                                <t t-foreach="this.data.available_ranges || []" t-as="range" t-key="range.key">
+                                    <option t-att-value="range.key"
+                                            t-att-selected="this.state.selectedRange === range.key">
+                                        <t t-esc="range.label"/>
+                                    </option>
+                                </t>
+                            </select>
+                            <button type="button" class="btn btn-primary o_dashboard_refresh_button"
+                                    t-on-click="this.onRefresh" t-att-disabled="this.state.refreshing">
+                                <i class="fa fa-refresh me-1" t-att-class="{'fa-spin': this.state.refreshing}"/>
+                                <t t-if="this.state.refreshing">Refreshing…</t>
+                                <t t-else="">Refresh</t>
+                            </button>
+                        </div>
+                    </div>
+
+                    <div t-if="this.hasCustomRange" class="o_appointment_custom_range d-flex flex-wrap align-items-end gap-2 mt-3">
+                        <div>
+                            <label class="form-label mb-1" for="dashboard_date_from">From</label>
+                            <input id="dashboard_date_from" type="date" class="form-control"
+                                   t-att-value="this.state.customStart" t-on-change="this.onCustomStart"/>
+                        </div>
+                        <div>
+                            <label class="form-label mb-1" for="dashboard_date_to">To</label>
+                            <input id="dashboard_date_to" type="date" class="form-control"
+                                   t-att-value="this.state.customEnd" t-on-change="this.onCustomEnd"/>
+                        </div>
+                        <button type="button" class="btn btn-primary"
+                                t-att-disabled="!this.canApplyDashboard"
+                                t-on-click="this.onApplyCustomRange">Apply range</button>
+                    </div>
+
+                    <div class="o_appointment_dashboard_navigation d-flex flex-wrap gap-2 mt-3">
+                        <button type="button" class="btn btn-secondary o_dashboard_nav_button"
+                                t-on-click="this.openAppointments">
+                            <i class="fa fa-calendar-check-o me-1"/> Appointments
+                        </button>
+                        <button type="button" class="btn btn-secondary o_dashboard_nav_button"
+                                t-on-click="this.openCalendar">
+                            <i class="fa fa-calendar me-1"/> Calendar
+                        </button>
+                        <button type="button" class="btn btn-secondary o_dashboard_nav_button"
+                                t-on-click="this.openServices">
+                            <i class="fa fa-scissors me-1"/> Services
+                        </button>
+                        <button type="button" class="btn btn-secondary o_dashboard_nav_button"
+                                t-on-click="this.openStaff">
+                            <i class="fa fa-user me-1"/> Staff
+                        </button>
+                        <button type="button" class="btn btn-secondary o_dashboard_nav_button"
+                                t-on-click="this.openReports">
+                            <i class="fa fa-bar-chart me-1"/> Reports
+                        </button>
+                    </div>
+
+                    <div t-if="this.state.error and !this.data.kpis.total" class="alert alert-danger mt-3 o_appointment_dashboard_error"
+                         role="alert">
+                        <div class="d-flex align-items-start justify-content-between gap-2">
+                            <div>
+                                <strong t-if="this.isUnauthorized()">Dashboard access is unavailable.</strong>
+                                <strong t-else="">Dashboard data could not be loaded.</strong>
+                                <div class="mt-1"><t t-esc="this.errorMessage()"/></div>
+                            </div>
+                            <button type="button" class="btn btn-sm btn-outline-danger" t-on-click="this.retry">
+                                Retry
+                            </button>
+                        </div>
+                    </div>
+
+                    <div t-if="this.state.refreshFailed" class="alert alert-warning mt-3 o_appointment_dashboard_refresh_error"
+                         role="status">
+                        <div class="d-flex align-items-center justify-content-between gap-2">
+                            <span>Refresh failed. Showing the last successfully loaded data.</span>
+                            <button type="button" class="btn btn-sm btn-outline-warning" t-on-click="this.retry">
+                                Retry
+                            </button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="o_appointment_dashboard_body px-3 px-lg-4 pb-4">
+                    <div class="o_dashboard_section_title">
+                        <h2>Key Metrics</h2>
+                        <span class="o_dashboard_section_caption">Live figures for the selected scope</span>
+                    </div>
+                    <div class="row g-3 o_dashboard_kpis">
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Total Appointments'" value="this.kpis.total"
+                                              icon="'fa-calendar'" tone="'primary'"
+                                              onClick.bind="this.openAppointments"/>
+                        </div>
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Confirmed'" value="this.kpis.confirmed"
+                                              icon="'fa-check-circle'" tone="'success'"/>
+                        </div>
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Pending'" value="this.kpis.pending"
+                                              icon="'fa-clock-o'" tone="'warning'"/>
+                        </div>
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Completed'" value="this.kpis.completed"
+                                              icon="'fa-check-square-o'" tone="'info'"/>
+                        </div>
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Cancelled'" value="this.kpis.cancelled"
+                                              icon="'fa-times-circle'" tone="'danger'"/>
+                        </div>
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Upcoming'" value="this.kpis.upcoming"
+                                              icon="'fa-arrow-up'" tone="'purple'"/>
+                        </div>
+                        <div class="col-12 col-sm-6 col-lg-4 col-xl-3">
+                            <DashboardKpiCard label="'Total Customers'" value="this.kpis.customers"
+                                              icon="'fa-users'" tone="'dark'"/>
+                        </div>
+                    </div>
+
+                    <div class="o_dashboard_section_title mt-4">
+                        <h2>Financial Snapshot</h2>
+                        <span class="o_dashboard_financial_note">Booking Value is not collected revenue. Amounts are separated by currency.</span>
+                    </div>
+                    <div class="row g-3">
+                        <div class="col-12 col-lg-6">
+                            <DashboardKpiCard label="'Booking Value (not collected revenue)'"
+                                              value="this.bookingValueText" icon="'fa-money'"
+                                              tone="'primary'" isText="true"
+                                              note="'Booking values for eligible bookings; not collected revenue.'"/>
+                        </div>
+                        <div class="col-12 col-lg-6">
+                            <DashboardKpiCard label="'Recorded Paid Booking Value'"
+                                              value="this.paidValueText" icon="'fa-credit-card'"
+                                              tone="'success'" isText="true"
+                                              note="'Paid booking value only; not independently verified cash collection.'"/>
+                        </div>
+                    </div>
+
+                    <div class="o_dashboard_section_title mt-4">
+                        <h2>Analytics</h2>
+                        <span class="o_dashboard_section_caption">Booking counts, never mixed-currency monetary charts</span>
+                    </div>
+                    <div class="row g-3 o_dashboard_charts">
+                        <div class="col-12 col-lg-6">
+                            <DashboardChart title="'Appointments by Day'" rows="this.data.charts.by_day" type="'bar'"
+                                            color="'#714B67'" labelKey="'name'" valueKey="'count'"/>
+                        </div>
+                        <div class="col-12 col-lg-6">
+                            <DashboardChart title="'Appointments by Service'" rows="this.data.charts.by_service" type="'bar'"
+                                            color="'#017E84'" labelKey="'name'" valueKey="'count'"/>
+                        </div>
+                        <div class="col-12 col-lg-6">
+                            <DashboardChart title="'Appointments by Staff'" rows="this.data.charts.by_staff" type="'bar'"
+                                            color="'#875A7B'" labelKey="'name'" valueKey="'count'"/>
+                        </div>
+                        <div class="col-12 col-lg-6">
+                            <DashboardChart title="'Status Distribution'" rows="this.data.charts.status" type="'doughnut'"
+                                            color="'#2F6877'" labelKey="'name'" valueKey="'count'"/>
+                        </div>
+                    </div>
+
+                    <div class="o_dashboard_section_title mt-4">
+                        <h2>Appointments</h2>
+                        <div class="o_dashboard_section_actions">
+                            <span t-if="this.data.recent_appointments and this.data.recent_appointments.length >= this.data.recent_limit"
+                                  class="o_dashboard_section_caption me-2">
+                                Showing latest <t t-esc="this.data.recent_limit"/>
+                            </span>
+                            <button type="button" class="btn btn-link btn-sm p-0"
+                                    t-on-click="this.openAppointments">
+                                View all <i class="fa fa-arrow-right ms-1"/>
+                            </button>
+                        </div>
+                    </div>
+                    <div t-if="this.showEmpty()" class="o_appointment_dashboard_empty alert alert-light border">
+                        <div class="o_appointment_dashboard_empty_icon"><i class="fa fa-calendar-o"/></div>
+                        <h3>No appointments found</h3>
+                        <p class="mb-2">
+                            There are no appointments for the selected date range
+                            <t t-if="this.state.selectedBusinessId">and business</t>.
+                        </p>
+                        <button type="button" class="btn btn-primary btn-sm" t-on-click="this.openAppointments">
+                            Open Appointments
+                        </button>
+                    </div>
+                    <DashboardRecentAppointments t-if="!this.showEmpty()" rows="this.data.recent_appointments || []"
+                                                  onOpen.bind="this.openBooking"
+                                                  formatDate="this.formatBookingDate"
+                                                  formatDateTime="this.formatBookingDateTime"
+                                                  onViewAll.bind="this.openAppointments"/>
+                </div>
+            </t>
+        </div>
+    </t>
+
+</templates>

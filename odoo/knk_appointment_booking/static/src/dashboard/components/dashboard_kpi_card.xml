@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates xml:space="preserve">
+    <t t-name="knk_appointment_booking.DashboardKpiCard">
+        <div class="o_dashboard_kpi_card o_dashboard_tone_"
+             t-att-class="'o_dashboard_tone_' + (this.props.tone || 'primary')"
+             t-att-role="this.props.onClick ? 'button' : undefined"
+             t-att-tabindex="this.props.onClick ? 0 : undefined"
+             t-on-click="this.props.onClick or (() => {})">
+            <div class="o_dashboard_kpi_header">
+                <div class="o_dashboard_kpi_icon">
+                    <i t-att-class="'fa ' + (this.props.icon || 'fa-circle-o')"/>
+                </div>
+                <div class="o_dashboard_kpi_label" t-esc="this.props.label"/>
+            </div>
+            <div class="o_dashboard_kpi_value" t-esc="this.props.value"/>
+            <div t-if="this.props.note" class="o_dashboard_kpi_note" t-esc="this.props.note"/>
+        </div>
+    </t>
+</templates>
