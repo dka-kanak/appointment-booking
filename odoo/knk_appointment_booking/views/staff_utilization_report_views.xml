@@ -1,0 +1,95 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Batch 2.3B.2-A Staff Utilization lines (Option E): native
+         List/Graph/Pivot on generated lines. The custom report list
+         controller (js_class) adds the filter bar + KPI strip above
+         the native list; menu opens this action directly. -->
+
+    <record id="appointment_staff_utilization_line_list" model="ir.ui.view">
+        <field name="name">appointment.staff_utilization_report.line.list</field>
+        <field name="model">appointment.staff_utilization_report.line</field>
+        <field name="arch" type="xml">
+            <list string="Staff Utilization" create="0" edit="0" delete="0"
+                  js_class="knk_report_list">
+                <field name="staff_id"/>
+                <field name="business_id"/>
+                <field name="booked_minutes"/>
+                <field name="available_minutes"/>
+                <field name="utilization"/>
+                <field name="over_capacity" invisible="1"/>
+                <field name="no_capacity" invisible="1"/>
+                <button name="action_open_bookings" type="object"
+                        string="Bookings" icon="fa-list"
+                        invisible="booked_minutes == 0"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="appointment_staff_utilization_line_search" model="ir.ui.view">
+        <field name="name">appointment.staff_utilization_report.line.search</field>
+        <field name="model">appointment.staff_utilization_report.line</field>
+        <field name="arch" type="xml">
+            <search string="Staff Utilization">
+                <field name="staff_id"/>
+                <field name="business_id"/>
+                <filter name="over_capacity" string="Over Capacity"
+                        domain="[('over_capacity', '=', True)]"/>
+                <filter name="no_capacity" string="No Capacity"
+                        domain="[('no_capacity', '=', True)]"/>
+            </search>
+        </field>
+    </record>
+
+    <record id="appointment_staff_utilization_graph" model="ir.ui.view">
+        <field name="name">appointment.staff_utilization_report.line.graph</field>
+        <field name="model">appointment.staff_utilization_report.line</field>
+        <field name="arch" type="xml">
+            <graph string="Staff Utilization" type="bar">
+                <field name="staff_id"/>
+                <field name="booked_minutes"/>
+                <field name="available_minutes"/>
+                <field name="utilization"/>
+            </graph>
+        </field>
+    </record>
+
+    <record id="appointment_staff_utilization_pivot" model="ir.ui.view">
+        <field name="name">appointment.staff_utilization_report.line.pivot</field>
+        <field name="model">appointment.staff_utilization_report.line</field>
+        <field name="arch" type="xml">
+            <pivot string="Staff Utilization">
+                <field name="business_id" type="row"/>
+                <field name="staff_id" type="row"/>
+                <field name="booked_minutes" type="measure"/>
+                <field name="available_minutes" type="measure"/>
+            </pivot>
+        </field>
+    </record>
+
+    <record id="appointment_staff_utilization_action" model="ir.actions.act_window">
+        <field name="name">Staff Utilization</field>
+        <field name="res_model">appointment.staff_utilization_report.line</field>
+        <field name="view_mode">list,graph,pivot,form</field>
+        <field name="domain">[("id", "=", 0)]</field>
+        <field name="view_id" ref="appointment_staff_utilization_line_list"/>
+        <field name="search_view_id" ref="appointment_staff_utilization_line_search"/>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Staff utilization: booked service minutes against
+                available working minutes. Use the filters above the
+                list to generate a report.
+            </p>
+        </field>
+    </record>
+
+    <!-- Menu entry: server action creates the default run via the
+         provider and returns its lines action (List first). -->
+    <record id="appointment_staff_utilization_default_action" model="ir.actions.server">
+        <field name="name">Staff Utilization</field>
+        <field name="model_id" ref="knk_appointment_booking.model_appointment_staff_utilization_report"/>
+        <field name="state">code</field>
+        <field name="code">action = env['appointment.staff_utilization_report'].action_open_default_report()</field>
+    </record>
+
+</odoo>

@@ -1,0 +1,144 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <!-- Batch 2.3B.1 Cancellation Rate report (PRD §15, Rev5-K):
+         native wizard + generated transient lines. Calculations and
+         drill-downs are server-side (models/appointment_cancellation_
+         rate_report.py); presentation is standard Odoo views only. -->
+
+    <!-- Line list -->
+    <record id="appointment_cancellation_rate_line_list" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.list</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <list string="Cancellation Rate Periods" create="0" edit="0" delete="0" js_class="knk_report_list">
+                <field name="period_start"/>
+                <field name="cancelled"/>
+                <field name="total"/>
+                <field name="rate"/>
+                <button name="action_open_bookings" type="object"
+                        string="Bookings" icon="fa-list"
+                        invisible="total == 0"/>
+            </list>
+        </field>
+    </record>
+
+    <!-- Line search -->
+    <record id="appointment_cancellation_rate_line_search" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.search</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <search string="Cancellation Rate Periods">
+                <field name="period_start"/>
+            </search>
+        </field>
+    </record>
+
+    <!-- Line graphs: one interval variant per grouping (action_open_lines
+         selects the variant matching the run grouping). -->
+    <record id="appointment_cancellation_rate_graph_day" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.graph.day</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <graph string="Cancellation Trend by Day" type="bar">
+                <field name="period_start" type="day"/>
+                <field name="cancelled"/>
+                <field name="total"/>
+                <field name="rate"/>
+            </graph>
+        </field>
+    </record>
+
+    <record id="appointment_cancellation_rate_graph_week" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.graph.week</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <graph string="Cancellation Trend by Week" type="bar">
+                <field name="period_start" type="week"/>
+                <field name="cancelled"/>
+                <field name="total"/>
+                <field name="rate"/>
+            </graph>
+        </field>
+    </record>
+
+    <record id="appointment_cancellation_rate_graph_month" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.graph.month</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <graph string="Cancellation Trend by Month" type="bar">
+                <field name="period_start" type="month"/>
+                <field name="cancelled"/>
+                <field name="total"/>
+                <field name="rate"/>
+            </graph>
+        </field>
+    </record>
+
+    <!-- Line pivots -->
+    <record id="appointment_cancellation_rate_pivot_day" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.pivot.day</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <pivot string="Cancellation Rate by Day">
+                <field name="period_start" type="row" interval="day"/>
+                <field name="cancelled" type="measure"/>
+                <field name="total" type="measure"/>
+            </pivot>
+        </field>
+    </record>
+
+    <record id="appointment_cancellation_rate_pivot_week" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.pivot.week</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <pivot string="Cancellation Rate by Week">
+                <field name="period_start" type="row" interval="week"/>
+                <field name="cancelled" type="measure"/>
+                <field name="total" type="measure"/>
+            </pivot>
+        </field>
+    </record>
+
+    <record id="appointment_cancellation_rate_pivot_month" model="ir.ui.view">
+        <field name="name">appointment.cancellation_rate_report.line.pivot.month</field>
+        <field name="model">appointment.cancellation_rate_report.line</field>
+        <field name="arch" type="xml">
+            <pivot string="Cancellation Rate by Month">
+                <field name="period_start" type="row" interval="month"/>
+                <field name="cancelled" type="measure"/>
+                <field name="total" type="measure"/>
+            </pivot>
+        </field>
+    </record>
+
+    <!-- Lines action (default day variants; action_open_lines overrides
+         views/view_id to match the run grouping). -->
+    <record id="appointment_cancellation_rate_action" model="ir.actions.act_window">
+        <field name="name">Cancellation Rate</field>
+        <field name="res_model">appointment.cancellation_rate_report.line</field>
+        <field name="view_mode">list,graph,pivot,form</field>
+        <field name="domain">[("id", "=", 0)]</field>
+        <field name="view_id" ref="appointment_cancellation_rate_line_list"/>
+        <field name="search_view_id" ref="appointment_cancellation_rate_line_search"/>
+        <field name="help" type="html">
+            <p class="o_view_nocontent_smiling_face">
+                Cancellation Rate by appointment date. Use the filters
+                above the list to generate a report. Draft-origin
+                cancellations are indistinguishable from other
+                cancellations and counted identically.
+            </p>
+        </field>
+    </record>
+
+    <!-- Menu entry: server action creates the default run via the
+         provider and returns its lines action (List first, domain =
+         wizard_id of the new run) so view switching preserves it. -->
+    <record id="appointment_cancellation_rate_default_action" model="ir.actions.server">
+        <field name="name">Cancellation Rate</field>
+        <field name="model_id" ref="knk_appointment_booking.model_appointment_cancellation_rate_report"/>
+        <field name="state">code</field>
+        <field name="code">action = env['appointment.cancellation_rate_report'].action_open_default_report()</field>
+    </record>
+
+</odoo>

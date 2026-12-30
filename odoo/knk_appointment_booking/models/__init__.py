@@ -16,3 +16,5 @@ from . import appointment_device
 from . import appointment_notification
 from . import appointment_notification_delivery
 from . import res_config_settings
+from . import appointment_cancellation_rate_report
+from . import appointment_staff_utilization_report

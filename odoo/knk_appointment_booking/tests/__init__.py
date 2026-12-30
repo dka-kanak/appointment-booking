@@ -28,5 +28,7 @@ from . import test_mark_as_paid
 from . import test_dashboard_views
 from . import test_appointment_calendar_views
 from . import test_appointment_reports_views
+from . import test_cancellation_rate_report
+from . import test_staff_utilization_report
 
 from . import test_api_nearby_location

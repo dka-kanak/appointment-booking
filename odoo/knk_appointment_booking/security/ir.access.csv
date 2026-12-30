@@ -27,3 +27,11 @@ access_answer_manager,Appointment Answer Manager,appointment.answer,group_appoin
 access_answer_admin,Appointment Answer Administrator,appointment.answer,base.group_system,crud,
 access_appointment_dashboard_manager,Appointment Dashboard Manager,appointment.dashboard,group_appointment_manager,cru,"[('create_uid', '=', user.id)]"
 access_appointment_dashboard_admin,Appointment Dashboard Administrator,appointment.dashboard,base.group_system,crud,
+access_cancellation_rate_report_manager,Cancellation Rate Report Manager,appointment.cancellation_rate_report,group_appointment_manager,cru,
+access_cancellation_rate_report_admin,Cancellation Rate Report Administrator,appointment.cancellation_rate_report,base.group_system,crud,
+access_cancellation_rate_report_line_manager,Cancellation Rate Report Line Manager,appointment.cancellation_rate_report.line,group_appointment_manager,cru,
+access_cancellation_rate_report_line_admin,Cancellation Rate Report Line Administrator,appointment.cancellation_rate_report.line,base.group_system,crud,
+access_staff_utilization_report_manager,Staff Utilization Report Manager,appointment.staff_utilization_report,group_appointment_manager,cru,
+access_staff_utilization_report_admin,Staff Utilization Report Administrator,appointment.staff_utilization_report,base.group_system,crud,
+access_staff_utilization_report_line_manager,Staff Utilization Report Line Manager,appointment.staff_utilization_report.line,group_appointment_manager,cru,
+access_staff_utilization_report_line_admin,Staff Utilization Report Line Administrator,appointment.staff_utilization_report.line,base.group_system,crud,

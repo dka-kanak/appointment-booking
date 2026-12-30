@@ -1,0 +1,108 @@
+<?xml version="1.0" encoding="utf-8"?>
+<templates xml:space="preserve">
+
+    <t t-name="knk.KnkReportListView" t-inherit="web.ListView">
+        <xpath expr="//Layout" position="before">
+            <div class="knk-report-strip" t-if="this.reportConfig">
+                <div class="knk-report-filters">
+                    <label>Date From
+                        <input type="date" class="form-control form-control-sm"
+                               t-att-value="this.state.filters.date_from"
+                               data-filter="date_from"
+                               t-on-change="this.onFilterChange"/>
+                    </label>
+                    <label>Date To
+                        <input type="date" class="form-control form-control-sm"
+                               t-att-value="this.state.filters.date_to"
+                               data-filter="date_to"
+                               t-on-change="this.onFilterChange"/>
+                    </label>
+                    <label>Business
+                        <select class="form-select form-select-sm"
+                                data-filter="business_id"
+                                t-on-change="this.onFilterChange">
+                            <option value="">All assigned businesses</option>
+                            <t t-foreach="this.state.businesses" t-as="business" t-key="business.id">
+                                <option t-att-value="business.id"
+                                        t-att-selected="this.state.filters.business_id == business.id"
+                                        t-esc="business.name || business.display_name"/>
+                            </t>
+                        </select>
+                    </label>
+                    <label>Staff
+                        <select class="form-select form-select-sm"
+                                data-filter="staff_id"
+                                t-on-change="this.onFilterChange">
+                            <option value="">Any staff</option>
+                            <t t-foreach="this.state.staffs" t-as="staff" t-key="staff.id">
+                                <option t-att-value="staff.id"
+                                        t-att-selected="this.state.filters.staff_id == staff.id"
+                                        t-esc="staff.name || staff.display_name"/>
+                            </t>
+                        </select>
+                    </label>
+                    <label>Service
+                        <select class="form-select form-select-sm"
+                                data-filter="service_id"
+                                t-on-change="this.onFilterChange">
+                            <option value="">Any service</option>
+                            <t t-foreach="this.state.services" t-as="service" t-key="service.id">
+                                <option t-att-value="service.id"
+                                        t-att-selected="this.state.filters.service_id == service.id"
+                                        t-esc="service.name || service.display_name"/>
+                            </t>
+                        </select>
+                    </label>
+                    <label t-if="this.reportConfig.grouping">Grouping
+                        <select class="form-select form-select-sm"
+                                data-filter="grouping"
+                                t-on-change="this.onFilterChange">
+                            <option value="day" t-att-selected="this.state.filters.grouping == 'day'">Day</option>
+                            <option value="week" t-att-selected="this.state.filters.grouping == 'week'">Week</option>
+                            <option value="month" t-att-selected="this.state.filters.grouping == 'month'">Month</option>
+                        </select>
+                    </label>
+                    <button class="btn btn-primary btn-sm"
+                            t-on-click="this.onApplyFilters"
+                            t-att-disabled="this.state.loading">
+                        Apply
+                    </button>
+                </div>
+                <div class="knk-report-kpis" t-if="this.state.kpis">
+                    <t t-foreach="this.state.kpis.labels" t-as="label" t-key="label_index">
+                        <div class="knk-report-kpi">
+                            <span class="knk-report-kpi-label" t-esc="label"/>
+                            <strong t-esc="this.state.kpis.values[label_index]"/>
+                        </div>
+                    </t>
+                    <button class="btn btn-secondary btn-sm ms-2"
+                            t-if="this.canHeadlineDrill"
+                            t-on-click="this.onHeadlineDrillDown"
+                            t-esc="this.reportConfig.headlineLabel"/>
+
+                    <span class="ms-2">
+                        <button class="btn btn-secondary btn-sm"
+                                t-if="this.state.wizardId"
+                                t-on-click="() => this.onOpenLines('graph')">
+                            Graph
+                        </button>
+                        <button class="btn btn-secondary btn-sm"
+                                t-if="this.state.wizardId"
+                                t-on-click="() => this.onOpenLines('pivot')">
+                            Pivot
+                        </button>
+                        <button class="btn btn-secondary btn-sm"
+                                t-if="this.state.wizardId"
+                                t-on-click="() => this.onOpenLines('list')">
+                            List
+                        </button>
+                    </span>
+                </div>
+                <div class="alert alert-danger py-1 px-2 my-1" t-if="this.state.error"
+                     t-esc="this.state.error"/>
+                <div class="text-muted" t-if="this.state.loading">Generating report…</div>
+            </div>
+        </xpath>
+    </t>
+
+</templates>
