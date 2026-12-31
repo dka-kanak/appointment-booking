@@ -1928,3 +1928,710 @@ class TestPaymentSeparation(HttpCase):
         data = resp.json()['data']
         self.assertEqual(data['payment_status'], 'unpaid')
         # Booking creation must not initiate a payment transaction.
+
+
+class TestTask3NotificationWiring(TransactionCase):
+    """Task 3 (T3.1–T3.5, T3.7): lifecycle/payment wiring, mail.mail queue,
+    and reminder due-gating / cancellation-rejection exclusions."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        from unittest.mock import patch as _patch  # noqa: F401
+        cls.Business = cls.env['appointment.business']
+        cls.Service = cls.env['appointment.service']
+        cls.Staff = cls.env['appointment.staff']
+        cls.Booking = cls.env['appointment.booking']
+        cls.Partner = cls.env['res.partner']
+        cls.Notification = cls.env['appointment.notification']
+        cls.Delivery = cls.env['appointment.notification.delivery']
+        cls.BookingService = cls.env['appointment.booking.service']
+        cls.DeliveryService = cls.env['appointment.notification.delivery.service']
+        cls.Mail = cls.env['mail.mail']
+
+        cls.manager = new_test_user(
+            cls.env, login='t3_mgr',
+            groups='knk_appointment_booking.group_appointment_manager')
+        cls.staff_user = new_test_user(
+            cls.env, login='t3_staff',
+            groups='knk_appointment_booking.group_appointment_user')
+        cls.other_manager = new_test_user(
+            cls.env, login='t3_other_mgr',
+            groups='knk_appointment_booking.group_appointment_manager')
+
+        cls.calendar = cls.env['resource.calendar'].create({
+            'name': 'T3 Daily Hours',
+            'attendance_ids': [
+                (0, 0, {
+                    'dayofweek': str(day),
+                    'hour_from': 8.0,
+                    'hour_to': 20.0,
+                })
+                for day in range(7)
+            ],
+        })
+        cls.business = cls.Business.create({
+            'name': 'T3 Business',
+            'email': 'salon@t3.example.com',
+            'manager_user_ids': [(6, 0, [cls.manager.id])],
+            'user_user_ids': [(6, 0, [cls.staff_user.id])],
+            'timezone': 'UTC',
+            'booking_enabled': True,
+            'confirmation_mode': 'manual',
+            'working_schedule_id': cls.calendar.id,
+            'advance_booking_limit': 60,
+        })
+        cls.service = cls.Service.create({
+            'name': 'T3 Service',
+            'business_id': cls.business.id,
+            'duration': 30,
+            'price': 100.0,
+            'booking_enabled': True,
+            'currency_id': cls.business.currency_id.id,
+        })
+        cls.staff = cls.Staff.create({
+            'name': 'T3 Staff',
+            'business_id': cls.business.id,
+            'user_id': cls.staff_user.id,
+            'working_schedule_id': cls.calendar.id,
+        })
+        cls.service.write({'staff_ids': [(6, 0, [cls.staff.id])]})
+        cls.customer_email = cls.Partner.create({
+            'name': 'T3 Email Customer',
+            'email': 'partner@t3.example.com',
+            'phone': '+919000000001',
+        })
+        cls.customer_no_email = cls.Partner.create({
+            'name': 'T3 NoEmail Customer',
+            'email': False,
+            'phone': '+919000000002',
+        })
+        cls._seq = 0
+
+    def _make_booking(self, customer=None, status='pending_confirmation',
+                      payment_option='pay_at_business',
+                      payment_status='unpaid', customer_email=None,
+                      days_ahead=10, hour=10):
+        self.__class__._seq += 1
+        appt_date = date_today = fields.Date.today() + timedelta(
+            days=days_ahead + self.__class__._seq)
+        start_dt = datetime.combine(appt_date, datetime.min.time()).replace(
+            hour=hour)
+        end_dt = start_dt + timedelta(minutes=30)
+        booking = self.Booking.create({
+            'business_id': self.business.id,
+            'service_id': self.service.id,
+            'staff_id': self.staff.id,
+            'customer_id': (customer or self.customer_email).id,
+            'booking_timezone': 'UTC',
+            'appointment_date': date_today,
+            'start_datetime': fields.Datetime.to_string(start_dt),
+            'end_datetime': fields.Datetime.to_string(end_dt),
+        })
+        if customer_email is not None:
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET customer_email = %s WHERE id = %s",
+                [customer_email, booking.id])
+        self.env.cr.execute("""
+            UPDATE appointment_booking
+               SET booking_status = %s,
+                   payment_option = %s,
+                   payment_status = %s
+             WHERE id = %s
+        """, [status, payment_option, payment_status, booking.id])
+        booking.invalidate_recordset()
+        return booking
+
+    def _notifs(self, event_prefix, booking_id):
+        return self.Notification.sudo().search([
+            ('event_key', '=', '%s|%d' % (event_prefix, booking_id)),
+        ])
+
+    def _deliveries(self, notification):
+        return self.Delivery.sudo().search([
+            ('notification_id', '=', notification.id),
+        ])
+
+    def test_t31_confirm_creates_single_deduped_notification(self):
+        from ..services.booking_service import BookingServiceError
+        bk = self._make_booking(status='pending_confirmation')
+
+        # Denied actor leaves zero notifications.
+        with self.assertRaises(BookingServiceError):
+            self.BookingService.with_user(self.other_manager)._confirm_booking(bk)
+        self.assertEqual(len(self._notifs('booking_confirmed', bk.id)), 0)
+
+        self.BookingService.with_user(self.manager)._confirm_booking(bk)
+        notifs = self._notifs('booking_confirmed', bk.id)
+        self.assertEqual(len(notifs), 1)
+        self.assertEqual(notifs.notification_type, 'booking_confirmed')
+        channels = set(self._deliveries(notifs).mapped('channel'))
+        self.assertEqual(channels, {'in_app', 'push', 'email'})
+
+        # Failed duplicate confirm + direct replay keep exactly 1 row/channel.
+        with self.assertRaises(BookingServiceError):
+            self.BookingService.with_user(self.manager)._confirm_booking(bk)
+        self.DeliveryService.notify_booking_confirmed(bk)
+        self.assertEqual(len(self._notifs('booking_confirmed', bk.id)), 1)
+        self.assertEqual(len(self._deliveries(notifs)), 3)
+
+    def test_t32_reject_and_complete_create_single_deduped_notifications(self):
+        from ..services.booking_service import BookingServiceError
+        bk_rej = self._make_booking(status='pending_confirmation')
+
+        # Blank rejection leaves zero notifications.
+        with self.assertRaises(BookingServiceError):
+            self.BookingService.with_user(self.manager)._reject_booking(bk_rej, '  ')
+        self.assertEqual(len(self._notifs('booking_rejected', bk_rej.id)), 0)
+
+        self.BookingService.with_user(self.manager)._reject_booking(
+            bk_rej, 'Slot unavailable')
+        rej_notifs = self._notifs('booking_rejected', bk_rej.id)
+        self.assertEqual(len(rej_notifs), 1)
+        self.assertEqual(rej_notifs.notification_type, 'booking_rejected')
+        self.assertEqual(
+            set(self._deliveries(rej_notifs).mapped('channel')),
+            {'in_app', 'push', 'email'})
+        self.DeliveryService.notify_booking_rejected(bk_rej)
+        self.assertEqual(len(self._notifs('booking_rejected', bk_rej.id)), 1)
+
+        # Complete chain: check_in/start create neither completed nor payment.
+        bk_done = self._make_booking(status='confirmed')
+        self.BookingService.with_user(self.staff_user)._check_in_booking(bk_done)
+        self.BookingService.with_user(self.staff_user)._start_booking(bk_done)
+        self.assertEqual(len(self._notifs('completed', bk_done.id)), 0)
+        self.assertEqual(len(self._notifs('payment_successful', bk_done.id)), 0)
+
+        self.BookingService.with_user(self.staff_user)._complete_booking(bk_done)
+        bk_done.invalidate_recordset()
+        self.assertEqual(bk_done.payment_status, 'unpaid')
+        done_notifs = self._notifs('completed', bk_done.id)
+        self.assertEqual(len(done_notifs), 1)
+        self.assertEqual(done_notifs.notification_type, 'completed')
+        self.assertEqual(len(self._notifs('payment_successful', bk_done.id)), 0)
+
+        self.DeliveryService.notify_booking_completed(bk_done)
+        self.assertEqual(len(self._notifs('completed', bk_done.id)), 1)
+
+    def test_t33_payment_notifications_pay_at_business_and_online_outcomes(self):
+        # Pay at Business Mark as Paid: ineligible & unauthorized -> 0 events.
+        bk_ineligible = self._make_booking(
+            status='confirmed', payment_option='pay_at_business',
+            payment_status='unpaid')
+        with self.assertRaises(ValidationError):
+            bk_ineligible.with_user(self.manager)._mark_as_paid()
+        self.assertEqual(len(self._notifs('payment_successful', bk_ineligible.id)), 0)
+
+        bk_pab = self._make_booking(
+            status='completed', payment_option='pay_at_business',
+            payment_status='unpaid')
+        with self.assertRaises(AccessError):
+            bk_pab.with_user(self.staff_user)._mark_as_paid()
+        self.assertEqual(len(self._notifs('payment_successful', bk_pab.id)), 0)
+
+        bk_pab.with_user(self.manager)._mark_as_paid()
+        self.assertEqual(len(self._notifs('payment_successful', bk_pab.id)), 1)
+        # Repeat Mark as Paid stays idempotent.
+        bk_pab.with_user(self.manager)._mark_as_paid()
+        self.assertEqual(len(self._notifs('payment_successful', bk_pab.id)), 1)
+
+        # Online outcomes (mock-scope only; no live Razorpay calls).
+        future_hold = fields.Datetime.to_string(
+            fields.Datetime.to_datetime(fields.Datetime.now())
+            + timedelta(minutes=15))
+
+        # paid_confirm in auto mode -> payment_successful + booking_confirmed.
+        self.business.write({'confirmation_mode': 'auto'})
+        try:
+            bk_auto = self._make_booking(
+                status='pending_payment', payment_option='online',
+                payment_status='pending')
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET hold_expires_at = %s WHERE id = %s",
+                [future_hold, bk_auto.id])
+            bk_auto.invalidate_recordset()
+            bk_auto._apply_verified_online_outcome('paid_confirm')
+            self.assertEqual(len(self._notifs('payment_successful', bk_auto.id)), 1)
+            self.assertEqual(len(self._notifs('booking_confirmed', bk_auto.id)), 1)
+
+            # paid_confirm in manual mode -> payment_successful only.
+            self.business.write({'confirmation_mode': 'manual'})
+            bk_manual = self._make_booking(
+                status='pending_payment', payment_option='online',
+                payment_status='pending')
+            self.env.cr.execute(
+                "UPDATE appointment_booking SET hold_expires_at = %s WHERE id = %s",
+                [future_hold, bk_manual.id])
+            bk_manual.invalidate_recordset()
+            bk_manual._apply_verified_online_outcome('paid_confirm')
+            self.assertEqual(len(self._notifs('payment_successful', bk_manual.id)), 1)
+            self.assertEqual(len(self._notifs('booking_confirmed', bk_manual.id)), 0)
+        finally:
+            self.business.write({'confirmation_mode': 'manual'})
+
+        # paid_reconcile -> payment_successful only.
+        bk_rec = self._make_booking(
+            status='cancelled', payment_option='online',
+            payment_status='pending')
+        bk_rec._apply_verified_online_outcome('paid_reconcile')
+        self.assertEqual(len(self._notifs('payment_successful', bk_rec.id)), 1)
+        self.assertEqual(len(self._notifs('booking_confirmed', bk_rec.id)), 0)
+
+        # failed -> payment_failed only (and repeat idempotent).
+        bk_fail = self._make_booking(
+            status='pending_payment', payment_option='online',
+            payment_status='pending')
+        bk_fail._apply_verified_online_outcome('failed')
+        bk_fail._apply_verified_online_outcome('failed')
+        self.assertEqual(len(self._notifs('payment_failed', bk_fail.id)), 1)
+        self.assertEqual(len(self._notifs('payment_successful', bk_fail.id)), 0)
+
+    def test_t34_email_delivery_queues_mail_mail_without_live_send(self):
+        from unittest.mock import patch
+        import logging
+
+        bk = self._make_booking(
+            customer=self.customer_email,
+            customer_email='snapshot@t3.example.com',
+            status='pending_confirmation')
+        notif = self.DeliveryService.notify_booking_confirmed(bk)
+        email_del = self._deliveries(notif).filtered(
+            lambda d: d.channel == 'email')
+        self.assertEqual(len(email_del), 1)
+        self.assertEqual(email_del.provider, 'smtp')
+        self.assertEqual(email_del.delivery_state, 'pending')
+
+        # Never call mail.mail.send(); queue record only.
+        MailCls = type(self.Mail)
+        logger_name = (
+            'odoo.addons.knk_appointment_booking.services.'
+            'appointment_notification_delivery_service')
+        with patch.object(MailCls, 'send', autospec=True) as mock_send, \
+             self.assertNoLogs(logger_name, level=logging.INFO):
+            for d in self._deliveries(notif):
+                self.DeliveryService._process_one_in_current_tx(
+                    fields.Datetime.now(), delivery_id=d.id)
+            mock_send.assert_not_called()
+
+        email_del.invalidate_recordset()
+        self.assertEqual(email_del.delivery_state, 'sent')
+        self.assertTrue((email_del.provider_message_id or '').startswith('mail-'))
+        mail_id = int(email_del.provider_message_id.split('-', 1)[1])
+        mail_rec = self.Mail.sudo().browse(mail_id)
+        self.assertTrue(mail_rec.exists())
+        self.assertEqual(mail_rec.state, 'outgoing')
+        self.assertFalse(mail_rec.auto_delete)
+        self.assertEqual(mail_rec.email_to, 'snapshot@t3.example.com')
+        self.assertEqual(mail_rec.email_from, 'salon@t3.example.com')
+        self.assertTrue(notif.sudo().sent_at)
+
+        # Customer without email -> no email delivery row.
+        bk_no_mail = self._make_booking(
+            customer=self.customer_no_email, customer_email='',
+            status='pending_confirmation')
+        notif_no_mail = self.DeliveryService.notify_booking_confirmed(bk_no_mail)
+        self.assertNotIn(
+            'email', set(self._deliveries(notif_no_mail).mapped('channel')))
+
+        # Forced email delivery with missing email -> terminal missing_email.
+        forced = self.DeliveryService._create_delivery(
+            notif_no_mail, 'email', provider='smtp')
+        self.DeliveryService._process_one_in_current_tx(
+            fields.Datetime.now(), delivery_id=forced.id)
+        forced.invalidate_recordset()
+        self.assertEqual(forced.delivery_state, 'failed')
+        self.assertEqual(forced.error_code, 'missing_email')
+
+    def test_t34_email_retry_sanitization_and_html_escape(self):
+        from unittest.mock import patch
+
+        bk = self._make_booking(
+            customer=self.customer_email, status='pending_confirmation')
+        notif = self.Notification._create_notification(
+            self.customer_email, 'booking_confirmed',
+            'Title <tag>', 'Hello <script>alert(1)</script>\nLine 2',
+            booking=bk, business=self.business,
+            event_key='t34_escape|%d' % bk.id,
+            token=self.Notification._INTERNAL_TOKEN)[0]
+        email_del = self.DeliveryService._create_delivery(
+            notif, 'email', provider='smtp')
+        self.Delivery.sudo().browse(email_del.id)._write_internal(
+            {'max_attempts': 2}, token=self.Delivery._INTERNAL_TOKEN)
+
+        DeliverySvcCls = type(self.DeliveryService)
+        now = fields.Datetime.to_datetime(fields.Datetime.now())
+        with patch.object(
+                DeliverySvcCls, '_queue_email_record',
+                side_effect=RuntimeError('smtp secret leak')):
+            self.DeliveryService._process_one_in_current_tx(
+                now, delivery_id=email_del.id)
+            email_del.invalidate_recordset()
+            self.assertEqual(email_del.delivery_state, 'pending')
+            self.assertEqual(email_del.attempt_count, 1)
+            self.assertNotIn('smtp secret leak', email_del.error_message or '')
+
+            # Advance past backoff -> terminal failure on attempt 2.
+            self.DeliveryService._process_one_in_current_tx(
+                now + timedelta(hours=2), delivery_id=email_del.id)
+            email_del.invalidate_recordset()
+            self.assertEqual(email_del.delivery_state, 'failed')
+            self.assertEqual(email_del.attempt_count, 2)
+
+        # HTML escaping verification (script escaped, newline renders <br/>).
+        mail_rec = self.DeliveryService._queue_email_record(
+            self.env, notif.title, notif.body, 'safe@t3.example.com')
+        self.assertNotIn('<script>', mail_rec.body_html)
+        self.assertIn('&lt;script&gt;', mail_rec.body_html)
+        self.assertIn('<br/>', mail_rec.body_html)
+        self.assertNotIn('&lt;br/&gt;', mail_rec.body_html)
+
+    def test_t35_reminder_due_gating_and_delivery_creation(self):
+        from unittest.mock import patch
+
+        bk = self._make_booking(status='confirmed', days_ahead=30)
+        appt_utc = fields.Datetime.to_datetime(bk.start_datetime)
+        due_time = appt_utc - timedelta(hours=24)
+
+        self.DeliveryService.process_reminders(
+            now=due_time, token=self.Notification._INTERNAL_TOKEN)
+        rem_notif = self.Notification.sudo().search([
+            ('event_key', '=', 'reminder|%d|24.0' % bk.id),
+        ], limit=1)
+        self.assertTrue(rem_notif)
+        dels = self._deliveries(rem_notif)
+        self.assertEqual(set(dels.mapped('channel')), {'in_app', 'push', 'email'})
+        for d in dels:
+            self.assertEqual(d.delivery_state, 'pending')
+            self.assertEqual(d.next_retry_at, due_time)
+
+        # Push scheduled_datetime into the future while forcing next_retry_at
+        # into the past -> SQL due-gate MUST still refuse to claim.
+        future_sched = due_time + timedelta(hours=2)
+        rem_notif._write_internal(
+            {'scheduled_datetime': future_sched},
+            token=self.Notification._INTERNAL_TOKEN)
+        for d in dels:
+            d._write_internal(
+                {'next_retry_at': due_time - timedelta(minutes=30)},
+                token=self.Delivery._INTERNAL_TOKEN)
+            claimed = self.DeliveryService.claim_pending_delivery(
+                now=due_time, delivery_id=d.id)
+            self.assertFalse(claimed)
+
+        # Once now >= scheduled_datetime, delivery is claimed and queued.
+        MailCls = type(self.Mail)
+        mail_before = self.Mail.sudo().search_count([
+            ('email_to', '=', 'partner@t3.example.com'),
+        ])
+        with patch.object(MailCls, 'send', autospec=True) as mock_send:
+            for d in dels:
+                self.DeliveryService._process_one_in_current_tx(
+                    future_sched, delivery_id=d.id)
+            mock_send.assert_not_called()
+        dels.invalidate_recordset()
+        self.assertEqual(set(dels.mapped('delivery_state')), {'sent'})
+        self.assertEqual(
+            self.Mail.sudo().search_count([
+                ('email_to', '=', 'partner@t3.example.com'),
+            ]),
+            mail_before + 1)
+
+    def test_t35_reminder_excluded_when_cancelled_or_rejected(self):
+        from unittest.mock import patch
+
+        # Cancelled after reminder creation -> skipped terminally, 0 mail.mail.
+        bk_cancel = self._make_booking(status='confirmed', days_ahead=40)
+        due_cancel = fields.Datetime.to_datetime(bk_cancel.start_datetime) - timedelta(hours=24)
+        self.DeliveryService.process_reminders(
+            now=due_cancel, token=self.Notification._INTERNAL_TOKEN)
+        rem_cancel = self.Notification.sudo().search([
+            ('event_key', '=', 'reminder|%d|24.0' % bk_cancel.id),
+        ], limit=1)
+        self.assertTrue(rem_cancel)
+        dels_cancel = self._deliveries(rem_cancel)
+        self.BookingService.with_user(self.manager)._cancel_booking_internal(
+            bk_cancel, 'Customer cancelled')
+
+        mail_before = self.Mail.sudo().search_count([])
+        with patch.object(type(self.Mail), 'send', autospec=True) as mock_send:
+            for d in dels_cancel:
+                self.DeliveryService._process_one_in_current_tx(
+                    due_cancel, delivery_id=d.id)
+            mock_send.assert_not_called()
+        dels_cancel.invalidate_recordset()
+        self.assertEqual(set(dels_cancel.mapped('delivery_state')), {'failed'})
+        self.assertEqual(
+            set(dels_cancel.mapped('error_code')), {'booking_cancelled'})
+        # No reminder mail.mail queued (only cancel event delivery exists if run).
+        self.assertEqual(self.Mail.sudo().search_count([]), mail_before)
+        bk_cancel.invalidate_recordset()
+        self.assertEqual(bk_cancel.booking_status, 'cancelled')
+
+        # Rejected after reminder creation -> skipped terminally.
+        bk_rej = self._make_booking(status='pending_confirmation', days_ahead=50)
+        due_rej = fields.Datetime.to_datetime(bk_rej.start_datetime) - timedelta(hours=24)
+        self.DeliveryService.process_reminders(
+            now=due_rej, token=self.Notification._INTERNAL_TOKEN)
+        rem_rej = self.Notification.sudo().search([
+            ('event_key', '=', 'reminder|%d|24.0' % bk_rej.id),
+        ], limit=1)
+        self.assertTrue(rem_rej)
+        dels_rej = self._deliveries(rem_rej)
+        self.BookingService.with_user(self.manager)._reject_booking(
+            bk_rej, 'Closed')
+        for d in dels_rej:
+            self.DeliveryService._process_one_in_current_tx(
+                due_rej, delivery_id=d.id)
+        dels_rej.invalidate_recordset()
+        self.assertEqual(set(dels_rej.mapped('delivery_state')), {'failed'})
+        self.assertEqual(
+            set(dels_rej.mapped('error_code')), {'booking_rejected'})
+
+        # Already rejected booking -> process_reminders creates nothing.
+        bk_already_rej = self._make_booking(status='rejected', days_ahead=60)
+        due_already = fields.Datetime.to_datetime(
+            bk_already_rej.start_datetime) - timedelta(hours=24)
+        self.DeliveryService.process_reminders(
+            now=due_already, token=self.Notification._INTERNAL_TOKEN)
+        self.assertEqual(self.Notification.sudo().search_count([
+            ('event_key', '=', 'reminder|%d|24.0' % bk_already_rej.id),
+        ]), 0)
+
+    def test_t35_ir_cron_entries_reference_valid_methods(self):
+        for xmlid, method in (
+            ('knk_appointment_booking.ir_cron_process_notification_reminders',
+             'process_reminders'),
+            ('knk_appointment_booking.ir_cron_process_notification_deliveries',
+             'process_due_deliveries'),
+        ):
+            cron = self.env.ref(xmlid)
+            self.assertEqual(
+                cron.model_id.model, 'appointment.notification.delivery.service')
+            self.assertIn(method, cron.code or '')
+            self.assertTrue(callable(getattr(self.DeliveryService, method)))
+
+    def test_t31_booking_created_preserves_in_app_push_and_adds_email(self):
+        # With customer email -> in_app + push + email; event_key/content preserved.
+        bk_with = self._make_booking(
+            customer=self.customer_email,
+            customer_email='created@t3.example.com',
+            status='pending_confirmation')
+        notif_with = self.DeliveryService.notify_booking_created(bk_with)
+        self.assertEqual(notif_with.event_key, 'booking_created|%d' % bk_with.id)
+        self.assertEqual(notif_with.notification_type, 'booking_created')
+        self.assertEqual(notif_with.title, 'Booking Created')
+        self.assertIn(bk_with.name, notif_with.body)
+        dels_with = self._deliveries(notif_with)
+        self.assertEqual(
+            set(dels_with.mapped('channel')), {'in_app', 'push', 'email'})
+        email_del = dels_with.filtered(lambda d: d.channel == 'email')
+        self.assertEqual(email_del.provider, 'smtp')
+
+        # Without customer email -> in_app + push only; event_key/content preserved.
+        bk_without = self._make_booking(
+            customer=self.customer_no_email,
+            customer_email='',
+            status='pending_confirmation')
+        notif_without = self.DeliveryService.notify_booking_created(bk_without)
+        self.assertEqual(
+            notif_without.event_key, 'booking_created|%d' % bk_without.id)
+        self.assertEqual(notif_without.notification_type, 'booking_created')
+        self.assertEqual(notif_without.title, 'Booking Created')
+        self.assertIn(bk_without.name, notif_without.body)
+        self.assertEqual(
+            set(self._deliveries(notif_without).mapped('channel')),
+            {'in_app', 'push'})
+
+    def _detached_setup_and_cleanup(self, *, notification_type='booking_confirmed',
+                                    with_cancelled_booking=False,
+                                    body='Line 1\n<script>x</script>'):
+        early = datetime(1999, 1, 1, 0, 0, 0)
+        marker = uuid4().hex
+        email_addr = 'det-%s@t3.example.com' % marker[:10]
+        created = {'mail_ids': [], 'did': None, 'nid': None, 'pid': None,
+                   'bid': None, 'svc_id': None, 'stf_id': None, 'biz_id': None}
+        with db_connect(self.env.cr.dbname).cursor() as cr:
+            env = api.Environment(cr, SUPERUSER_ID, {})
+            partner = env['res.partner'].create({
+                'name': 'Detached Test %s' % marker[:8],
+                'email': email_addr,
+            })
+            created['pid'] = partner.id
+            booking = None
+            business = None
+            if with_cancelled_booking:
+                biz = env['appointment.business'].create({
+                    'name': 'Det Biz %s' % marker[:8],
+                    'email': 'biz-%s@t3.example.com' % marker[:8],
+                    'timezone': 'UTC',
+                })
+                svc = env['appointment.service'].create({
+                    'name': 'Det Svc', 'business_id': biz.id,
+                    'duration': 30, 'price': 10.0,
+                    'currency_id': biz.currency_id.id,
+                })
+                stf = env['appointment.staff'].create({
+                    'name': 'Det Staff', 'business_id': biz.id,
+                })
+                svc.write({'staff_ids': [(6, 0, [stf.id])]})
+                booking = env['appointment.booking'].create({
+                    'business_id': biz.id,
+                    'service_id': svc.id,
+                    'staff_id': stf.id,
+                    'customer_id': partner.id,
+                    'booking_timezone': 'UTC',
+                    'appointment_date': fields.Date.today() + timedelta(days=5),
+                    'start_datetime': fields.Datetime.to_string(
+                        datetime.combine(
+                            fields.Date.today() + timedelta(days=5),
+                            datetime.min.time()).replace(hour=10)),
+                    'end_datetime': fields.Datetime.to_string(
+                        datetime.combine(
+                            fields.Date.today() + timedelta(days=5),
+                            datetime.min.time()).replace(hour=10, minute=30)),
+                })
+                cr.execute(
+                    "UPDATE appointment_booking SET booking_status='cancelled' WHERE id=%s",
+                    [booking.id])
+                business = biz
+                created.update(biz_id=biz.id, svc_id=svc.id, stf_id=stf.id,
+                               bid=booking.id)
+            Notif = env['appointment.notification']
+            Del = env['appointment.notification.delivery']
+            notif, _ = Notif._create_notification(
+                partner, notification_type,
+                'Detached %s' % marker[:8], body,
+                booking=booking, business=business,
+                event_key='det|%s' % marker,
+                scheduled_datetime=early if notification_type == 'reminder' else None,
+                now=early, token=Notif._INTERNAL_TOKEN)
+            delivery = Del._create_delivery(
+                notif, 'email', provider='smtp', now=early,
+                next_retry_at=early, token=Del._INTERNAL_TOKEN)
+            created['nid'] = notif.id
+            created['did'] = delivery.id
+            cr.commit()
+        return early, email_addr, created
+
+    def _detached_cleanup(self, created, email_addr):
+        with db_connect(self.env.cr.dbname).cursor() as cr:
+            cr.execute("DELETE FROM mail_mail WHERE email_to = %s", [email_addr])
+            if created['did']:
+                cr.execute(
+                    "DELETE FROM appointment_notification_delivery WHERE id = %s",
+                    [created['did']])
+            if created['nid']:
+                cr.execute(
+                    "DELETE FROM appointment_notification WHERE id = %s",
+                    [created['nid']])
+            if created['bid']:
+                cr.execute("DELETE FROM mail_message WHERE model='appointment.booking' AND res_id=%s", [created['bid']])
+                cr.execute("DELETE FROM appointment_booking WHERE id = %s", [created['bid']])
+            if created['svc_id']:
+                cr.execute("DELETE FROM appointment_service WHERE id = %s", [created['svc_id']])
+            if created['stf_id']:
+                cr.execute("DELETE FROM appointment_staff WHERE id = %s", [created['stf_id']])
+            if created['biz_id']:
+                cr.execute("DELETE FROM appointment_business WHERE id = %s", [created['biz_id']])
+            if created['pid']:
+                cr.execute("DELETE FROM res_partner WHERE id = %s", [created['pid']])
+            cr.commit()
+
+    def test_t34_detached_worker_queues_email_without_live_send(self):
+        from unittest.mock import patch
+
+        early, email_addr, created = self._detached_setup_and_cleanup()
+        try:
+            with patch.object(type(self.Mail), 'send', autospec=True) as mock_send:
+                did = self.DeliveryService._process_one_detached(
+                    early, worker_id='t3-det-ok')
+                mock_send.assert_not_called()
+            self.assertEqual(did, created['did'])
+            with db_connect(self.env.cr.dbname).cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                d = env['appointment.notification.delivery'].browse(created['did'])
+                n = env['appointment.notification'].browse(created['nid'])
+                self.assertEqual(d.delivery_state, 'sent')
+                self.assertTrue((d.provider_message_id or '').startswith('mail-'))
+                self.assertTrue(n.sent_at)
+                mail_id = int(d.provider_message_id.split('-', 1)[1])
+                mail_rec = env['mail.mail'].browse(mail_id)
+                self.assertTrue(mail_rec.exists())
+                self.assertEqual(mail_rec.state, 'outgoing')
+                self.assertFalse(mail_rec.auto_delete)
+                self.assertEqual(mail_rec.email_to, email_addr)
+                self.assertIn('<br/>', mail_rec.body_html)
+                self.assertNotIn('<script>', mail_rec.body_html)
+                self.assertIn('&lt;script&gt;', mail_rec.body_html)
+        finally:
+            self._detached_cleanup(created, email_addr)
+
+    def test_t34_detached_worker_lost_lease_cleans_up_mail(self):
+        from unittest.mock import patch
+
+        early, email_addr, created = self._detached_setup_and_cleanup()
+        try:
+            DelCls = type(self.Delivery)
+            with patch.object(DelCls, '_mark_sent', return_value=False), \
+                 patch.object(type(self.Mail), 'send', autospec=True) as mock_send:
+                did = self.DeliveryService._process_one_detached(
+                    early, worker_id='t3-det-lost')
+                mock_send.assert_not_called()
+            self.assertEqual(did, created['did'])
+            with db_connect(self.env.cr.dbname).cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                self.assertEqual(
+                    env['mail.mail'].search_count([('email_to', '=', email_addr)]),
+                    0)
+                d = env['appointment.notification.delivery'].browse(created['did'])
+                self.assertEqual(d.delivery_state, 'processing')
+        finally:
+            self._detached_cleanup(created, email_addr)
+
+    def test_t34_detached_worker_rollback_and_retry(self):
+        from unittest.mock import patch
+
+        early, email_addr, created = self._detached_setup_and_cleanup()
+        try:
+            SvcCls = type(self.DeliveryService)
+            with patch.object(
+                    SvcCls, '_queue_email_record',
+                    side_effect=RuntimeError('smtp secret token')):
+                did = self.DeliveryService._process_one_detached(
+                    early, worker_id='t3-det-retry')
+            self.assertEqual(did, created['did'])
+            with db_connect(self.env.cr.dbname).cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                d = env['appointment.notification.delivery'].browse(created['did'])
+                self.assertEqual(d.delivery_state, 'pending')
+                self.assertEqual(d.attempt_count, 1)
+                self.assertGreater(d.next_retry_at, early)
+                self.assertNotIn('smtp secret token', d.error_message or '')
+                self.assertEqual(
+                    env['mail.mail'].search_count([('email_to', '=', email_addr)]),
+                    0)
+        finally:
+            self._detached_cleanup(created, email_addr)
+
+    def test_t35_detached_worker_terminal_reminder_exclusion(self):
+        from unittest.mock import patch
+
+        early, email_addr, created = self._detached_setup_and_cleanup(
+            notification_type='reminder', with_cancelled_booking=True)
+        try:
+            with patch.object(type(self.Mail), 'send', autospec=True) as mock_send:
+                did = self.DeliveryService._process_one_detached(
+                    early, worker_id='t3-det-rem')
+                mock_send.assert_not_called()
+            self.assertEqual(did, created['did'])
+            with db_connect(self.env.cr.dbname).cursor() as cr:
+                env = api.Environment(cr, SUPERUSER_ID, {})
+                d = env['appointment.notification.delivery'].browse(created['did'])
+                self.assertEqual(d.delivery_state, 'failed')
+                self.assertEqual(d.error_code, 'booking_cancelled')
+                self.assertEqual(d.attempt_count, 1)
+                self.assertEqual(
+                    env['mail.mail'].search_count([('email_to', '=', email_addr)]),
+                    0)
+        finally:
+            self._detached_cleanup(created, email_addr)

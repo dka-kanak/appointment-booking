@@ -127,7 +127,7 @@ class AppointmentNotificationDelivery(models.Model):
     @api.model
     def _create_delivery(self, notification, channel, provider=None,
                          provider_message_id=None, now=None, token=None,
-                         max_attempts=None):
+                         max_attempts=None, next_retry_at=None):
         """Create one pending delivery record with outbox deduplication.
 
         At most one logical delivery record exists per
@@ -167,13 +167,14 @@ class AppointmentNotificationDelivery(models.Model):
         if existing:
             return existing
 
+        retry_at = fields.Datetime.to_datetime(next_retry_at or now)
         vals = {
             'notification_id': notification.id,
             'channel': channel,
             'delivery_state': 'pending',
             'attempt_count': 0,
             'max_attempts': max_attempts,
-            'next_retry_at': now,
+            'next_retry_at': retry_at,
             'created_at': now,
             'updated_at': now,
             'create_uid': self.env.uid,
@@ -231,24 +232,26 @@ class AppointmentNotificationDelivery(models.Model):
         self.env.cr.execute(
             '''
             WITH candidate AS (
-                SELECT id
-                FROM appointment_notification_delivery
+                SELECT d.id
+                FROM appointment_notification_delivery d
+                JOIN appointment_notification n ON n.id = d.notification_id
                 WHERE (
-                    (delivery_state = 'pending' AND next_retry_at <= %s)
+                    (d.delivery_state = 'pending' AND d.next_retry_at <= %s)
                     OR
-                    (delivery_state = 'processing'
-                     AND claim_expires_at IS NOT NULL
-                     AND claim_expires_at <= %s)
+                    (d.delivery_state = 'processing'
+                     AND d.claim_expires_at IS NOT NULL
+                     AND d.claim_expires_at <= %s)
                 )
-                  AND (%s IS NULL OR id = %s)
+                  AND (n.scheduled_datetime IS NULL OR n.scheduled_datetime <= %s)
+                  AND (%s IS NULL OR d.id = %s)
                 ORDER BY
                     CASE
-                        WHEN delivery_state = 'pending' THEN next_retry_at
-                        ELSE claim_expires_at
+                        WHEN d.delivery_state = 'pending' THEN d.next_retry_at
+                        ELSE d.claim_expires_at
                     END ASC,
-                    id ASC
+                    d.id ASC
                 LIMIT 1
-                FOR UPDATE SKIP LOCKED
+                FOR UPDATE OF d SKIP LOCKED
             )
             UPDATE appointment_notification_delivery d
             SET delivery_state = 'processing',
@@ -262,7 +265,7 @@ class AppointmentNotificationDelivery(models.Model):
             WHERE d.id = candidate.id
             RETURNING d.id
             ''',
-            [now, now, delivery_id, delivery_id,
+            [now, now, now, delivery_id, delivery_id,
              owner, now, expires_at, now, self.env.uid, now])
         row = self.env.cr.fetchone()
         if not row:
@@ -321,7 +324,8 @@ class AppointmentNotificationDelivery(models.Model):
 
     @api.model
     def _mark_failed_with_status(self, delivery, error_code, error_message,
-                                 now=None, token=None, expected_owner=None):
+                                 now=None, token=None, expected_owner=None,
+                                 force_terminal=False):
         """Atomically record one failed delivery attempt.
 
         Returns ``(applied, retries_remain)`` so callers know both whether
@@ -351,7 +355,7 @@ class AppointmentNotificationDelivery(models.Model):
 
         delivery.invalidate_recordset()
         new_count = attempt_count + 1
-        if new_count >= max_attempts:
+        if force_terminal or new_count >= max_attempts:
             delivery._write_internal({
                 'delivery_state': 'failed',
                 'error_code': error_code or 'provider_error',

@@ -9,17 +9,17 @@
 
 | Metric | Value |
 |---|---|
-| **R1 Overall Progress (Batch 3 remaining scope)** | **45.2%** (45.20 / 100 renormalized weighted points earned — Task 0 + Task 1 + Task 2 complete) |
-| Implementation progress | 51.4% (36.00 / 70.1 Impl points) |
-| Verification / release progress | 30.8% (9.20 / 29.9 Verify points) |
-| Completed tasks | 3 of 13 — Task 0, Task 1 (booking lifecycle backend, 2026-12-31), Task 2 (booking management UI, 2026-12-31) |
+| **R1 Overall Progress (Batch 3 remaining scope)** | **54.2%** (54.20 / 100 renormalized weighted points earned — Task 0 + Task 1 + Task 2 + Task 3 complete) |
+| Implementation progress | 63.3% (44.40 / 70.1 Impl points) |
+| Verification / release progress | 32.8% (9.80 / 29.9 Verify points) |
+| Completed tasks | 4 of 13 — Task 0, Task 1 (booking lifecycle backend, 2026-12-31), Task 2 (booking management UI, 2026-12-31), Task 3 (notification delivery, 2026-12-31) |
 | In-progress tasks | 0 |
 | Blocked tasks | 0 (Task 10/11 runtime subtasks are approval-gated, not yet blocked — see D7) |
-| Pending tasks | 8 (T3, T5, T6, T8, T9, T10, T11, T12); T4/T7 descoped tasks excluded |
+| Pending tasks | 7 (T5, T6, T8, T9, T10, T11, T12); T4/T7 descoped tasks excluded |
 | Formally descoped items | 2 tasks (T4 drag-drop, T7 reports) + elements: GAP-05 category, GAP-06 engine, GAP-08 preferences, GAP-09 Saved/Promo, GAP-15 monthly — see §4 Task 0 freeze outcomes |
 | Deferred-R2 items (excluded from denominator) | 7 groups — see §6 |
 | Last updated | 2026-12-31 |
-| Latest verified milestone | Task 2 complete (Odoo booking management UI, 228/228 clean-DB tests + Phase A1/B browser verification, 2026-12-31); prior: Task 1 @ `c28dced` |
+| Latest verified milestone | Task 3 complete (notification event wiring, `mail.mail` queue, reminder due-gating; 273/273 DB + 13/13 pure tests PASS, 2026-12-31); prior: Task 2 @ `403bfd9` |
 
 Baseline not counted in the % above: Batch 1 (aggregate categories, Category-UI-B
 location, OTP-reuse fix) and Batch 2 (OWL dashboard, read-only calendar,
@@ -127,7 +127,7 @@ for parts, acceptance evidence does not).
 | GAP-05 | DTO stubs: staff `specialization/experience_years=None` (no model fields); business `opening/closing_hours=None`; business `category_id` deferred in model | §4.2, §4.5, §5.6/5.9 | Medium | OPEN (category element **DESCOPED** — D4c) | T5.1, T5.2 (T5.3 descoped) | Staff fields + hours built and populated; business `category_id` not in R1 | None yet | — |
 | GAP-06 | No tax/discount engine; `discount/tax_amount` default 0 ("no engine implemented") | §5.11, §9.1, §11.4 | Medium | OPEN (zero-only scope frozen — D4a) | T5.4 (reduced) | Payable = server price snapshot; discount/tax displayed 0.00; no engine in R1 | None yet | — |
 | GAP-07 | `rescheduled_from_id` always `None` (no lineage stored). *Note:* DTO `payment_reference` null is **correct** for R1 Pay-at-Business; its resolver is R2 (§6) | §7.2, §11.4 | Low | OPEN | T5.5 | After reschedule, prior slot lineage exposed in DTO/detail, or descope recorded | None yet | T1.5 |
-| GAP-08 | Notification events unwired: `notify_booking_confirmed/rejected` have no callers; no completed event; `payment_successful/failed` unused; email channel not delivered; no preferences | §8.1–8.4 | High | OPEN (preferences element **DESCOPED** — D5b; email **in scope** — D5a) | T3 (+T1/T2 triggers); T3.6 descoped | Each lifecycle event → exactly one deduped in-app + email delivery; no reminders for cancelled/rejected; no preference system in R1 | Existing notification-service tests (pre-wiring scope) | GAP-02 |
+| GAP-08 | Notification events unwired: `notify_booking_confirmed/rejected` have no callers; no completed event; `payment_successful/failed` unused; email channel not delivered; no preferences | §8.1–8.4 | High | **COMPLETE** (T3.1–T3.5 & T3.7 complete 2026-12-31; preferences element **DESCOPED** — D5b; live SMTP/FCM/Razorpay remain R2 per §6) | T3 (+T1/T2 triggers); T3.6 descoped | Each lifecycle event → exactly one deduped in-app + email delivery; no reminders for cancelled/rejected; no preference system in R1 | `knk_abook_disposable_t2_clean01`: 273/273 DB + 13/13 pure tests PASS; static checks PASS; physical Android verification deferred to mobile-fixing phase (T10) | GAP-02 |
 | GAP-09 | Flutter missing items: Add-to-Calendar, Contact Business, Get Directions, Profile tiles (Saved/Notifications/Privacy/Terms), real Help contacts, promo banner/featured staff, offline cache stance | §5.12, §5.14, §5.15, §16.3 | Medium | OPEN (Saved + Promo/Featured **DESCOPED** — D6d/D6e; rest in scope — D6a/b/c/f) | T9.1–T9.4, T9.7, T9.8 (T9.5/T9.6 descoped) | PO-kept items work from real data; no fabricated contacts/content | Existing widget tests (pre-scope) | — |
 | GAP-10 | No physical-device acceptance evidence (Category-UI-B checklist A–H unchecked; no device records in repo) | §5.7.1/5.7.2, §20 | High | OPEN | T10 | Checklist A–H evidenced + full journey on device | None (checklist PENDING separate approval) | D7 (device auth) |
 | GAP-11 | No fresh-install/upgrade/full-regression evidence at HEAD; historical runs predate Batch 1/2; payment upgrade/hooks unverified; C1-R1 DB races opt-in-unrun; wall-clock cron unobserved | §20, §22 | High | OPEN | T11 | Fresh install (both modules) + upgrade + 0-fail full suites at final HEAD + C1-R1 + cron observation | Historical REPORTED counts only (TEST_HISTORY) | D7; all code tasks done |
@@ -181,9 +181,9 @@ for parts, acceptance evidence does not).
 6. **Never 100%** until Tasks 10, 11 and 12 gates pass (device, fresh
    install/regression, release) or are formally descoped by the PO.
 
-Current earned (2026-12-31, Task 0 + Task 1 + Task 2 complete): **Impl 36.00 points,
-Verify 9.20 points → Overall 45.20 points = 45.2%** (Impl 36.00/70.1 = 51.4%;
-Verify 9.20/29.9 = 30.8%).
+Current earned (2026-12-31, Task 0 + Task 1 + Task 2 + Task 3 complete): **Impl 44.40 points,
+Verify 9.80 points → Overall 54.20 points = 54.2%** (Impl 44.40/70.1 = 63.3%;
+Verify 9.80/29.9 = 32.8%).
 
 ## 4. Task Roadmap (Task 0–12)
 
@@ -263,7 +263,7 @@ cleanly once dates are entered and `Apply range` is clicked). *Minor note:*
 cross-staff/cross-business hidden-record isolation is covered by backend tests
 (`t2_run01` holds only Business 24 / Staff 30).
 
-### Task 3 — Notification Event Wiring and Delivery · **9 pts (renormalized; T3.6 descoped)** · GAP-08
+### Task 3 — Notification Event Wiring and Delivery · **9 pts (renormalized; T3.6 descoped)** · **COMPLETE 2026-12-31** · GAP-08
 
 | ID | Sub-task | Pts/Type | Deps | Expected files | Acceptance criteria | Gate |
 |---|---|---|---|---|---|---|
@@ -272,8 +272,24 @@ cross-staff/cross-business hidden-record isolation is covered by backend tests
 | T3.3 | Wire `payment_successful/failed` event creation for R1-available paths (mock-scope only; live = R2) | 1 I | T3.1 | delivery service + payment-module hooks | Events created in mock tests; no live provider call | S |
 | T3.4 | Email channel delivery (`mail.mail` queue) for notification deliveries | 2 I | — | `services/appointment_notification_delivery_service.py`, `models/appointment_notification_delivery.py` | Email deliveries queued/recorded; failure retries per policy; no PII/secrets in logs | S |
 | T3.5 | Reminder due-gating: deliveries only processed at/after `scheduled_datetime`; verify cron behaviour | 1 I | — | delivery service | Reminder created but not sent early; cancelled/rejected excluded | S |
-| T3.6 | Notification preferences API/UI **iff** D5 requires; else record descope | 0.5 I | D5 | (TBD by D5) | Implemented per spec **or** descope logged in §5 | S |
+| T3.6 | Notification preferences API/UI **iff** D5 requires; else record descope | 0.5 I | D5 | (TBD by D5) | Implemented per spec **or** descope logged in §5 — **DESCOPED (D5b)** | S |
 | T3.7 | Tests: event→delivery matrix, dedup, exclusions, email queue | 0.5 V | T3.1–T3.6 | `tests/test_api_device_notification_service.py` | Green on isolated DB | S + DB |
+
+**Task 3 closure outcomes (2026-12-31):** T3.1–T3.5 & T3.7 **COMPLETE**; T3.6
+remains **DESCOPED** (D5b). Earned **`+9.00` renormalized pts** (`9 × 7.0/7.5 =
+8.40` Impl + `9 × 0.5/7.5 = 0.60` Verify). Existing `booking_created` and
+`rescheduled` behavior and dedup keys preserved; zero live SMTP/FCM/Razorpay
+calls (`mail.mail.send()` never called; queue-only). Independent audit findings
+fixed (`Markup('<br/>')` HTML newline escaping in `_queue_email_record()`,
+`<br/>`/`&lt;br/&gt;` assertions, `booking_created` email preservation test,
+and 4 detached-worker tests covering email queuing, lost-lease `mail.mail`
+cleanup, rollback/retry, and terminal reminder exclusion). Verification on
+`knk_abook_disposable_t2_clean01` (PostgreSQL 5434): **273/273 DB tests PASS**
+(`0` fail, `0` error), **13/13 pure unit tests PASS**, static checks
+(`PY_AST_OK`, `GIT_DIFF_CHECK_OK`) PASS. *Deferred (non-blocking):* physical
+Android notification verification (inbox rendering, unread/mark-read, tap
+navigation, mock push check) is deferred to the later mobile-side fixing phase
+(Task 10).
 
 ### Task 4 — Calendar Rescheduling · **0 pts — DESCOPED 2026-12-31 (D2b wizard-only; rows below retained for history, earn no points)** · GAP-03
 
@@ -421,6 +437,7 @@ recommendation basis. Unaffected scope remains as written in §4.
 | 2026-12-31 | M-1/M-2/L-1 corrective edits + run04c verification | **CODE PASS** / **Verify PASS** | `booking_service.py`: `_business_actor_kind()` helper + caller-first authorization in internal create/cancel/reschedule (M-2); `author_id=` + `_track_set_log_author` on lifecycle messages + reject body names actor + creation note author_id (M-1); stale `_validate_transition` docstring (L-1). Tests: author assertions on confirm/cancel/create/reschedule notes; `test_t18_internal_entries_deny_record_env_provenance` (staff caller + admin-env record denied). Run04c (`knk_abook_disposable_t19_run04`, install exit 0): **158/158 PASS, exit 0** — all corrected-probe tests green, pre-existing guard suites intact. Logs `t19_run04c.log` preserved; run04 DB retained; cluster 5434 untouched otherwise | **+1.2 pts Verify** (T1.8 probe points ×22/18) → Overall 30.2% |
 | 2026-12-31 | Task 2 (T2.1–T2.6 source + tests + static checks) | **CODE PASS** / **DB & Browser Verify PENDING** | New `wizard/` (`appointment_reason_wizard.py`, `appointment_reschedule_wizard.py`), `views/wizard_views.xml`, `tests/test_booking_management_ui.py` (20 tests); updated `models/appointment_booking.py` (button wrappers, UI flags, `cancellation_reason` protected/readonly), `views/booking_views.xml` (9 unique lifecycle/payment buttons, statusbar, phone, readonly reason), `security/ir.access.csv` (wizard ACLs), `models/appointment_dashboard.py` (customer phone, chronological Today ordering, policy-gated quick-action flags), Dashboard OWL JS/XML/SCSS. Static: `py_compile`, manifest/XML/CSV/ref/button/field checks, `node --check`, wizard write/sudo safety, calendar read-only, `git diff --check` ALL PASS. No DB creation/writes, no Odoo core edits, no Git staging/commit | **+0 pts** (Verify credit pending approved disposable DB + browser run) → Overall 30.2% |
 | 2026-12-31 | Task 2 closure (T2.1–T2.6: wizard security fix + clean-DB 228/228 + Phase A1/B browser verification) | **PASS WITH FINDINGS** (**Task 2 COMPLETE**) | Fixed cross-business metadata-disclosure finding on `appointment_reason_wizard.py` & `appointment_reschedule_wizard.py` (`_check_booking_authorized`, `create()`/`write()` guards, `compute_sudo=False` on related fields; +2 tests in `test_booking_management_ui.py`). Retained `booking_service.py` actor-before-state hardening (Task 1 compatible). Static checks (`PY_AST_OK: 10`, `XML_PARSE_OK: 7`, `NODE_CHECK_OK`, `GIT_DIFF_CHECK_OK`) + pure tests (13/13 OK). Clean-DB `knk_abook_disposable_t2_clean01` (PostgreSQL 5434, retained): **228/228 PASS, 0 fail, 0 error** (`TestAppointmentBooking` 54, `TestAppointmentBookingService` 51, `TestAppointmentCalendarViews` 19, `TestBookingManagementUI` 22, `TestBookingPaymentOptionCreation` 25, `TestDashboardViews` 25, `TestMarkAsPaid` 32). Browser verification (DOM/text/console/network, no screenshots) on `knk_abook_disposable_t2_run01`: **Phase A1 Manager (`manager1`) PASS** (Dashboard/Custom Date Range/phone/quick actions, forms 174–178, Mark-as-Paid Discard-only dialogs on Dashboard & form, Reject/Cancel/Reschedule validation & preview, read-only Calendar, 0 unexpected HTTP ≥400) & **Part B Staff (`staff1`) PASS** (Dashboard/Reports hidden, `/odoo/action-174` AccessError, read-only list/forms 174–178, exact own-ops button visibility, server-side wizard/dashboard AccessError, read-only Calendar). Phase A2 state-mutating browser actions intentionally excluded per approval (covered by backend suite). Fixtures 174–178 & reader rel `(24, 59)` verified unchanged. Deferred non-blocking UX finding: `dashboard.js` `onRangeChange` fires `get_dashboard_data` prematurely when selecting `Custom Date Range` before dates are entered. | **+15.00 renormalized pts** (Impl `11.25` + Verify `3.75`) → Overall **45.2%** (`45.20/100`); **Task 2 COMPLETE** |
+| 2026-12-31 | Task 3 closure (T3.1–T3.5, T3.7; T3.6 descoped per D5b; independent audit fixes + 273/273 regression) | **PASS** (**Task 3 COMPLETE**) | Wired `confirm`/`reject`/`complete` in `booking_service.py` and `payment_successful`/`payment_failed` (+ auto-confirm) in `appointment_booking.py`; added `notify_booking_completed`, `notify_payment_successful`, `notify_payment_failed`, shared `_create_event_deliveries()`, `mail.mail` queue-only delivery (`auto_delete=False`, `state='outgoing'`, never calling `.send()`), `Markup('<br/>')` HTML escaping, reminder delivery creation + SQL `scheduled_datetime <= now` due-gating (`FOR UPDATE OF d SKIP LOCKED`), and terminal `booking_cancelled`/`booking_rejected` skip in both current-tx & detached paths. Existing `booking_created` & `rescheduled` behavior and dedup preserved; no live SMTP/FCM/Razorpay calls. Added `TestTask3NotificationWiring` (13 tests incl. `booking_created` email preservation & 4 detached-worker tests for email queuing, lost-lease `mail.mail` cleanup, rollback/retry, and terminal reminder exclusion). Verification on `knk_abook_disposable_t2_clean01` (PG 5434): **273/273 DB tests PASS, 0 fail, 0 error**, **13/13 pure unit tests PASS**, static checks (`PY_AST_OK`, `GIT_DIFF_CHECK_OK`) PASS. `clean01` post-check: `mail_mail=0`, `bookings=0`, `businesses=0`; `t2_run01` untouched. Physical Android notification verification deferred to later mobile-side fixing phase (Task 10), not a Task 3 blocker. | **+9.00 renormalized pts** (Impl `8.40` + Verify `0.60`; rel. `7.0 I` / `0.5 V` of `7.5`) → Overall **54.2%** (`54.20/100`); **Task 3 COMPLETE** |
 
 ## 8. GAP → Task Mapping (quick reference)
 

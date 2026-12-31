@@ -871,9 +871,21 @@ class AppointmentBooking(models.Model):
         # caller without mail-post rights cannot fail the (already
         # verified) payment transition. Record/company context unchanged;
         # message contains no payment data beyond the fixed outcome text.
-        self.sudo().message_post(
+        privileged = self.sudo()
+        privileged.message_post(
             body=_("Online payment outcome recorded after server verification."),
             subtype_xmlid='mail.mt_note')
+        # Task 3 (T3.1/T3.3): create payment/auto-confirm notifications in
+        # the same transaction (mock-scope only; no live provider calls).
+        notifier = self.env['appointment.notification.delivery.service']
+        notify_now = fields.Datetime.to_datetime(fields.Datetime.now())
+        if outcome in ('paid_confirm', 'paid_reconcile'):
+            notifier.notify_payment_successful(privileged, now=notify_now)
+            if outcome == 'paid_confirm' \
+                    and privileged.booking_status == 'confirmed':
+                notifier.notify_booking_confirmed(privileged, now=notify_now)
+        elif outcome == 'failed':
+            notifier.notify_payment_failed(privileged, now=notify_now)
         return True
 
     # --- Mark as Paid (controlled payment transition, PRD §9.3) --------
@@ -959,6 +971,11 @@ class AppointmentBooking(models.Model):
             body=_("Payment confirmed as received (Mark as Paid)."),
             subtype_xmlid='mail.mt_note',
         )
+        # Task 3 (T3.3): Pay-at-Business payment confirmation event in the
+        # same transaction (repeat already returned True above).
+        self.env['appointment.notification.delivery.service'].notify_payment_successful(
+            self,
+            now=fields.Datetime.to_datetime(fields.Datetime.now()))
         return True
 
     def action_mark_as_paid(self):

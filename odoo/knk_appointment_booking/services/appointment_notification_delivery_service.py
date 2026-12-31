@@ -22,6 +22,7 @@ import logging
 import math
 from datetime import datetime, timedelta
 
+from markupsafe import Markup, escape
 from odoo import _, api, fields, models
 from odoo.exceptions import ValidationError
 from odoo.tools import config
@@ -106,7 +107,8 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
 
     @api.model
     def _create_delivery(self, notification, channel, provider=None,
-                         provider_message_id=None, now=None, token=None):
+                         provider_message_id=None, now=None, token=None,
+                         next_retry_at=None):
         """Create one pending delivery record."""
         Delivery = self._delivery_model()
         TOKEN = Delivery._INTERNAL_TOKEN
@@ -114,7 +116,68 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         return Delivery._create_delivery(
             notification, channel, provider=provider,
             provider_message_id=provider_message_id, now=now, token=TOKEN,
-            max_attempts=self._get_delivery_max_attempts())
+            max_attempts=self._get_delivery_max_attempts(),
+            next_retry_at=next_retry_at)
+
+    @api.model
+    def _recipient_email(self, customer, booking=None):
+        """Resolve recipient email (booking snapshot preferred, no logging)."""
+        if booking is not None and booking.exists():
+            snap = (booking.sudo().customer_email or '').strip()
+            if snap:
+                return snap
+        if customer and customer.exists():
+            addr = (customer.sudo().email or '').strip()
+            if addr:
+                return addr
+        return None
+
+    @api.model
+    def _create_event_deliveries(self, notification, customer, booking=None,
+                                 now=None, token=None, next_retry_at=None):
+        """Create deduped outbox deliveries for in_app, push, and email."""
+        self._create_delivery(
+            notification, 'in_app', provider=None,
+            provider_message_id=None, now=now, token=token,
+            next_retry_at=next_retry_at)
+        self._create_delivery(
+            notification, 'push',
+            provider=self._resolve_push_provider(customer, booking=booking),
+            provider_message_id=None, now=now, token=token,
+            next_retry_at=next_retry_at)
+        if self._recipient_email(customer, booking=booking):
+            self._create_delivery(
+                notification, 'email', provider='smtp',
+                provider_message_id=None, now=now, token=token,
+                next_retry_at=next_retry_at)
+
+    @api.model
+    def _queue_email_record(self, env_target, subject, body, email_to,
+                            email_from=None):
+        """Queue one mail.mail record (R1 queue-only; never calls .send())."""
+        vals = {
+            'subject': subject or '',
+            'body_html': str(
+                Markup('<p>%s</p>')
+                % escape(body or '').replace('\n', Markup('<br/>'))
+            ),
+            'email_to': email_to,
+            'auto_delete': False,
+            'state': 'outgoing',
+        }
+        if email_from:
+            vals['email_from'] = email_from
+        return env_target['mail.mail'].sudo().create(vals)
+
+    @api.model
+    def _reminder_exclusion_code(self, notification):
+        """Return terminal exclusion error code if a reminder is invalid."""
+        if notification.notification_type != 'reminder':
+            return None
+        booking = notification.sudo().booking_id
+        if booking and booking.booking_status in ('cancelled', 'rejected'):
+            return 'booking_%s' % booking.booking_status
+        return None
 
     # ------------------------------------------------------------------
     # Delivery claim and processing
@@ -254,13 +317,12 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
 
     @api.model
     def notify_booking_created(self, booking, now=None, token=None):
-        """Create a booking-created notification and pending delivery.
+        """Create a booking-created notification and pending deliveries.
 
         Called within the booking creation transaction.  If the booking
         transaction rolls back, this notification also rolls back.
         """
         Notification = self._notification_model()
-        Delivery = self._delivery_model()
         TOKEN = Notification._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         customer = booking.customer_id
@@ -272,21 +334,14 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('booking_created', booking.id),
             now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'in_app', provider=None,
-            provider_message_id=None, now=now, token=TOKEN)
-        # Push delivery record (pending; processed by outbox worker)
-        self._create_delivery(
-            notification, 'push',
-            provider=self._resolve_push_provider(customer, booking=booking),
-            provider_message_id=None, now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
         return notification
 
     @api.model
     def notify_booking_confirmed(self, booking, now=None, token=None):
-        """Create a booking-confirmed notification and pending delivery."""
+        """Create a booking-confirmed notification and pending deliveries."""
         Notification = self._notification_model()
-        Delivery = self._delivery_model()
         TOKEN = Notification._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         customer = booking.customer_id
@@ -299,20 +354,14 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('booking_confirmed', booking.id),
             now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'in_app', provider=None,
-            provider_message_id=None, now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'push',
-            provider=self._resolve_push_provider(customer, booking=booking),
-            provider_message_id=None, now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
         return notification
 
     @api.model
     def notify_booking_rescheduled(self, booking, now=None, token=None):
-        """Create a booking-rescheduled notification and pending delivery."""
+        """Create a booking-rescheduled notification and pending deliveries."""
         Notification = self._notification_model()
-        Delivery = self._delivery_model()
         TOKEN = Notification._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         customer = booking.customer_id
@@ -327,20 +376,14 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('rescheduled', booking.id),
             now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'in_app', provider=None,
-            provider_message_id=None, now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'push',
-            provider=self._resolve_push_provider(customer, booking=booking),
-            provider_message_id=None, now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
         return notification
 
     @api.model
     def notify_booking_cancelled(self, booking, now=None, token=None):
-        """Create a booking-cancelled notification and pending delivery."""
+        """Create a booking-cancelled notification and pending deliveries."""
         Notification = self._notification_model()
-        Delivery = self._delivery_model()
         TOKEN = Notification._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         customer = booking.customer_id
@@ -353,20 +396,14 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('cancelled', booking.id),
             now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'in_app', provider=None,
-            provider_message_id=None, now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'push',
-            provider=self._resolve_push_provider(customer, booking=booking),
-            provider_message_id=None, now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
         return notification
 
     @api.model
     def notify_booking_rejected(self, booking, now=None, token=None):
-        """Create a booking-rejected notification and pending delivery."""
+        """Create a booking-rejected notification and pending deliveries."""
         Notification = self._notification_model()
-        Delivery = self._delivery_model()
         TOKEN = Notification._INTERNAL_TOKEN
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         customer = booking.customer_id
@@ -379,13 +416,66 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             booking=booking, business=booking.business_id,
             event_key=self._event_key('booking_rejected', booking.id),
             now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'in_app', provider=None,
-            provider_message_id=None, now=now, token=TOKEN)
-        self._create_delivery(
-            notification, 'push',
-            provider=self._resolve_push_provider(customer, booking=booking),
-            provider_message_id=None, now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
+        return notification
+
+    @api.model
+    def notify_booking_completed(self, booking, now=None, token=None):
+        """Create a booking-completed notification and pending deliveries."""
+        Notification = self._notification_model()
+        TOKEN = Notification._INTERNAL_TOKEN
+        now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        customer = booking.customer_id
+        notification, _created = Notification._create_notification(
+            customer, 'completed',
+            _('Appointment Completed'),
+            _('Your appointment %(booking)s on %(date)s has been completed.',
+              booking=booking.name,
+              date=fields.Date.to_string(booking.appointment_date)),
+            booking=booking, business=booking.business_id,
+            event_key=self._event_key('completed', booking.id),
+            now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
+        return notification
+
+    @api.model
+    def notify_payment_successful(self, booking, now=None, token=None):
+        """Create a payment-successful notification and pending deliveries."""
+        Notification = self._notification_model()
+        TOKEN = Notification._INTERNAL_TOKEN
+        now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        customer = booking.customer_id
+        notification, _created = Notification._create_notification(
+            customer, 'payment_successful',
+            _('Payment Successful'),
+            _('Payment for your appointment %(booking)s has been confirmed.',
+              booking=booking.name),
+            booking=booking, business=booking.business_id,
+            event_key=self._event_key('payment_successful', booking.id),
+            now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
+        return notification
+
+    @api.model
+    def notify_payment_failed(self, booking, now=None, token=None):
+        """Create a payment-failed notification and pending deliveries."""
+        Notification = self._notification_model()
+        TOKEN = Notification._INTERNAL_TOKEN
+        now = fields.Datetime.to_datetime(now or fields.Datetime.now())
+        customer = booking.customer_id
+        notification, _created = Notification._create_notification(
+            customer, 'payment_failed',
+            _('Payment Failed'),
+            _('Payment for your appointment %(booking)s could not be completed.',
+              booking=booking.name),
+            booking=booking, business=booking.business_id,
+            event_key=self._event_key('payment_failed', booking.id),
+            now=now, token=TOKEN)
+        self._create_event_deliveries(
+            notification, customer, booking=booking, now=now, token=TOKEN)
         return notification
 
     # ------------------------------------------------------------------
@@ -443,16 +533,18 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
                         booking=booking, business=booking.business_id,
                         event_key=event_key,
                         scheduled_datetime=reminder_at, now=now, token=TOKEN)
-                        # delivery will be processed when scheduled_datetime arrives
-                        # For now, create an in-app only record; push delivery
-                        # is processed when the reminder becomes due.
+                    # T3.5: create deduped pending delivery rows gated on
+                    # reminder_at so reminders are never processed early.
+                    self._create_event_deliveries(
+                        notification, booking.customer_id, booking=booking,
+                        now=now, token=TOKEN, next_retry_at=reminder_at)
                     if _created:
                         created += 1
         return created
 
     @api.model
     def _process_one_in_current_tx(self, now, worker_id=None,
-                                   lease_seconds=None):
+                                   lease_seconds=None, delivery_id=None):
         """Claim and finalize one delivery within the caller's transaction.
 
         Used inside single-transaction tests where fixtures are uncommitted
@@ -463,13 +555,22 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         TOKEN = Delivery._INTERNAL_TOKEN
         Device = self._device_model()
         delivery = Delivery._claim_pending_delivery(
-            now=now, token=TOKEN, worker_id=worker_id,
-            lease_seconds=lease_seconds)
+            now=now, token=TOKEN, delivery_id=delivery_id,
+            worker_id=worker_id, lease_seconds=lease_seconds)
         if not delivery:
             return False
 
         owner = delivery.claimed_by
         notification = delivery.notification_id
+        exclusion_code = self._reminder_exclusion_code(notification)
+        if exclusion_code:
+            Delivery._mark_failed_with_status(
+                delivery, exclusion_code,
+                _('Reminder skipped because booking is cancelled or rejected.'),
+                now=now, token=TOKEN, expected_owner=owner,
+                force_terminal=True)
+            return delivery.id
+
         device = None
         if delivery.channel == 'push':
             preferred = PROVIDER_PUSH_PLATFORMS.get(delivery.provider)
@@ -478,7 +579,32 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
                 device_model=Device)
 
         try:
-            if delivery.channel == 'push' and device:
+            if delivery.channel == 'email':
+                booking = notification.sudo().booking_id
+                business = notification.sudo().business_id
+                email_to = self._recipient_email(
+                    notification.customer_id, booking=booking)
+                if not email_to:
+                    Delivery._mark_failed_with_status(
+                        delivery, 'missing_email',
+                        _('Customer email address is unavailable.'),
+                        now=now, token=TOKEN, expected_owner=owner,
+                        force_terminal=True)
+                else:
+                    email_from = (
+                        (business.sudo().email or '').strip() or None
+                        if business else None)
+                    mail_rec = self._queue_email_record(
+                        self.env, notification.title, notification.body,
+                        email_to, email_from=email_from)
+                    applied = self.mark_delivery_sent(
+                        delivery, 'mail-%s' % mail_rec.id, now=now,
+                        token=TOKEN, expected_owner=owner)
+                    if applied and not notification.sent_at:
+                        notification._write_internal({
+                            'sent_at': now,
+                        }, token=notification._INTERNAL_TOKEN)
+            elif delivery.channel == 'push' and device:
                 sent, pm_id = self.mock_send_push(
                     device, notification.title, notification.body,
                     provider_message_id=delivery.provider_message_id,
@@ -540,10 +666,13 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             if not delivery:
                 return False
             notification = delivery.notification_id
+            exclusion_code = self._reminder_exclusion_code(notification)
             device_id = None
             device_active = False
             device_hash = None
-            if delivery.channel == 'push':
+            email_to = None
+            email_from = None
+            if not exclusion_code and delivery.channel == 'push':
                 preferred = PROVIDER_PUSH_PLATFORMS.get(delivery.provider)
                 device = self._resolve_push_device(
                     notification.customer_id, preferred_platform=preferred,
@@ -552,12 +681,25 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
                     device_id = device.id
                     device_active = bool(device.active)
                     device_hash = device.device_token_hash
+            elif not exclusion_code and delivery.channel == 'email':
+                booking = notification.sudo().booking_id
+                business = notification.sudo().business_id
+                email_to = self._recipient_email(
+                    notification.customer_id, booking=booking)
+                email_from = (
+                    (business.sudo().email or '').strip() or None
+                    if business else None)
             payload = {
                 'delivery_id': delivery.id,
                 'owner': delivery.claimed_by,
                 'channel': delivery.channel,
                 'provider_message_id': delivery.provider_message_id,
                 'notification_id': notification.id,
+                'title': notification.title,
+                'body': notification.body,
+                'exclusion_code': exclusion_code,
+                'email_to': email_to,
+                'email_from': email_from,
                 'device_id': device_id,
                 'device_active': device_active,
                 'device_hash': device_hash,
@@ -566,7 +708,18 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
 
         # Phase 2: Transport outside any DB lock/transaction.
         try:
-            if payload['channel'] == 'push' and payload['device_id']:
+            if payload['exclusion_code']:
+                outcome = (
+                    'failed_terminal', payload['exclusion_code'],
+                    _('Reminder skipped because booking is cancelled or rejected.'))
+            elif payload['channel'] == 'email':
+                if not payload['email_to']:
+                    outcome = (
+                        'failed_terminal', 'missing_email',
+                        _('Customer email address is unavailable.'))
+                else:
+                    outcome = ('queue_email', None)
+            elif payload['channel'] == 'push' and payload['device_id']:
                 sent, pm_id = self._evaluate_push_delivery(
                     payload['device_active'], payload['device_hash'],
                     provider_message_id=payload['provider_message_id'])
@@ -586,7 +739,29 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
             Device = env_fin['appointment.device']
             delivery = Delivery.browse(payload['delivery_id'])
             notification = Notification.browse(payload['notification_id'])
-            if outcome[0] == 'sent':
+            if outcome[0] == 'queue_email':
+                try:
+                    mail_rec = self._queue_email_record(
+                        env_fin, payload['title'], payload['body'],
+                        payload['email_to'], email_from=payload['email_from'])
+                    applied = Delivery._mark_sent(
+                        delivery, 'mail-%s' % mail_rec.id, now=now,
+                        token=Delivery._INTERNAL_TOKEN,
+                        expected_owner=payload['owner'])
+                    if not applied:
+                        mail_rec.unlink()
+                    elif notification.exists() and not notification.sent_at:
+                        notification._write_internal({
+                            'sent_at': now,
+                        }, token=Notification._INTERNAL_TOKEN)
+                except Exception:
+                    cr_fin.rollback()
+                    code, message = self.sanitize_provider_error(None)
+                    Delivery._mark_failed_with_status(
+                        delivery, code, message, now=now,
+                        token=Delivery._INTERNAL_TOKEN,
+                        expected_owner=payload['owner'])
+            elif outcome[0] == 'sent':
                 applied = Delivery._mark_sent(
                     delivery, outcome[1], now=now,
                     token=Delivery._INTERNAL_TOKEN,
@@ -595,6 +770,12 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
                     notification._write_internal({
                         'sent_at': now,
                     }, token=Notification._INTERNAL_TOKEN)
+            elif outcome[0] == 'failed_terminal':
+                Delivery._mark_failed_with_status(
+                    delivery, outcome[1], outcome[2], now=now,
+                    token=Delivery._INTERNAL_TOKEN,
+                    expected_owner=payload['owner'],
+                    force_terminal=True)
             else:
                 applied, _retries = Delivery._mark_failed_with_status(
                     delivery, outcome[1], outcome[2], now=now,

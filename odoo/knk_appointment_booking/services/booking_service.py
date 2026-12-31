@@ -911,6 +911,16 @@ class AppointmentBookingService(models.AbstractModel):
         privileged.message_post(body=body,
                                 author_id=self.env.user.partner_id.id,
                                 subtype_xmlid='mail.mt_note')
+        # Task 3 (T3.1/T3.2): create lifecycle notifications in the same
+        # transaction so rolled-back transitions leave no orphan events.
+        notifier = self.env['appointment.notification.delivery.service']
+        now = fields.Datetime.to_datetime(fields.Datetime.now())
+        if action == 'confirm':
+            notifier.notify_booking_confirmed(privileged, now=now)
+        elif action == 'reject':
+            notifier.notify_booking_rejected(privileged, now=now)
+        elif action == 'complete':
+            notifier.notify_booking_completed(privileged, now=now)
         return self._booking_result(privileged)
 
     @api.model
