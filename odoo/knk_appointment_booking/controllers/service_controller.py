@@ -102,8 +102,8 @@ def _staff_item_for_service(staff):
         'name': staff.name,
         'profile_image_url': ('/api/v1/images/staff/%s' % staff.id) if staff.profile_image else None,
         'description': staff.description or None,
-        'specialization': None,
-        'experience_years': None,
+        'specialization': staff.specialization or None,
+        'experience_years': staff.experience_years,
         'booking_enabled': bool(staff.booking_enabled),
     }
 

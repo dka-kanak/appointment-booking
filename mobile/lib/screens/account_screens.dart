@@ -433,7 +433,17 @@ class _BookingDetailScreenState extends State<BookingDetailScreen> {
                     _kv('Timezone', b.timezone),
                     _kv('Total',
                         '${b.currency ?? ''} ${b.totalAmount ?? ''}'.trim()),
+                    // Task 5.4 (D4a zero-only scope): Discount and Tax are
+                    // always zero in R1; payable comes from the server-side
+                    // price snapshot (never recomputed client-side).
+                    _kv('Discount',
+                        '${b.currency ?? ''} 0.00'.trim()),
+                    _kv('Tax', '${b.currency ?? ''} 0.00'.trim()),
                     _kv('Payment option', b.paymentOption),
+                    if (b.previousStartDatetime != null ||
+                        b.previousEndDatetime != null)
+                      _kv('Previous slot (UTC)',
+                          '${b.previousStartDatetime ?? '—'} – ${b.previousEndDatetime ?? '—'}'),
                     if (b.holdExpiresAt != null)
                       _kv('Hold until (UTC)', b.holdExpiresAt),
                     if (b.cancellationReason != null)

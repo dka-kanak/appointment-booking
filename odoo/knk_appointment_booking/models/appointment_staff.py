@@ -31,6 +31,14 @@ class AppointmentStaff(models.Model):
     name = fields.Char(required=True)
     profile_image = fields.Image("Profile Image")
     description = fields.Text(string="Description/Bio")
+    specialization = fields.Char(
+        string="Specialization",
+        help="Professional specialization shown to customers when set "
+             "(PRD §4.5, §5.9).")
+    experience_years = fields.Integer(
+        string="Experience (Years)",
+        help="Years of professional experience shown to customers when "
+             "set. Must not be negative.")
     phone = fields.Char(string="Contact Number")
     email = fields.Char()
 
@@ -67,6 +75,13 @@ class AppointmentStaff(models.Model):
         default=True, string="Online Booking Enabled",
         help="Whether customers can book appointments with this staff member online.")
     active = fields.Boolean(default=True)
+
+    @api.constrains('experience_years')
+    def _check_experience_years(self):
+        for staff in self:
+            if staff.experience_years and staff.experience_years < 0:
+                raise ValidationError(_(
+                    "Experience (years) cannot be negative."))
 
     @api.constrains('service_ids', 'business_id')
     def _check_service_business(self):

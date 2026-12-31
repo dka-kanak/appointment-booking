@@ -724,7 +724,8 @@ class TestBookingController(HttpCase):
         create_resp = self._post('/api/v1/bookings', self._make_booking_payload(),
                                  headers=self._bearer(access_token))
         self.assertEqual(create_resp.status_code, 201)
-        booking_id = create_resp.json()['data']['booking_id']
+        created = create_resp.json()['data']
+        booking_id = created['booking_id']
 
         # Reschedule to a different time on the same day
         reschedule_resp = self._post(
@@ -735,6 +736,25 @@ class TestBookingController(HttpCase):
         self.assertEqual(reschedule_resp.status_code, 200)
         data = reschedule_resp.json()['data']
         self.assertEqual(data['start_datetime_utc'], '%sT08:30:00Z' % self.TEST_DATE.isoformat())
+
+        # Task 5.5 (Option 2A): detail-only DTO exposes the previous-slot
+        # snapshot; list/create DTOs keep the frozen §5.10 key set.
+        self.assertNotIn('previous_start_datetime', created)
+        self.assertNotIn('previous_end_datetime', created)
+        self.assertNotIn('previous_start_datetime', data)
+        self.assertEqual(data['rescheduled_from_id'], None)
+        detail_resp = self._get(
+            f'/api/v1/bookings/{booking_id}',
+            headers=self._bearer(access_token))
+        self.assertEqual(detail_resp.status_code, 200)
+        detail = detail_resp.json()['data']
+        self.assertEqual(detail['rescheduled_from_id'], None)
+        self.assertEqual(detail['previous_start_datetime'],
+                         created['start_datetime_utc'])
+        self.assertEqual(detail['previous_end_datetime'],
+                         created['end_datetime_utc'])
+        self.assertEqual(detail['start_datetime_utc'],
+                         '%sT08:30:00Z' % self.TEST_DATE.isoformat())
 
     def test_reschedule_pending_confirmation_booking(self):
         _session, access_token = self._create_access_token()
@@ -1911,9 +1931,16 @@ class TestBookingController(HttpCase):
             first.json()['data'], replay.json()['data'],
             listed.json()['data'][0],
         ]
-        # Detail additionally carries custom answers (API_SPEC §5.7).
+        # Detail additionally carries custom answers (API_SPEC §5.7) and
+        # the Task 5 previous-slot snapshot (detail-only; Option 2A).
         self.assertEqual(set(detail.json()['data'].keys()),
-                         expected_keys | {'answers'})
+                         expected_keys | {
+                             'answers',
+                             'previous_start_datetime',
+                             'previous_end_datetime',
+                         })
+        self.assertIsNone(detail.json()['data']['previous_start_datetime'])
+        self.assertIsNone(detail.json()['data']['previous_end_datetime'])
         forbidden = {
             'replayed', 'paid_confirmed_by_id', 'paid_confirmed_at',
             'provider_order_id', 'provider_payment_id', 'razorpay_key_id',

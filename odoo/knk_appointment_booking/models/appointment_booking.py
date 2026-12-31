@@ -107,6 +107,7 @@ class AppointmentBooking(models.Model):
         'payment_option', 'paid_confirmed_by_id', 'paid_confirmed_at',
         'buffer_before_snapshot', 'buffer_after_snapshot',
         'cancellation_reason',
+        'previous_start_datetime', 'previous_end_datetime',
     })
     _SCHEDULING_WRITE_FIELDS = frozenset({
         'business_id', 'service_id', 'staff_id', 'appointment_date',
@@ -184,6 +185,20 @@ class AppointmentBooking(models.Model):
     start_datetime = fields.Datetime(
         required=True, index=True, tracking=True)
     end_datetime = fields.Datetime(required=True, tracking=True)
+    # Reschedule lineage snapshots (Task 5 / GAP-07, approved Option 2A):
+    # rescheduling updates the same booking record (decision D1), so there
+    # is no separate previous booking to reference. ``rescheduled_from_id``
+    # is therefore deliberately absent and the DTO returns it as null; the
+    # immediately previous slot is recorded atomically by
+    # ``_reschedule_atomic`` and exposed in the detail-only Booking DTO.
+    previous_start_datetime = fields.Datetime(
+        readonly=True, copy=False,
+        help="Start of the immediately previous slot (UTC) recorded by the "
+             "most recent successful reschedule, if any.")
+    previous_end_datetime = fields.Datetime(
+        readonly=True, copy=False,
+        help="End of the immediately previous slot (UTC) recorded by the "
+             "most recent successful reschedule, if any.")
     booking_timezone = fields.Char(
         required=True,
         default=lambda self: self.env.company.tz or 'UTC',
@@ -1241,6 +1256,10 @@ class AppointmentBooking(models.Model):
                 slot['end'].replace(tzinfo=None)),
             'buffer_before_snapshot': buffer_before,
             'buffer_after_snapshot': buffer_after,
+            # Approved Option 2A lineage snapshot: the immediately previous
+            # slot, recorded atomically with the move.
+            'previous_start_datetime': fields.Datetime.to_string(old_start),
+            'previous_end_datetime': fields.Datetime.to_string(old_end),
         }, token=self._ATOMIC_WRITE_TOKEN)
         self.message_post(
             body=_(

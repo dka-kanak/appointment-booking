@@ -119,13 +119,17 @@ def _local_time_str(dt, tz_name):
     return dt_utc.astimezone(tz).strftime('%H:%M')
 
 
-def _booking_dto_from_record(booking, include_answers=False):
+def _booking_dto_from_record(booking, include_answers=False,
+                            include_reschedule_lineage=False):
     """Transform a booking record into the public Booking DTO (§5.10).
 
     Money values are decimal strings; currency is an ISO code; datetimes
     use UTC Z formatting; local date/times use the business timezone.
     Never exposes internal notes, internal transaction IDs, or another
-    customer's data.
+    customer's data. ``include_answers`` and ``include_reschedule_lineage``
+    add detail-only fields (custom answers and the Task 5 previous-slot
+    snapshots); they never alter the frozen §5.10 key set in list/create
+    responses.
     """
     status = booking.booking_status
     hold_expires_at = booking.hold_expires_at
@@ -177,12 +181,16 @@ def _booking_dto_from_record(booking, include_answers=False):
              'value': answer.get_typed_value()}
             for answer in booking.answer_ids
         ]
+    if include_reschedule_lineage:
+        dto['previous_start_datetime'] = _utc_z(booking.previous_start_datetime)
+        dto['previous_end_datetime'] = _utc_z(booking.previous_end_datetime)
     return dto
 
 
 def _booking_dto_from_result(result):
     """Transform a service-layer ``_booking_result`` dict into the public
-    Booking DTO (§5.10). Same field set as ``_booking_dto_from_record``.
+    Booking DTO (§5.10). Same field set as ``_booking_dto_from_record``;
+    the frozen §5.10 key set is unchanged (no detail-only keys here).
     """
     status = result['status']
     hold_expires_at = result.get('hold_expires_at')
@@ -524,7 +532,8 @@ class BookingController(http.Controller):
             booking = BookingService._get_owned_booking(customer, booking_id)
 
             return success_response(
-                _booking_dto_from_record(booking, include_answers=True),
+                _booking_dto_from_record(booking, include_answers=True,
+                                         include_reschedule_lineage=True),
                 request_id, status=200)
         except BookingServiceError as exc:
             if exc.code == 'BOOKING_NOT_FOUND':

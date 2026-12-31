@@ -2210,6 +2210,11 @@ class _BusinessDetailScreenState extends State<BusinessDetailScreen> {
                 _row(Icons.location_on_outlined, b.address),
                 _row(Icons.phone_outlined, b.phone),
                 _row(Icons.language, b.timezone),
+                if (b.openingHours != null || b.closingHours != null)
+                  _row(
+                    Icons.schedule_outlined,
+                    '${b.openingHours ?? '—'} – ${b.closingHours ?? '—'}',
+                  ),
                 if (b.paymentOptions.isNotEmpty) ...[
                   const SizedBox(height: 16),
                   const Text(

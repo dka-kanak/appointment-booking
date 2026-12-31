@@ -72,6 +72,22 @@ class _StaffSelectScreenState extends State<StaffSelectScreen> {
     ));
   }
 
+  /// Staff card subtitle: specialization/experience when present (T5.1),
+  /// followed by the description; falls back to description only.
+  String _staffSubtitle(StaffMember s) {
+    final parts = <String>[];
+    final spec = s.specialization;
+    if (spec != null && spec.trim().isNotEmpty) {
+      parts.add(spec.trim());
+    }
+    final years = s.experienceYears;
+    if (years != null && years > 0) {
+      parts.add('$years yrs experience');
+    }
+    if (parts.isNotEmpty) return parts.join(' • ');
+    return s.description ?? '';
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -102,7 +118,7 @@ class _StaffSelectScreenState extends State<StaffSelectScreen> {
                                   const Icon(Icons.person_outline),
                             ),
                             title: Text(s.name),
-                            subtitle: Text(s.description ?? ''),
+                            subtitle: Text(_staffSubtitle(s)),
                             trailing: const Icon(Icons.chevron_right),
                             onTap: () => _continue(s.id),
                           ),
@@ -492,6 +508,30 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
     }
   }
 
+  /// Task 5.4 (D4a, zero-only scope): show the payable breakdown using
+  /// the server-side price snapshot only. R1 has no tax or discount engine,
+  /// so Discount and Tax are always displayed as 0.00; no client-supplied
+  /// financial amount is ever trusted or computed.
+  Widget _priceBreakdown() {
+    final currency = widget.service.currency ?? '';
+    final price = widget.service.price ?? '0.00';
+    String row(String label, String amount) =>
+        '$label: ${'$currency $amount'.trim()}';
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        const Text('Price breakdown',
+            style: TextStyle(fontWeight: FontWeight.bold)),
+        const SizedBox(height: 4),
+        Text(row('Price', price)),
+        Text(row('Discount', '0.00')),
+        Text(row('Tax', '0.00')),
+        Text(row('Total', price),
+            style: const TextStyle(fontWeight: FontWeight.bold)),
+      ],
+    );
+  }
+
   Widget _questionField(ServiceQuestion q) {
     switch (q.questionType) {
       case 'yesno':
@@ -557,6 +597,8 @@ class _CheckoutScreenState extends State<CheckoutScreen> {
                 const SizedBox(height: 8),
                 Text(
                     '${widget.appointmentDate} at ${widget.startTime} (${widget.business.timezone ?? ''})'),
+                const SizedBox(height: 12),
+                _priceBreakdown(),
                 const SizedBox(height: 16),
                 ..._questions.map(_questionField),
                 TextField(

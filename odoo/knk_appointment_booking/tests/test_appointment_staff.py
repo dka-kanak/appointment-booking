@@ -292,3 +292,32 @@ class TestAppointmentStaff(TransactionCase):
             self.staff_1)
         self.assertFalse(self.Staff.with_user(self.manager_1).search(
             [('id', '=', self.staff_1.id)]))
+
+    # --- Task 5.1: specialization / experience_years ------------------------
+    def test_staff_specialization_and_experience_defaults_unset(self):
+        self.assertFalse(self.staff_1.specialization)
+        self.assertEqual(self.staff_1.experience_years, 0)
+
+    def test_staff_specialization_and_experience_roundtrip(self):
+        self.staff_1.write({
+            'specialization': 'Dermatology',
+            'experience_years': 7,
+        })
+        self.assertEqual(self.staff_1.specialization, 'Dermatology')
+        self.assertEqual(self.staff_1.experience_years, 7)
+
+    def test_staff_negative_experience_rejected(self):
+        with self.assertRaises(ValidationError):
+            with self.cr.savepoint():
+                self.staff_1.write({'experience_years': -1})
+        with self.assertRaises(ValidationError):
+            with self.cr.savepoint():
+                self.Staff.create({
+                    'name': 'Negative Experience',
+                    'business_id': self.business_1.id,
+                    'experience_years': -3,
+                })
+
+    def test_staff_experience_zero_allowed(self):
+        self.staff_1.write({'experience_years': 0})
+        self.assertEqual(self.staff_1.experience_years, 0)

@@ -10,6 +10,8 @@
             <list string="Staff">
                 <field name="profile_image"/>
                 <field name="name"/>
+                <field name="specialization" optional="show"/>
+                <field name="experience_years" optional="show"/>
                 <field name="business_id"/>
                 <field name="phone"/>
                 <field name="email"/>
@@ -36,6 +38,8 @@
                         <group string="General">
                             <field name="business_id"/>
                             <field name="profile_image"/>
+                            <field name="specialization"/>
+                            <field name="experience_years"/>
                             <field name="phone"/>
                             <field name="email" widget="email"/>
                             <field name="booking_enabled"/>
@@ -68,6 +72,7 @@
         <field name="arch" type="xml">
             <search string="Staff">
                 <field name="name"/>
+                <field name="specialization"/>
                 <field name="business_id"/>
                 <field name="service_ids"/>
                 <filter name="active" string="Active" domain="[('active', '=', True)]"/>

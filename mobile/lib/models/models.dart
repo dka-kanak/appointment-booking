@@ -3,7 +3,7 @@
 /// contract allows nullable fields (e.g. specialization, image URLs).
 /// Money stays a decimal string exactly as served (never recomputed).
 
-int? _asInt(dynamic v) => v is int ? v : (v is num ? v.toInt() : null);
+int? _asInt(dynamic v) => v is int ? v : (v is num ? v.toInt() : (v is String ? int.tryParse(v) : null));
 String? _asStr(dynamic v) => v?.toString();
 bool _asBool(dynamic v) => v == true;
 double? _asDouble(dynamic v) => v is num ? v.toDouble() : (v is String ? double.tryParse(v) : null);
@@ -49,6 +49,8 @@ class Business {
   final String? reschedulingPolicy;
   final String? termsAndConditions;
   final String? privacyPolicy;
+  final String? openingHours;
+  final String? closingHours;
   final List<PaymentOption> paymentOptions;
 
   /// Kilometres from the queried GPS point; present only on nearby responses.
@@ -73,6 +75,8 @@ class Business {
     this.reschedulingPolicy,
     this.termsAndConditions,
     this.privacyPolicy,
+    this.openingHours,
+    this.closingHours,
     this.paymentOptions = const [],
     this.distanceKm,
   });
@@ -96,6 +100,8 @@ class Business {
         reschedulingPolicy: _asStr(j['rescheduling_policy']),
         termsAndConditions: _asStr(j['terms_and_conditions']),
         privacyPolicy: _asStr(j['privacy_policy']),
+        openingHours: _asStr(j['opening_hours']),
+        closingHours: _asStr(j['closing_hours']),
         paymentOptions: parsePaymentOptions(j['payment_options']),
         distanceKm: _asDouble(j['distance_km']),
       );
@@ -226,12 +232,16 @@ class StaffMember {
   final String name;
   final String? profileImageUrl;
   final String? description;
+  final String? specialization;
+  final int? experienceYears;
   final bool bookingEnabled;
   const StaffMember({
     required this.id,
     required this.name,
     this.profileImageUrl,
     this.description,
+    this.specialization,
+    this.experienceYears,
     this.bookingEnabled = true,
   });
   factory StaffMember.fromJson(Map<String, dynamic> j) => StaffMember(
@@ -239,6 +249,8 @@ class StaffMember {
         name: _asStr(j['name']) ?? 'Staff',
         profileImageUrl: _asStr(j['profile_image_url']),
         description: _asStr(j['description']),
+        specialization: _asStr(j['specialization']),
+        experienceYears: _asInt(j['experience_years']),
         bookingEnabled: j['booking_enabled'] != false,
       );
 }
@@ -338,6 +350,8 @@ class Booking {
   final bool rescheduleEligible;
   final String? cancellationReason;
   final String? createdAt;
+  final String? previousStartDatetime;
+  final String? previousEndDatetime;
   final List<Map<String, dynamic>> answers;
 
   const Booking({
@@ -367,6 +381,8 @@ class Booking {
     this.rescheduleEligible = false,
     this.cancellationReason,
     this.createdAt,
+    this.previousStartDatetime,
+    this.previousEndDatetime,
     this.answers = const [],
   });
 
@@ -397,6 +413,8 @@ class Booking {
         rescheduleEligible: _asBool(j['reschedule_eligible']),
         cancellationReason: _asStr(j['cancellation_reason']),
         createdAt: _asStr(j['created_at']),
+        previousStartDatetime: _asStr(j['previous_start_datetime']),
+        previousEndDatetime: _asStr(j['previous_end_datetime']),
         answers: (j['answers'] is List)
             ? (j['answers'] as List)
                 .whereType<Map<String, dynamic>>()

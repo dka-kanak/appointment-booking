@@ -229,6 +229,12 @@ class AppointmentBookingService(models.AbstractModel):
                 booking.hold_expires_at) if booking.hold_expires_at else None,
             'create_date': fields.Datetime.to_string(booking.create_date),
             'write_date': fields.Datetime.to_string(booking.write_date),
+            'previous_start_datetime': (
+                fields.Datetime.to_string(booking.previous_start_datetime)
+                if booking.previous_start_datetime else None),
+            'previous_end_datetime': (
+                fields.Datetime.to_string(booking.previous_end_datetime)
+                if booking.previous_end_datetime else None),
         })
         if replayed is not None:
             result['replayed'] = bool(replayed)

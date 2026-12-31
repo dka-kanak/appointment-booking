@@ -242,6 +242,27 @@ class TestPublicReadController(HttpCase):
         # Assign staff to service
         cls.service.staff_ids = [(6, 0, [cls.staff.id])]
 
+        # Task 5.1/5.2: staff fields and business working schedule
+        cls.staff.write({
+            'specialization': 'Hair Stylist',
+            'experience_years': 6,
+        })
+        cls.business_hours_calendar = cls.Calendar.create({
+            'name': 'T5 Business Hours',
+            'company_id': cls.business.company_id.id,
+            'attendance_ids': [
+                (0, 0, {'dayofweek': str(day),
+                        'hour_from': 9.5, 'hour_to': 18.0})
+                for day in range(5)
+            ] + [
+                (0, 0, {'dayofweek': '5',
+                        'hour_from': 10.0, 'hour_to': 14.0}),
+            ],
+        })
+        cls.business.write({
+            'working_schedule_id': cls.business_hours_calendar.id,
+        })
+
     def setUp(self):
         super().setUp()
 
@@ -824,6 +845,134 @@ class TestPublicReadController(HttpCase):
     def test_staff_detail_not_found(self):
         resp = self._get('/api/v1/staff/999999')
         self.assertEqual(resp.status_code, 404)
+
+    # ------------------------------------------------------------------
+    # Task 5 — T5.1 staff fields / T5.2 business hours DTO population
+    # ------------------------------------------------------------------
+
+    def test_staff_detail_populates_specialization_and_experience(self):
+        resp = self._get('/api/v1/staff/%d' % self.staff.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['specialization'], 'Hair Stylist')
+        self.assertEqual(data['experience_years'], 6)
+        expected_keys = {
+            'id', 'name', 'profile_image_url', 'description',
+            'specialization', 'experience_years', 'booking_enabled',
+        }
+        self.assertEqual(set(data.keys()), expected_keys)
+
+    def test_staff_unset_fields_are_explicit_null(self):
+        unset_staff = self.Staff.create({
+            'name': 'Unset Fields Staff',
+            'business_id': self.business.id,
+            'booking_enabled': True,
+            'active': True,
+        })
+        resp = self._get('/api/v1/staff/%d' % unset_staff.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertEqual(data['specialization'], None)
+        self.assertEqual(data['experience_years'], 0)
+
+    def test_service_staff_populates_specialization_and_experience(self):
+        resp = self._get(
+            '/api/v1/services/%d/staff' % self.service.id)
+        self.assertEqual(resp.status_code, 200)
+        items = {item['id']: item for item in resp.json()['data']}
+        self.assertIn(self.staff.id, items)
+        item = items[self.staff.id]
+        self.assertEqual(item['specialization'], 'Hair Stylist')
+        self.assertEqual(item['experience_years'], 6)
+        expected_keys = {
+            'id', 'name', 'profile_image_url', 'description',
+            'specialization', 'experience_years', 'booking_enabled',
+        }
+        self.assertEqual(set(item.keys()), expected_keys)
+
+    def test_business_detail_opening_closing_hours(self):
+        resp = self._get('/api/v1/businesses/%d' % self.business.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        # Earliest hour_from (9.5) -> 09:30; latest hour_to (18.0) -> 18:00
+        # over the five weekdays + the Saturday line (10:00-14:00).
+        self.assertEqual(data['opening_hours'], '09:30')
+        self.assertEqual(data['closing_hours'], '18:00')
+
+    def test_business_hours_null_when_schedule_unset(self):
+        b = self.Business.create({
+            'name': 'No Schedule Business',
+            'manager_user_ids': [(6, 0, [self.manager.id])],
+            'timezone': 'UTC',
+            'booking_enabled': True,
+            'active': True,
+        })
+        resp = self._get('/api/v1/businesses/%d' % b.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertIn('opening_hours', data)
+        self.assertIn('closing_hours', data)
+        self.assertIsNone(data['opening_hours'])
+        self.assertIsNone(data['closing_hours'])
+        # list item does NOT carry the hour keys (detail-only, owner correction)
+        listing = self._get('/api/v1/businesses?search=No%20Schedule')
+        self.assertEqual(listing.status_code, 200)
+        item = [i for i in listing.json()['data'] if i['id'] == b.id][0]
+        self.assertNotIn('opening_hours', item)
+        self.assertNotIn('closing_hours', item)
+
+    def test_business_list_dto_key_set_unchanged(self):
+        """T5.2 correction: the business list item key set is unchanged."""
+        resp = self._get('/api/v1/businesses')
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()['data']
+        self.assertTrue(items)
+        expected = {
+            'id', 'name', 'logo_url', 'cover_image_url', 'category',
+            'city', 'timezone', 'currency',
+        }
+        for item in items:
+            self.assertEqual(set(item.keys()) - {'distance_km'}, expected)
+
+    def test_business_hours_null_for_flexible_schedule(self):
+        flex = self.Calendar.create({
+            'name': 'T5 Flexible Hours',
+            'calendar_type': 'undefined',
+            'company_id': self.business.company_id.id,
+        })
+        b = self.Business.create({
+            'name': 'Flexible Schedule Business',
+            'manager_user_ids': [(6, 0, [self.manager.id])],
+            'timezone': 'UTC',
+            'booking_enabled': True,
+            'active': True,
+            'working_schedule_id': flex.id,
+        })
+        resp = self._get('/api/v1/businesses/%d' % b.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertIsNone(data['opening_hours'])
+        self.assertIsNone(data['closing_hours'])
+
+    def test_business_hours_null_for_variable_schedule(self):
+        variable = self.Calendar.create({
+            'name': 'T5 Variable Hours',
+            'calendar_type': 'variable',
+            'company_id': self.business.company_id.id,
+        })
+        b = self.Business.create({
+            'name': 'Variable Schedule Business',
+            'manager_user_ids': [(6, 0, [self.manager.id])],
+            'timezone': 'UTC',
+            'booking_enabled': True,
+            'active': True,
+            'working_schedule_id': variable.id,
+        })
+        resp = self._get('/api/v1/businesses/%d' % b.id)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()['data']
+        self.assertIsNone(data['opening_hours'])
+        self.assertIsNone(data['closing_hours'])
 
     def test_staff_isolation(self):
         # Staff of business A should not appear under business B

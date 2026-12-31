@@ -1414,6 +1414,21 @@ class TestAppointmentAvailability(TransactionCase):
             '10:00:00' in message.body and '11:00:00' in message.body
             for message in audit_messages))
 
+        # Task 5.5 (Option 2A): the immediately previous slot is recorded
+        # atomically on the same record; same-record rescheduling (D1) and
+        # the chatter audit trail above are unchanged.
+        self.assertEqual(result.previous_start_datetime,
+                         datetime(2026, 12, 16, 10, 0))
+        self.assertEqual(result.previous_end_datetime,
+                         datetime(2026, 12, 16, 10, 30))
+        # A second reschedule records the newly-previous slot.
+        result._reschedule_atomic(
+            self.test_date, '12:00', staff=self.staff_1, now=self.now_utc)
+        self.assertEqual(result.previous_start_datetime,
+                         datetime(2026, 12, 16, 11, 0))
+        self.assertEqual(result.previous_end_datetime,
+                         datetime(2026, 12, 16, 11, 30))
+
     def test_pending_confirmation_can_be_rescheduled(self):
         self._enable_staff_schedule()
         self.business_utc.write({'confirmation_mode': 'manual'})
@@ -1444,11 +1459,18 @@ class TestAppointmentAvailability(TransactionCase):
         self.assertEqual(
             (booking.staff_id.id, booking.appointment_date,
              booking.start_datetime, booking.end_datetime), original)
+        # Failed reschedule leaves the lineage snapshot untouched.
+        self.assertFalse(booking.previous_start_datetime)
+        self.assertFalse(booking.previous_end_datetime)
 
         booking.with_user(self.manager_1)._reschedule_atomic(
             self.test_date, '10:00', staff=self.staff_1, now=self.now_utc)
         self.assertEqual(booking.start_datetime,
                          datetime(2026, 12, 16, 10, 0))
+        self.assertEqual(booking.previous_start_datetime,
+                         datetime(2026, 12, 16, 9, 0))
+        self.assertEqual(booking.previous_end_datetime,
+                         datetime(2026, 12, 16, 9, 30))
 
     def test_terminal_booking_statuses_cannot_be_rescheduled(self):
         self._enable_staff_schedule()

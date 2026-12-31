@@ -28,6 +28,58 @@ from .api_base import (APIError, error_response, generate_request_id,
 from .api_base import log_unexpected_exception
 
 
+def _format_hour(value):
+    """Format a resource attendance hour float as HH:MM."""
+    try:
+        hours = float(value)
+    except (TypeError, ValueError):
+        return None
+    total_minutes = int(round(hours * 60))
+    if total_minutes < 0:
+        return None
+    if total_minutes > 24 * 60:
+        return None
+    return '%02d:%02d' % divmod(total_minutes, 60)
+
+
+def _business_hours(business):
+    """Derive the customer-facing opening/closing display hours (HH:MM).
+
+    The overall daily envelope across the business's ``working_schedule_id``
+    attendance lines: earliest ``hour_from`` is opening, latest ``hour_to``
+    is closing. Breaks (gaps between same-day attendance lines) do not
+    alter the envelope; day-varying schedules are represented by this
+    overall envelope, not a per-day timetable (the per-day timetable is
+    served by ``GET /businesses/{id}/availability``).
+
+    Fail closed to an explicit ``None`` pair when the schedule is unset,
+    flexible/undefined (no attendance lines), or time-variable (variable
+    calendars do not describe a recurring weekly envelope) — matching the
+    availability engine's ``_resolve_calendar`` semantics. These values are
+    exposed in the Business Detail DTO only (owner correction); the Business
+    List DTO key set is unchanged.
+    """
+    calendar = business.working_schedule_id
+    if not calendar:
+        return None, None
+    if calendar.calendar_type != 'fixed':
+        return None, None
+    lines = calendar.attendance_ids
+    if not lines:
+        return None, None
+    openings = [att.hour_from for att in lines
+                if att.hour_from is not None and att.hour_from >= 0]
+    closings = [att.hour_to for att in lines
+                if att.hour_to is not None and att.hour_to > 0]
+    if not openings or not closings:
+        return None, None
+    opening = _format_hour(min(openings))
+    closing = _format_hour(max(closings))
+    if opening is None or closing is None:
+        return None, None
+    return opening, closing
+
+
 def _business_list_item(business, distance_km=None):
     """Return the documented public DTO for a business in list responses.
 
@@ -47,6 +99,8 @@ def _business_list_item(business, distance_km=None):
         'timezone': business.timezone or 'UTC',
         'currency': business.currency_id.name or None,
     }
+    # T5.2: opening_hours/closing_hours are exposed in the Business Detail
+    # DTO only (owner correction) — the list DTO key set stays unchanged.
     if distance_km is not None:
         item['distance_km'] = round(distance_km, 2)
     return item
@@ -59,6 +113,7 @@ def _business_detail(business):
     credentials, record-rule/company internals, and other customers'
     data are never returned.
     """
+    opening_hours, closing_hours = _business_hours(business)
     return {
         'id': business.id,
         'name': business.name,
@@ -76,8 +131,8 @@ def _business_detail(business):
         'state': business.state_id.name or None,
         'country': business.country_id.name or None,
         'google_maps_url': business.google_maps_url or None,
-        'opening_hours': None,
-        'closing_hours': None,
+        'opening_hours': opening_hours,
+        'closing_hours': closing_hours,
         'booking_enabled': bool(business.booking_enabled),
         'advance_booking_limit': business.advance_booking_limit or 0,
         'minimum_booking_notice_minutes': business.minimum_booking_notice or 0,
