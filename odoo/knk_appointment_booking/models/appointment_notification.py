@@ -148,7 +148,12 @@ class AppointmentNotification(models.Model):
         self.env.cr.execute(
             'SELECT pg_advisory_xact_lock(%s)', [lock_key])
 
-        existing = self.search([('event_key', '=', event_key)], limit=1)
+        # T1.9 defect fix: this model intentionally has no ACL rows (only
+        # the internal-token service path may create notifications), so
+        # the dedup pre-check must run elevated. The search is scoped to
+        # the single unique event_key and its result is used only for
+        # dedup within this token-gated method; no records are exposed.
+        existing = self.sudo().search([('event_key', '=', event_key)], limit=1)
         if existing:
             return existing, False
 

@@ -157,7 +157,10 @@ class AppointmentNotificationDelivery(models.Model):
         self.env.cr.execute(
             'SELECT pg_advisory_xact_lock(%s)', [lock_key])
 
-        existing = self.search([
+        # Same T1.9 defect class as appointment.notification: no ACL rows
+        # by design (internal-token creation only), so the dedup pre-check
+        # runs elevated, scoped to the single unique delivery key.
+        existing = self.sudo().search([
             ('notification_id', '=', notification.id),
             ('channel', '=', channel),
         ], limit=1)

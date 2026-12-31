@@ -209,7 +209,13 @@ class AppointmentNotificationDeliveryService(models.AbstractModel):
         active device matching that platform; otherwise fall back to the most
         recently used active device with a supported platform.
         """
-        Device = device_model or self._device_model()
+        # T1.9 defect fix (same class as notification dedup search):
+        # appointment.device has no ACL rows by design (token-encrypted,
+        # internal-service only), so resolution runs elevated. Both
+        # searches stay scoped to the single validated customer, active
+        # devices and supported platforms; the result is used only to
+        # pick a delivery provider/device inside this trusted service.
+        Device = (device_model or self._device_model()).sudo()
         supported = tuple(PLATFORM_PUSH_PROVIDERS)
         if preferred_platform in PLATFORM_PUSH_PROVIDERS:
             device = Device.search([

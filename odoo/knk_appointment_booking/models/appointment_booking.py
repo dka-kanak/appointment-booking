@@ -671,7 +671,19 @@ class AppointmentBooking(models.Model):
         return super().write(vals)
 
     def _write_lifecycle(self, vals, *, token=None):
-        """Write a status transition after lifecycle policy validation."""
+        """Write a status transition after lifecycle policy validation.
+
+        Task 1 design note (T1.1/T1.2): this hook permits only the
+        enumerated (from_status, to_status) pairs of
+        ``appointment.booking.service._TRANSITION_POLICY`` (confirm,
+        reject) plus the pre-existing cancel pairs — never an open
+        status field. Invariants that must survive that extension:
+        payment fields are always rejected; only
+        ``booking_status``/``cancellation_reason``/``hold_expires_at`` may
+        be written; a reason is mandatory for cancel/reject; a hold expiry
+        may only be cleared on cancel; and a draft may never be promoted
+        to a blocking status here (atomic reservation owns that path).
+        """
         if token is not self._LIFECYCLE_WRITE_TOKEN:
             raise AccessError(_(
                 "Lifecycle writes are only available to validated internal "
@@ -687,15 +699,47 @@ class AppointmentBooking(models.Model):
         if set(vals) - allowed:
             raise AccessError(_(
                 "A lifecycle operation cannot change unrelated booking fields."))
-        if vals.get('booking_status') != 'cancelled' \
-                or self.booking_status not in {
-                    'draft', 'pending_confirmation', 'confirmed',
-                    'pending_payment'}:
+        # T1.2: enumerated (from_status, to_status) pairs only — never an
+        # open status field. Mirrors booking_service._TRANSITION_POLICY
+        # (confirm/reject) and _CANCEL_POLICY (cancel). Draft promotion to
+        # a blocking status is deliberately absent here.
+        transitions = {
+            ('pending_confirmation', 'confirmed'): 'confirm',
+            ('pending_confirmation', 'rejected'): 'reject',
+            # T1.3 status-only chain (no reason/hold/payment keys ever):
+            ('confirmed', 'checked_in'): 'status_only',
+            ('checked_in', 'in_progress'): 'status_only',
+            ('in_progress', 'completed'): 'status_only',
+            ('confirmed', 'no_show'): 'status_only',
+            ('draft', 'cancelled'): 'cancel',
+            ('pending_confirmation', 'cancelled'): 'cancel',
+            ('confirmed', 'cancelled'): 'cancel',
+            ('pending_payment', 'cancelled'): 'cancel',
+        }
+        transition = transitions.get(
+            (self.booking_status, vals.get('booking_status')))
+        if transition is None:
             raise AccessError(_(
                 "The lifecycle operation does not allow this status transition."))
-        if not isinstance(vals.get('cancellation_reason'), str) \
-                or not vals['cancellation_reason'].strip():
-            raise ValidationError(_("A cancellation reason is required."))
+        if transition in ('confirm', 'status_only'):
+            if set(vals) != {'booking_status'}:
+                raise AccessError(_(
+                    "This transition may only change booking_status."))
+        elif transition == 'reject':
+            if set(vals) - {'booking_status', 'cancellation_reason'}:
+                raise AccessError(_(
+                    "The reject transition may only change booking_status "
+                    "and cancellation_reason."))
+            if not isinstance(vals.get('cancellation_reason'), str) \
+                    or not vals['cancellation_reason'].strip():
+                raise ValidationError(_("A rejection reason is required."))
+        else:  # cancel
+            if not isinstance(vals.get('cancellation_reason'), str) \
+                    or not vals['cancellation_reason'].strip():
+                raise ValidationError(_("A cancellation reason is required."))
+            if vals.get('hold_expires_at'):
+                raise AccessError(_(
+                    "A lifecycle operation may only clear a pending hold."))
         return super().write(vals)
 
     def _write_mark_as_paid(self, vals, *, token=None):

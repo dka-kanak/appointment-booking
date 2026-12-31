@@ -72,6 +72,49 @@ class AppointmentBookingService(models.AbstractModel):
         'rejected': None,
         'no_show': None,
     }
+    # --- Internal lifecycle matrix (Task 1, T1.1; PRD §4.7/§13, D2) -----
+    # Actor kinds for Odoo-backend lifecycle actions. ``manager_admin`` is a
+    # System Administrator or an assigned manager of the booking's business
+    # (explicit manager_user_ids membership, never a plain search);
+    # ``staff_own`` is the internal user linked to the booking's staff
+    # record (``staff_id.user_id``). Portal/customer actors resolve to None
+    # here: customer lifecycle stays on the token-authenticated API paths.
+    _ACTOR_MANAGER_ADMIN = 'manager_admin'
+    _ACTOR_STAFF_OWN = 'staff_own'
+    _KNOWN_BOOKING_STATUSES = frozenset({
+        'draft', 'pending_confirmation', 'pending_payment', 'confirmed',
+        'checked_in', 'in_progress', 'completed', 'cancelled', 'no_show',
+        'rejected',
+    })
+    # Strict chain for status-only transitions written via the lifecycle
+    # token: action -> {from_status: (allowed_actors, to_status,
+    # reason_required)}. ``cancel``/``reschedule`` are NOT here: they keep
+    # delegating to _CANCEL_POLICY/_RESCHEDULE_POLICY plus the atomic /
+    # staff-locked flows. ``mark_as_paid`` keeps its dedicated locked
+    # transition (booking status unchanged, payment fields only).
+    # ``draft`` deliberately appears nowhere: promoting a draft would newly
+    # block a slot and must go through atomic reservation/rescheduling,
+    # never a plain lifecycle write (see _check_booking_write_invariants).
+    _TRANSITION_POLICY = {
+        'confirm': {
+            'pending_confirmation': ((_ACTOR_MANAGER_ADMIN,), 'confirmed', False),
+        },
+        'reject': {
+            'pending_confirmation': ((_ACTOR_MANAGER_ADMIN,), 'rejected', True),
+        },
+        'check_in': {
+            'confirmed': ((_ACTOR_MANAGER_ADMIN, _ACTOR_STAFF_OWN), 'checked_in', False),
+        },
+        'start': {
+            'checked_in': ((_ACTOR_MANAGER_ADMIN, _ACTOR_STAFF_OWN), 'in_progress', False),
+        },
+        'complete': {
+            'in_progress': ((_ACTOR_MANAGER_ADMIN, _ACTOR_STAFF_OWN), 'completed', False),
+        },
+        'no_show': {
+            'confirmed': ((_ACTOR_MANAGER_ADMIN,), 'no_show', False),
+        },
+    }
     _IDEMPOTENCY_OPERATION = 'booking_create'
     _IDEMPOTENCY_RETENTION_HOURS = 24
 
@@ -572,6 +615,323 @@ class AppointmentBookingService(models.AbstractModel):
             raise BookingServiceError(code, text) from exc
 
     @api.model
+    def _create_booking_internal(self, business, service, customer,
+                                 local_date, start_time, staff=None,
+                                 customer_notes=False, answers=None,
+                                 payment_option=None):
+        """Create a booking as an internal Odoo user (T1.6, Task 2 wizard).
+
+        Reuses the customer creation validation/canonicalisation and the
+        atomic reservation path — no parallel implementation, no customer
+        idempotency claim (internal creation has no client key), and
+        ``booking_source`` is forced to ``'odoo'``. Authorization is
+        enforced as the *caller* before any elevation: the caller must
+        hold write access on the business (assigned Manager or System
+        Administrator via the ACL domains); Staff and Portal users are
+        denied here and never reach the atomic path. The whole creation
+        (booking + answers) runs in one savepoint, so a failure leaves no
+        partial booking. No booking-created notification is fired here
+        (Task 3 boundary); generic ``create()`` remains draft-only.
+        """
+        if getattr(customer, '_name', None) != 'res.partner' \
+                or len(customer) != 1 or not customer.exists():
+            raise BookingServiceError(
+                'VALIDATION_ERROR', _('A valid customer is required.'))
+        # M-2: authorize the actual caller (env.user) first, independent
+        # of the passed recordset's env provenance; the ACL check below
+        # remains as defense in depth for caller-browsed records.
+        if self._business_actor_kind(business) != self._ACTOR_MANAGER_ADMIN:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.'))
+        try:
+            business.check_access('write')
+        except AccessError as exc:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.')) from exc
+        business, service = self._coerce_business_service(business, service)
+        if customer.company_id and customer.company_id != business.company_id:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.'))
+        if staff and (getattr(staff, '_name', None) != 'appointment.staff'
+                      or len(staff) != 1 or not staff.exists()
+                      or staff.with_user(SUPERUSER_ID).business_id != business
+                      or staff.with_user(SUPERUSER_ID).company_id != business.company_id):
+            raise BookingServiceError(
+                'SERVICE_NOT_AVAILABLE',
+                _('The selected staff member is not available.'))
+        canonical, _fingerprint = self._canonical_booking_request(
+            customer, business, service, local_date, start_time, staff,
+            'odoo', customer_notes, answers,
+            payment_option=payment_option)
+        self._validate_creation_payment_option_available(
+            business, service, canonical['payment_option'])
+        try:
+            with self.env.cr.savepoint():
+                booking = self._atomic_booking_model()._reserve_atomic(
+                    business, service, customer, local_date, start_time,
+                    staff=staff, booking_source='odoo',
+                    customer_notes=canonical['customer_notes'],
+                    payment_option=canonical['payment_option'])
+                answer_values = [
+                    {'booking_id': booking.id,
+                     'question_id': item['question_id'],
+                     'answer_value': item['value']}
+                    for item in canonical['answers']
+                ]
+                if answer_values:
+                    self.env['appointment.answer'].with_user(
+                        SUPERUSER_ID).create(answer_values)
+                booking.validate_required_answers()
+                # T1.7 audit: internal creation otherwise leaves only
+                # ORM tracking entries authored by the privileged atomic
+                # env. This note (inside the same savepoint, so it rolls
+                # back with a failed creation) attributes the actor in
+                # both body and author_id (M-1 audit correction).
+                booking.message_post(
+                    body=_("Appointment created by %(user)s.",
+                           user=self.env.user.name),
+                    author_id=self.env.user.partner_id.id,
+                    subtype_xmlid='mail.mt_note')
+                return self._booking_result(booking, replayed=False)
+        except BookingServiceError:
+            raise
+        except AccessError as exc:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.')) from exc
+        except ValidationError as exc:
+            message = str(exc)
+            code = ('SLOT_UNAVAILABLE'
+                    if 'no longer available' in message.lower()
+                    else 'VALIDATION_ERROR')
+            text = (_('The requested slot is no longer available.')
+                    if code == 'SLOT_UNAVAILABLE'
+                    else _('The booking request is invalid.'))
+            raise BookingServiceError(code, text) from exc
+
+    @api.model
+    def _business_actor_kind(self, business, user=None):
+        """``'manager_admin'`` if ``user`` administers ``business``, else None.
+
+        Single authorization predicate shared by lifecycle resolution and
+        the internal create/cancel/reschedule entries (M-2): decided from
+        the *caller's* env.user plus explicit assigned-manager membership
+        (sudo only to read the membership list) — never from the passed
+        recordset's environment provenance.
+        """
+        user = user or self.env.user
+        if not user or not getattr(user, 'exists', None) or not user.exists():
+            return None
+        if user.id == SUPERUSER_ID or user.has_group('base.group_system'):
+            return self._ACTOR_MANAGER_ADMIN
+        if user.share:
+            return None
+        manager_group = self.env.ref(
+            'knk_appointment_booking.group_appointment_manager',
+            raise_if_not_found=False)
+        business = business.sudo()
+        if manager_group and manager_group in user.all_group_ids \
+                and business and user in business.manager_user_ids:
+            return self._ACTOR_MANAGER_ADMIN
+        return None
+
+    @api.model
+    def _resolve_lifecycle_actor(self, booking, user=None):
+        """Resolve the internal lifecycle actor kind for ``booking``.
+
+        Returns ``'manager_admin'``, ``'staff_own'`` or ``None``. Manager
+        determination mirrors ``appointment.booking._is_authorized_to_mark_
+        as_paid`` (explicit assigned-manager membership; a plain search is
+        never used, so manager-of-A/staff-of-B cannot widen rights).
+        ``sudo()`` is used only to read the already-validated booking's
+        business/staff links; it grants no write access by itself. Staff
+        users hold read-only booking ACLs by design and are never given a
+        broad write ACL for lifecycle actions (T1.1 design decision).
+        """
+        if getattr(booking, '_name', None) != 'appointment.booking' \
+                or len(booking) != 1 or not booking.exists():
+            raise BookingServiceError(
+                'BOOKING_NOT_FOUND', _('The booking was not found.'))
+        user = user or self.env.user
+        if not user or not getattr(user, 'exists', None) or not user.exists():
+            return None
+        if self._business_actor_kind(
+                booking.sudo().business_id, user=user) \
+                == self._ACTOR_MANAGER_ADMIN:
+            return self._ACTOR_MANAGER_ADMIN
+        if user.share:
+            return None
+        staff = booking.sudo().staff_id
+        if staff and staff.user_id and staff.user_id.id == user.id:
+            return self._ACTOR_STAFF_OWN
+        return None
+
+    @api.model
+    def _validate_transition(self, booking, action, actor=None):
+        """Validate one internal lifecycle action against the T1.1 matrix.
+
+        Live validator for T1.2/T1.3 transitions (confirm, reject,
+        check-in, start, complete, no-show): classifies the requested
+        action against the current status, enforces per-action actor
+        sets (manager_admin vs staff_own), and returns the resolved
+        target status and reason requirement. It performs no write;
+        transition methods lock the booking row, re-validate under the
+        lock, write via the lifecycle token, post chatter, and only then
+        fire notifications (Task 3 hooks). ``cancel``/``reschedule``/
+        ``mark_as_paid`` return a delegated marker: their existing
+        dedicated flows remain authoritative.
+        """
+        if action not in self._TRANSITION_POLICY \
+                and action not in ('cancel', 'reschedule', 'mark_as_paid'):
+            raise BookingServiceError(
+                'VALIDATION_ERROR', _('Unknown lifecycle action.'))
+        if actor is None:
+            actor = self._resolve_lifecycle_actor(booking)
+        if action in ('cancel', 'reschedule', 'mark_as_paid'):
+            # Internal reschedule/cancel/mark_as_paid are manager_admin
+            # actions (D2a); staff rescheduling stays customer-API-only
+            # via ownership, never through this internal matrix.
+            allowed_actors = (self._ACTOR_MANAGER_ADMIN,)
+            if actor not in allowed_actors:
+                raise BookingServiceError(
+                    'BOOKING_ACCESS_DENIED',
+                    _('The booking request is not authorized.'))
+            return {
+                'action': action,
+                'from_status': booking.booking_status,
+                'to_status': booking.booking_status,
+                'reason_required': action == 'cancel',
+                'actor': actor,
+                'delegated': True,
+            }
+        if booking.booking_status not in self._KNOWN_BOOKING_STATUSES:
+            raise BookingServiceError(
+                'INVALID_BOOKING_STATUS', _('The booking status is invalid.'))
+        spec = self._TRANSITION_POLICY[action].get(booking.booking_status)
+        if spec is None:
+            raise BookingServiceError(
+                'TRANSITION_NOT_ALLOWED',
+                _('This transition is not allowed from the current status.'))
+        allowed_actors, to_status, reason_required = spec
+        if actor not in allowed_actors:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.'))
+        return {
+            'action': action,
+            'from_status': booking.booking_status,
+            'to_status': to_status,
+            'reason_required': reason_required,
+            'actor': actor,
+            'delegated': False,
+        }
+
+    @api.model
+    def _apply_lifecycle_transition(self, booking, action, reason=None):
+        """Apply one internal lifecycle transition (T1.2/T1.3 matrix).
+
+        Server-side authorization (T1.1 matrix) is re-checked under the
+        booking-row lock; the write goes through the token-guarded
+        ``_write_lifecycle`` on a narrowly privileged record (staff hold
+        read-only ACLs, so no broad write ACL is ever needed or granted).
+        Payment fields are untouched — completion never marks paid.
+        Notifications are intentionally NOT fired here (Task 3 hooks).
+        """
+        if action not in self._TRANSITION_POLICY:
+            raise BookingServiceError(
+                'VALIDATION_ERROR', _('Unknown lifecycle action.'))
+        if getattr(booking, '_name', None) != 'appointment.booking' \
+                or len(booking) != 1 or not booking.exists():
+            raise BookingServiceError(
+                'BOOKING_NOT_FOUND', _('The booking was not found.'))
+        if action == 'reject' \
+                and (not isinstance(reason, str) or not reason.strip()):
+            raise BookingServiceError(
+                'REJECTION_REASON_REQUIRED',
+                _('A rejection reason is required.'))
+        actor = self._resolve_lifecycle_actor(booking)
+        if actor is None:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.'))
+        # Validate before locking for a cheap fail-closed denial, then
+        # re-validate under the row lock against authoritative state.
+        # _validate_transition enforces the per-action actor set
+        # (e.g. staff_own may check in/start/complete, never no-show).
+        self._validate_transition(booking, action, actor=actor)
+        privileged = self.env['appointment.booking'].with_user(
+            SUPERUSER_ID).browse(booking.id)
+        privileged._lock_booking_row()
+        privileged.invalidate_recordset()
+        actor = self._resolve_lifecycle_actor(privileged)
+        if actor is None:
+            raise BookingServiceError(
+                'BOOKING_ACCESS_DENIED',
+                _('The booking request is not authorized.'))
+        spec = self._validate_transition(privileged, action, actor=actor)
+        if action == 'reject':
+            values = {
+                'booking_status': spec['to_status'],
+                'cancellation_reason': reason.strip(),
+            }
+            body = _('Appointment rejected by %(user)s. Reason: %(reason)s',
+                     user=self.env.user.name,
+                     reason=reason.strip())
+        else:
+            values = {'booking_status': spec['to_status']}
+            verb = {
+                'confirm': 'confirmed',
+                'check_in': 'checked in',
+                'start': 'started',
+                'complete': 'completed',
+                'no_show': 'marked no-show',
+            }[action]
+            body = _('Appointment %(verb)s by %(user)s.',
+                     verb=verb, user=self.env.user.name)
+        privileged._write_lifecycle(
+            values, token=privileged._LIFECYCLE_WRITE_TOKEN)
+        # M-1: attribute both body text and author_id to the real actor,
+        # not the privileged write env.
+        privileged._track_set_log_author(self.env.user.partner_id)
+        privileged.message_post(body=body,
+                                author_id=self.env.user.partner_id.id,
+                                subtype_xmlid='mail.mt_note')
+        return self._booking_result(privileged)
+
+    @api.model
+    def _confirm_booking(self, booking):
+        """Confirm a ``pending_confirmation`` booking (manager/admin only)."""
+        return self._apply_lifecycle_transition(booking, 'confirm')
+
+    @api.model
+    def _reject_booking(self, booking, reason):
+        """Reject a ``pending_confirmation`` booking, reason mandatory."""
+        return self._apply_lifecycle_transition(booking, 'reject', reason=reason)
+
+    @api.model
+    def _check_in_booking(self, booking):
+        """Check in a ``confirmed`` booking (manager/admin or own staff)."""
+        return self._apply_lifecycle_transition(booking, 'check_in')
+
+    @api.model
+    def _start_booking(self, booking):
+        """Start service on a ``checked_in`` booking (manager/admin/staff)."""
+        return self._apply_lifecycle_transition(booking, 'start')
+
+    @api.model
+    def _complete_booking(self, booking):
+        """Complete an ``in_progress`` booking; payment_status untouched."""
+        return self._apply_lifecycle_transition(booking, 'complete')
+
+    @api.model
+    def _mark_no_show_booking(self, booking):
+        """Mark a ``confirmed`` booking no-show (manager/admin only)."""
+        return self._apply_lifecycle_transition(booking, 'no_show')
+
+    @api.model
     def _validate_reschedule_status(self, booking, actor_kind):
         if booking.booking_status not in self._RESCHEDULE_POLICY:
             raise BookingServiceError(
@@ -593,6 +953,11 @@ class AppointmentBookingService(models.AbstractModel):
                     or len(booking) != 1 or not booking.exists():
                 raise BookingServiceError(
                     'BOOKING_NOT_FOUND', _('The booking was not found.'))
+            if self._business_actor_kind(
+                    booking.sudo().business_id) != self._ACTOR_MANAGER_ADMIN:
+                raise BookingServiceError(
+                    'BOOKING_ACCESS_DENIED',
+                    _('The booking request is not authorized.'))
             try:
                 booking.check_access('write')
             except AccessError as exc:
@@ -627,6 +992,31 @@ class AppointmentBookingService(models.AbstractModel):
                 'VALIDATION_ERROR', _('The reschedule request is invalid.')) from exc
 
     @api.model
+    def _reschedule_booking_internal(self, booking, local_date, start_time,
+                                     staff=None):
+        """Reschedule as an internal Odoo user (T1.5 entry point, Task 2 wizard).
+
+        Thin delegate to the existing validated ``_reschedule_booking``
+        flow with ``actor_kind='internal'`` — no duplicated logic.
+        Authorization is the booking write ACL as the caller (assigned
+        Manager/Admin only, business-scoped; Staff hold read-only ACLs
+        and are denied). Slot revalidation, staff locking and atomicity
+        remain in ``_reschedule_atomic``; a failed attempt leaves the
+        original booking unchanged. Customer rescheduling is unchanged.
+        """
+        result = self._reschedule_booking(
+            None, booking, local_date, start_time, staff=staff,
+            actor_kind='internal')
+        # T1.7 audit: the atomic move posts old->new times but is authored
+        # by the privileged atomic env; attribute the internal actor.
+        # Posted only after the delegate succeeds (same transaction).
+        self.env['appointment.booking'].browse(booking.id).message_post(
+            body=_("Appointment rescheduled by %(user)s.",
+                   user=self.env.user.name),
+            subtype_xmlid='mail.mt_note')
+        return result
+
+    @api.model
     def _validate_cancel_status(self, booking, actor_kind):
         if booking.booking_status not in self._CANCEL_POLICY:
             raise BookingServiceError(
@@ -647,6 +1037,11 @@ class AppointmentBookingService(models.AbstractModel):
                     or len(booking) != 1 or not booking.exists():
                 raise BookingServiceError(
                     'BOOKING_NOT_FOUND', _('The booking was not found.'))
+            if self._business_actor_kind(
+                    booking.sudo().business_id) != self._ACTOR_MANAGER_ADMIN:
+                raise BookingServiceError(
+                    'BOOKING_ACCESS_DENIED',
+                    _('The booking request is not authorized.'))
             try:
                 booking.check_access('write')
             except AccessError as exc:
@@ -686,11 +1081,37 @@ class AppointmentBookingService(models.AbstractModel):
             values['hold_expires_at'] = False
         privileged._write_lifecycle(
             values, token=privileged._LIFECYCLE_WRITE_TOKEN)
+        # T1.7/M-1: attribute cancellation to the actor in both body and
+        # author_id (the privileged write would otherwise author the note
+        # as the superuser). Customer-path text is unchanged.
+        if actor_kind == 'internal':
+            cancel_body = _(
+                'Appointment cancelled by %(user)s. Reason: %(reason)s',
+                user=self.env.user.name, reason=reason.strip())
+        else:
+            cancel_body = _(
+                'Appointment cancelled. Reason: %(reason)s',
+                reason=reason.strip())
+        privileged._track_set_log_author(self.env.user.partner_id)
         privileged.message_post(
-            body=_('Appointment cancelled. Reason: %(reason)s', reason=reason.strip()),
+            body=cancel_body,
+            author_id=self.env.user.partner_id.id,
             subtype_xmlid='mail.mt_note')
         # Create booking-cancelled notification within the same transaction.
         self.env['appointment.notification.delivery.service'].notify_booking_cancelled(
             privileged,
             now=fields.Datetime.to_datetime(fields.Datetime.now()))
         return self._booking_result(privileged)
+
+    @api.model
+    def _cancel_booking_internal(self, booking, reason):
+        """Cancel as an internal Odoo user (T1.4 entry point, Task 2 UI).
+
+        Thin delegate to the existing validated ``_cancel_booking`` flow
+        with ``actor_kind='internal'`` — no duplicated logic. Authorization
+        is the booking write ACL as the caller (assigned Manager/Admin
+        only; Staff hold read-only ACLs and are denied), business-scoped
+        by the ACL domain. Customer cancellation is unchanged.
+        """
+        return self._cancel_booking(
+            None, booking, reason, actor_kind='internal')
