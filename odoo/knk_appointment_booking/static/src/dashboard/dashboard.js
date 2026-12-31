@@ -1,4 +1,6 @@
 import { Component, computed, onWillStart, proxy, useProps } from "@odoo/owl";
+import { ConfirmationDialog } from "@web/core/confirmation_dialog/confirmation_dialog";
+import { _t } from "@web/core/l10n/translation";
 import { registry } from "@web/core/registry";
 import { useService } from "@web/core/utils/hooks";
 import { KeepLast } from "@web/core/utils/concurrency";
@@ -58,6 +60,7 @@ export class AppointmentDashboard extends Component {
     setup() {
         this.orm = useService("orm");
         this.action = useService("action");
+        this.dialog = useService("dialog");
         this.notification = useService("notification");
         this.keepLast = new KeepLast();
         this.state = proxy({
@@ -272,6 +275,98 @@ export class AppointmentDashboard extends Component {
             views: [[false, "form"]],
             target: "current",
         });
+    }
+
+    async _executeRowObjectAction(bookingId, methodName, successMessage) {
+        try {
+            await this.orm.call("appointment.booking", methodName, [[bookingId]]);
+            this.notification.add(successMessage, { type: "success" });
+            await this.loadDashboard();
+        } catch (error) {
+            this.notification.add(
+                error.data?.message || error.message || _t("Action could not be completed."),
+                { type: "danger" }
+            );
+            await this.loadDashboard();
+        }
+    }
+
+    async _openRowWizardAction(bookingId, methodName) {
+        try {
+            const action = await this.orm.call("appointment.booking", methodName, [[bookingId]]);
+            if (action) {
+                await this.action.doAction(action, {
+                    onClose: () => this.loadDashboard(),
+                });
+            }
+        } catch (error) {
+            this.notification.add(
+                error.data?.message || error.message || _t("Action could not be opened."),
+                { type: "danger" }
+            );
+            await this.loadDashboard();
+        }
+    }
+
+    runRowAction(actionName, row) {
+        if (!row || !row.id || !actionName) {
+            return;
+        }
+        const actions = row.actions || {};
+        if (actionName === "view") {
+            return this.openBooking(row.id);
+        }
+        if (actionName === "confirm" && actions.can_confirm) {
+            return this._executeRowObjectAction(
+                row.id,
+                "action_confirm_booking",
+                _t("Appointment confirmed.")
+            );
+        }
+        if (actionName === "reject" && actions.can_reject) {
+            return this._openRowWizardAction(row.id, "action_open_reject_wizard");
+        }
+        if (actionName === "check_in" && actions.can_check_in) {
+            return this._executeRowObjectAction(
+                row.id,
+                "action_check_in_booking",
+                _t("Appointment checked in.")
+            );
+        }
+        if (actionName === "start" && actions.can_start) {
+            return this._executeRowObjectAction(
+                row.id,
+                "action_start_booking",
+                _t("Appointment started.")
+            );
+        }
+        if (actionName === "complete" && actions.can_complete) {
+            return this._executeRowObjectAction(
+                row.id,
+                "action_complete_booking",
+                _t("Appointment marked as completed.")
+            );
+        }
+        if (actionName === "reschedule" && actions.can_reschedule) {
+            return this._openRowWizardAction(row.id, "action_open_reschedule_wizard");
+        }
+        if (actionName === "cancel" && actions.can_cancel) {
+            return this._openRowWizardAction(row.id, "action_open_cancel_wizard");
+        }
+        if (actionName === "mark_paid" && actions.can_mark_paid) {
+            this.dialog.add(ConfirmationDialog, {
+                title: _t("Mark as Paid"),
+                body: _t("Have you received the payment?"),
+                confirmLabel: _t("Mark as Paid"),
+                confirm: () =>
+                    this._executeRowObjectAction(
+                        row.id,
+                        "action_mark_as_paid",
+                        _t("Payment confirmed as received.")
+                    ),
+                cancel: () => {},
+            });
+        }
     }
 
     formatBookingDateTime(value) {

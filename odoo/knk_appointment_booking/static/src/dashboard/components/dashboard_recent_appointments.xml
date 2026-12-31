@@ -12,12 +12,14 @@
                         <tr>
                             <th scope="col">Booking</th>
                             <th scope="col">Customer</th>
+                            <th scope="col">Phone</th>
                             <th scope="col">Service</th>
                             <th scope="col">Staff</th>
                             <th scope="col">Date / Time</th>
                             <th scope="col">Status</th>
                             <th scope="col">Payment</th>
                             <th scope="col" class="text-end">Amount</th>
+                            <th scope="col" class="text-end">Actions</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -30,6 +32,7 @@
                                     </button>
                                 </td>
                                 <td t-esc="row.customer_name or '—'"/>
+                                <td class="text-nowrap" t-esc="row.customer_phone or '—'"/>
                                 <td t-esc="row.service_name or '—'"/>
                                 <td t-esc="row.staff_name or '—'"/>
                                 <td class="text-nowrap">
@@ -49,6 +52,63 @@
                                     <small class="text-muted d-block" t-esc="this.paymentOptionLabel(row.payment_option)"/>
                                 </td>
                                 <td class="text-end text-nowrap o_dashboard_amount" t-esc="row.formatted_amount"/>
+                                <td class="text-end">
+                                    <div class="d-inline-flex flex-wrap justify-content-end gap-1 o_dashboard_row_actions">
+                                        <button type="button" class="btn btn-outline-secondary btn-sm"
+                                                title="View appointment"
+                                                t-on-click.stop="() => this.triggerAction('view', row)">
+                                            View
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_confirm"
+                                                type="button" class="btn btn-success btn-sm"
+                                                title="Confirm appointment"
+                                                t-on-click.stop="() => this.triggerAction('confirm', row)">
+                                            Confirm
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_reject"
+                                                type="button" class="btn btn-outline-danger btn-sm"
+                                                title="Reject appointment"
+                                                t-on-click.stop="() => this.triggerAction('reject', row)">
+                                            Reject
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_check_in"
+                                                type="button" class="btn btn-primary btn-sm"
+                                                title="Check in appointment"
+                                                t-on-click.stop="() => this.triggerAction('check_in', row)">
+                                            Check In
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_start"
+                                                type="button" class="btn btn-primary btn-sm"
+                                                title="Start service"
+                                                t-on-click.stop="() => this.triggerAction('start', row)">
+                                            Start
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_complete"
+                                                type="button" class="btn btn-info btn-sm"
+                                                title="Mark as completed"
+                                                t-on-click.stop="() => this.triggerAction('complete', row)">
+                                            Complete
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_reschedule"
+                                                type="button" class="btn btn-outline-primary btn-sm"
+                                                title="Reschedule appointment"
+                                                t-on-click.stop="() => this.triggerAction('reschedule', row)">
+                                            Reschedule
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_cancel"
+                                                type="button" class="btn btn-outline-danger btn-sm"
+                                                title="Cancel appointment"
+                                                t-on-click.stop="() => this.triggerAction('cancel', row)">
+                                            Cancel
+                                        </button>
+                                        <button t-if="this.rowActions(row).can_mark_paid"
+                                                type="button" class="btn btn-success btn-sm"
+                                                title="Mark as paid"
+                                                t-on-click.stop="() => this.triggerAction('mark_paid', row)">
+                                            Mark as Paid
+                                        </button>
+                                    </div>
+                                </td>
                             </tr>
                         </t>
                     </tbody>

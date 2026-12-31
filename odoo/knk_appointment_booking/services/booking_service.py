@@ -807,6 +807,18 @@ class AppointmentBookingService(models.AbstractModel):
                 'actor': actor,
                 'delegated': True,
             }
+        # Actor authorization is enforced before state validity so that an
+        # unauthorized actor gets BOOKING_ACCESS_DENIED (mapped to AccessError
+        # by _run_lifecycle_service_action) rather than TRANSITION_NOT_ALLOWED
+        # (mapped to ValidationError).
+        if action in self._TRANSITION_POLICY:
+            allowed_for_action = set()
+            for spec in self._TRANSITION_POLICY[action].values():
+                allowed_for_action.update(spec[0])
+            if actor not in allowed_for_action:
+                raise BookingServiceError(
+                    'BOOKING_ACCESS_DENIED',
+                    _('The booking request is not authorized.'))
         if booking.booking_status not in self._KNOWN_BOOKING_STATUSES:
             raise BookingServiceError(
                 'INVALID_BOOKING_STATUS', _('The booking status is invalid.'))

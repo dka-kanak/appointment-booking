@@ -35,3 +35,7 @@ access_staff_utilization_report_manager,Staff Utilization Report Manager,appoint
 access_staff_utilization_report_admin,Staff Utilization Report Administrator,appointment.staff_utilization_report,base.group_system,crud,
 access_staff_utilization_report_line_manager,Staff Utilization Report Line Manager,appointment.staff_utilization_report.line,group_appointment_manager,cru,
 access_staff_utilization_report_line_admin,Staff Utilization Report Line Administrator,appointment.staff_utilization_report.line,base.group_system,crud,
+access_appointment_reason_wizard_manager,Appointment Reason Wizard Manager,appointment.reason.wizard,group_appointment_manager,cru,"[('create_uid', '=', user.id)]"
+access_appointment_reason_wizard_admin,Appointment Reason Wizard Administrator,appointment.reason.wizard,base.group_system,crud,
+access_appointment_reschedule_wizard_manager,Appointment Reschedule Wizard Manager,appointment.reschedule.wizard,group_appointment_manager,cru,"[('create_uid', '=', user.id)]"
+access_appointment_reschedule_wizard_admin,Appointment Reschedule Wizard Administrator,appointment.reschedule.wizard,base.group_system,crud,

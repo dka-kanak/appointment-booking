@@ -1,9 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <odoo>
 
-    <!-- Appointment booking views (Step 9B — data foundation only).
-         No lifecycle buttons, availability calendar, API or payment
-         actions are exposed in this stage. -->
+    <!-- Appointment booking views (Task 2 lifecycle UI wired to Task 1
+         backend booking services; calendar remains read-only). -->
 
     <record id="appointment_booking_list" model="ir.ui.view">
         <field name="name">appointment.booking.list</field>
@@ -22,6 +21,7 @@
                 <field name="service_id"/>
                 <field name="staff_id"/>
                 <field name="customer_id"/>
+                <field name="customer_phone" string="Phone" optional="show"/>
                 <field name="booking_status"/>
                 <field name="payment_status" optional="show"/>
                 <field name="booking_source" optional="hide"/>
@@ -37,13 +37,50 @@
         <field name="arch" type="xml">
             <form string="Appointment">
                 <header>
+                    <button name="action_confirm_booking" type="object"
+                            string="Confirm" class="btn-primary"
+                            groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+                            invisible="not can_manage_lifecycle or booking_status != 'pending_confirmation'"/>
+                    <button name="action_open_reject_wizard" type="object"
+                            string="Reject" class="btn-secondary"
+                            groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+                            invisible="not can_manage_lifecycle or booking_status != 'pending_confirmation'"/>
+                    <button name="action_check_in_booking" type="object"
+                            string="Check In" class="btn-primary"
+                            groups="knk_appointment_booking.group_appointment_user,base.group_system"
+                            invisible="not can_operate_booking or booking_status != 'confirmed'"/>
+                    <button name="action_start_booking" type="object"
+                            string="Start Service" class="btn-primary"
+                            groups="knk_appointment_booking.group_appointment_user,base.group_system"
+                            invisible="not can_operate_booking or booking_status != 'checked_in'"/>
+                    <button name="action_complete_booking" type="object"
+                            string="Complete" class="btn-primary"
+                            groups="knk_appointment_booking.group_appointment_user,base.group_system"
+                            invisible="not can_operate_booking or booking_status != 'in_progress'"/>
+                    <button name="action_open_reschedule_wizard" type="object"
+                            string="Reschedule" class="btn-secondary"
+                            groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+                            invisible="not can_manage_lifecycle or booking_status not in ('draft', 'pending_confirmation', 'confirmed')"/>
+                    <button name="action_mark_no_show_booking" type="object"
+                            string="No Show" class="btn-secondary"
+                            confirm="Mark this appointment as No Show?"
+                            groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+                            invisible="not can_manage_lifecycle or booking_status != 'confirmed'"/>
+                    <button name="action_open_cancel_wizard" type="object"
+                            string="Cancel" class="btn-secondary"
+                            groups="knk_appointment_booking.group_appointment_manager,base.group_system"
+                            invisible="not can_manage_lifecycle or booking_status not in ('draft', 'pending_confirmation', 'confirmed', 'pending_payment')"/>
                     <button name="action_mark_as_paid" type="object"
                             string="Mark as Paid" class="btn-primary"
                             confirm="Have you received the payment?"
                             groups="knk_appointment_booking.group_appointment_manager,base.group_system"
-                            invisible="booking_status != 'completed' or payment_option != 'pay_at_business' or payment_status != 'unpaid'"/>
+                            invisible="not can_manage_lifecycle or booking_status != 'completed' or payment_option != 'pay_at_business' or payment_status != 'unpaid'"/>
+                    <field name="booking_status" widget="statusbar"
+                           statusbar_visible="draft,pending_confirmation,confirmed,checked_in,in_progress,completed"/>
                 </header>
                 <sheet>
+                    <field name="can_manage_lifecycle" invisible="1"/>
+                    <field name="can_operate_booking" invisible="1"/>
                     <div class="oe_title">
                         <h1>
                             <field name="name" readonly="1"/>
@@ -57,6 +94,7 @@
                             <field name="staff_id"
                                    domain="[('business_id', '=', business_id)]"/>
                             <field name="customer_id"/>
+                            <field name="customer_phone" string="Customer Phone" readonly="1"/>
                         </group>
                         <group string="Status">
                             <field name="booking_status"/>
@@ -94,7 +132,7 @@
                             <group>
                                 <field name="customer_notes"/>
                                 <field name="internal_notes"/>
-                                <field name="cancellation_reason"/>
+                                <field name="cancellation_reason" readonly="1"/>
                             </group>
                         </page>
                         <page string="Question Answers">
@@ -114,7 +152,6 @@
                                 <group string="Staff and Customer">
                                     <field name="staff_name" readonly="1"/>
                                     <field name="customer_name" readonly="1"/>
-                                    <field name="customer_phone" readonly="1"/>
                                     <field name="customer_email" readonly="1"/>
                                 </group>
                             </group>

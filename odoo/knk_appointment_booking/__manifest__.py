@@ -34,6 +34,7 @@ notifications and payments follow in later steps.
         "views/staff_views.xml",
         "views/question_views.xml",
         "views/booking_views.xml",
+        "views/wizard_views.xml",
         "views/calendar_views.xml",
         "views/dashboard_views.xml",
         "views/report_views.xml",

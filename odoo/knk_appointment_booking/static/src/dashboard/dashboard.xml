@@ -217,7 +217,8 @@
                     </div>
 
                     <div class="o_dashboard_section_title mt-4">
-                        <h2>Appointments</h2>
+                        <h2 t-if="this.state.selectedRange === 'today'">Today's Appointments</h2>
+                        <h2 t-else="">Appointments</h2>
                         <div class="o_dashboard_section_actions">
                             <span t-if="this.data.recent_appointments and this.data.recent_appointments.length >= this.data.recent_limit"
                                   class="o_dashboard_section_caption me-2">
@@ -242,6 +243,7 @@
                     </div>
                     <DashboardRecentAppointments t-if="!this.showEmpty()" rows="this.data.recent_appointments || []"
                                                   onOpen.bind="this.openBooking"
+                                                  onAction.bind="this.runRowAction"
                                                   formatDate="this.formatBookingDate"
                                                   formatDateTime="this.formatBookingDateTime"
                                                   onViewAll.bind="this.openAppointments"/>

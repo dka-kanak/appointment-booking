@@ -5,6 +5,7 @@ export class DashboardRecentAppointments extends Component {
     props = useProps({
         rows: t.array(),
         onOpen: t.function(),
+        onAction: t.function().optional(() => {}),
         formatDate: t.function(),
         formatDateTime: t.function(),
         onViewAll: t.function(),
@@ -81,6 +82,16 @@ export class DashboardRecentAppointments extends Component {
     openRow(row) {
         if (this.props.onOpen && row.id) {
             this.props.onOpen(row.id);
+        }
+    }
+
+    rowActions(row) {
+        return row?.actions || {};
+    }
+
+    triggerAction(actionName, row) {
+        if (this.props.onAction && row && row.id) {
+            this.props.onAction(actionName, row);
         }
     }
 }

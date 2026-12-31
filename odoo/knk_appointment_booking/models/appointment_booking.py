@@ -106,6 +106,7 @@ class AppointmentBooking(models.Model):
         'appointment_date', 'booking_status', 'payment_status',
         'payment_option', 'paid_confirmed_by_id', 'paid_confirmed_at',
         'buffer_before_snapshot', 'buffer_after_snapshot',
+        'cancellation_reason',
     })
     _SCHEDULING_WRITE_FIELDS = frozenset({
         'business_id', 'service_id', 'staff_id', 'appointment_date',
@@ -261,7 +262,18 @@ class AppointmentBooking(models.Model):
         help="Customer instructions (PRD §4.7).")
     internal_notes = fields.Text(
         help="Staff/admin notes. Internal only; never exposed to customers.")
-    cancellation_reason = fields.Char(help="Reason of a cancellation (PRD §7.1).")
+    cancellation_reason = fields.Char(
+        string='Cancellation / Rejection Reason', readonly=True,
+        help="Reason of a cancellation or rejection (PRD §4.7, §7.1).")
+    can_manage_lifecycle = fields.Boolean(
+        compute='_compute_ui_action_flags',
+        help="UI visibility helper for Manager/Admin lifecycle actions. "
+             "Server-side authorization remains authoritative.")
+    can_operate_booking = fields.Boolean(
+        compute='_compute_ui_action_flags',
+        help="UI visibility helper for operational lifecycle actions "
+             "(check-in, start, complete). Server-side authorization "
+             "remains authoritative.")
 
     # --- Deferred-stage support fields --------------------------------
     reminder_state = fields.Char(
@@ -958,6 +970,107 @@ class AppointmentBooking(models.Model):
         self.ensure_one()
         self._mark_as_paid()
         return True
+
+    # --- UI lifecycle button entry points (Task 2, T2.1–T2.3) ---------
+    def _compute_ui_action_flags(self):
+        BookingService = self.env['appointment.booking.service']
+        for booking in self:
+            if not booking.id or not isinstance(booking.id, int):
+                booking.can_manage_lifecycle = False
+                booking.can_operate_booking = False
+                continue
+            actor = BookingService._resolve_lifecycle_actor(booking)
+            booking.can_manage_lifecycle = (
+                actor == BookingService._ACTOR_MANAGER_ADMIN)
+            booking.can_operate_booking = actor in (
+                BookingService._ACTOR_MANAGER_ADMIN,
+                BookingService._ACTOR_STAFF_OWN)
+
+    def _run_lifecycle_service_action(self, method_name):
+        """Invoke a private Task 1 lifecycle service method and map errors."""
+        self.ensure_one()
+        BookingService = self.env['appointment.booking.service']
+        service_method = getattr(BookingService, method_name)
+        from ..services.booking_service import BookingServiceError
+        try:
+            service_method(self)
+        except BookingServiceError as exc:
+            if exc.code in ('BOOKING_ACCESS_DENIED', 'BOOKING_NOT_FOUND'):
+                raise AccessError(exc.message) from exc
+            raise ValidationError(exc.message) from exc
+        return True
+
+    def action_confirm_booking(self):
+        """Confirm a pending_confirmation booking (Manager/Admin only)."""
+        return self._run_lifecycle_service_action('_confirm_booking')
+
+    def action_check_in_booking(self):
+        """Check in a confirmed booking (Manager/Admin or assigned Staff)."""
+        return self._run_lifecycle_service_action('_check_in_booking')
+
+    def action_start_booking(self):
+        """Start service on a checked_in booking (Manager/Admin/Staff)."""
+        return self._run_lifecycle_service_action('_start_booking')
+
+    def action_complete_booking(self):
+        """Complete an in_progress booking; payment_status untouched."""
+        return self._run_lifecycle_service_action('_complete_booking')
+
+    def action_mark_no_show_booking(self):
+        """Mark a confirmed booking as no-show (Manager/Admin only)."""
+        return self._run_lifecycle_service_action('_mark_no_show_booking')
+
+    def _open_reason_wizard(self, action_type, title):
+        """Open the mandatory reason dialog for reject or cancel."""
+        self.ensure_one()
+        self.env['appointment.reason.wizard']._check_wizard_allowed(
+            self, action_type)
+        view = self.env.ref(
+            'knk_appointment_booking.appointment_reason_wizard_form')
+        return {
+            'type': 'ir.actions.act_window',
+            'name': title,
+            'res_model': 'appointment.reason.wizard',
+            'view_mode': 'form',
+            'view_id': view.id,
+            'views': [(view.id, 'form')],
+            'target': 'new',
+            'context': {
+                'default_booking_id': self.id,
+                'default_action_type': action_type,
+            },
+        }
+
+    def action_open_reject_wizard(self):
+        """Open rejection reason wizard (Manager/Admin only)."""
+        return self._open_reason_wizard('reject', _('Reject Appointment'))
+
+    def action_open_cancel_wizard(self):
+        """Open cancellation reason wizard (Manager/Admin only)."""
+        return self._open_reason_wizard('cancel', _('Cancel Appointment'))
+
+    def action_open_reschedule_wizard(self):
+        """Open atomic reschedule wizard (Manager/Admin only)."""
+        self.ensure_one()
+        self.env['appointment.reschedule.wizard']._check_wizard_allowed(self)
+        view = self.env.ref(
+            'knk_appointment_booking.appointment_reschedule_wizard_form')
+        return {
+            'type': 'ir.actions.act_window',
+            'name': _('Reschedule Appointment'),
+            'res_model': 'appointment.reschedule.wizard',
+            'view_mode': 'form',
+            'view_id': view.id,
+            'views': [(view.id, 'form')],
+            'target': 'new',
+            'context': {
+                'default_booking_id': self.id,
+                'default_new_date': (
+                    fields.Date.to_string(self.appointment_date)
+                    if self.appointment_date else False),
+                'default_staff_id': self.staff_id.id if self.staff_id else False,
+            },
+        }
 
     @api.model
     def _reserve_atomic(self, business, service, customer, local_date,

@@ -153,9 +153,15 @@ class AppointmentDashboard(models.TransientModel):
         return buckets if buckets or not fallback_empty else []
 
     def _accessible_businesses_domain(self):
-        # Calling the model's search as current user is the authoritative
-        # business ACL/record-rule gate. Never use sudo() here.
-        return self.env['appointment.business'].search([])
+        # Only businesses where the current user is an assigned manager are
+        # returned. A manager of A who is merely staff of B must not see B's
+        # bookings on the Dashboard. Record rules apply; no sudo() here.
+        BookingService = self.env['appointment.booking.service']
+        businesses = self.env['appointment.business'].search([])
+        return businesses.filtered(
+            lambda b: BookingService._business_actor_kind(b)
+            == BookingService._ACTOR_MANAGER_ADMIN
+        )
 
     @api.model
     def get_dashboard_data(self, filters=None):
@@ -344,25 +350,70 @@ class AppointmentDashboard(models.TransientModel):
         ]
 
         # Bounded recent/today appointment rows. Safe snapshot fields only.
+        # Today's list is ordered chronologically by start time; broader
+        # ranges keep latest-first ordering.
         recent_domain = booking_range_domain
+        recent_order = (
+            'start_datetime asc, id asc'
+            if range_key == 'today'
+            else 'appointment_date desc, start_datetime desc, id desc'
+        )
         recent_bookings = Booking.search(
             recent_domain,
-            order='appointment_date desc, start_datetime desc, id desc',
+            order=recent_order,
             limit=50,
         )
+        BookingService = self.env['appointment.booking.service']
+        can_manage_by_business = {
+            business.id: (
+                BookingService._business_actor_kind(business)
+                == BookingService._ACTOR_MANAGER_ADMIN
+            )
+            for business in scoped_businesses
+        }
         recent = []
         for booking in recent_bookings:
             currency = booking.currency_id
+            can_manage = can_manage_by_business.get(
+                booking.business_id.id, False)
+            status = booking.booking_status
+            actions = {
+                'can_view': True,
+                'can_confirm': (
+                    can_manage and status == 'pending_confirmation'
+                ),
+                'can_reject': (
+                    can_manage and status == 'pending_confirmation'
+                ),
+                'can_check_in': can_manage and status == 'confirmed',
+                'can_start': can_manage and status == 'checked_in',
+                'can_complete': can_manage and status == 'in_progress',
+                'can_reschedule': (
+                    can_manage and status in booking._RESCHEDULABLE_STATUSES
+                ),
+                'can_cancel': (
+                    can_manage and status in (
+                        'draft', 'pending_confirmation', 'confirmed',
+                        'pending_payment')
+                ),
+                'can_mark_paid': (
+                    can_manage
+                    and status == 'completed'
+                    and booking.payment_option == 'pay_at_business'
+                    and booking.payment_status == 'unpaid'
+                ),
+            }
             recent.append({
                 'id': booking.id,
                 'name': booking.name,
                 'customer_name': booking.customer_name or '',
+                'customer_phone': booking.customer_phone or '',
                 'service_name': booking.service_name or '',
                 'staff_name': booking.staff_name or '',
                 'appointment_date': fields.Date.to_string(booking.appointment_date),
                 'start_datetime': fields.Datetime.to_string(booking.start_datetime),
                 'end_datetime': fields.Datetime.to_string(booking.end_datetime),
-                'booking_status': booking.booking_status,
+                'booking_status': status,
                 'payment_status': booking.payment_status,
                 'payment_option': booking.payment_option or '',
                 'currency_name': currency.name if currency else '',
@@ -373,6 +424,7 @@ class AppointmentDashboard(models.TransientModel):
                 ),
                 'business_id': booking.business_id.id,
                 'business_name': booking.business_id.display_name,
+                'actions': actions,
             })
 
         business_options = [{
