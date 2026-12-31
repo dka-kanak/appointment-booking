@@ -33,3 +33,5 @@ from . import test_cancellation_rate_report
 from . import test_staff_utilization_report
 
 from . import test_api_nearby_location
+from . import test_api_error_contract
+from . import test_api_image_controller

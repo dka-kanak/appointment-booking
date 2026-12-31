@@ -115,6 +115,11 @@ class TestCustomerImageController(HttpCase):
             'business_id': cls.business.id, 'active': True,
             'image': PNG_1X1_B64,
         })
+        # The public services list only returns services with a category
+        # owned by the same business (service_controller eligibility);
+        # attach the active fixture services to the category above.
+        cls.service.category_id = cls.category.id
+        cls.large_service.category_id = cls.category.id
         cls.inactive_category = cls.Category.create({
             'name': 'Img Inactive Cat', 'sequence': 20,
             'business_id': cls.business.id, 'active': False,
@@ -209,21 +214,34 @@ class TestCustomerImageController(HttpCase):
         resp = self._get('/api/v1/images/business-logo/%d' % self.business.id,
                          token='not-a-real-token')
         self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
 
     def test_expired_access_token_rejected(self):
+        # T6.2/T6.4: genuine-but-expired token -> exact TOKEN_EXPIRED.
         past = self.T0 - timedelta(hours=2)
         token = self._access_token(now=past)
         resp = self._get('/api/v1/images/business-logo/%d' % self.business.id,
                          token=token)
         self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'TOKEN_EXPIRED')
 
     def test_revoked_session_rejected(self):
         session, _key, access = self.SessionService.create_session(
             self.customer, now=self.T0, token=self.TOKEN)
-        self.SessionService.revoke_session(session, 'test', token=self.TOKEN)
+        self.SessionService.revoke_session(session, 'logout', token=self.TOKEN)
         resp = self._get('/api/v1/images/business-logo/%d' % self.business.id,
                          token=access)
         self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
+
+    def test_session_expired_token_rejected_as_unauthenticated(self):
+        # T6.4: 31-day-idle session expiry is not access-token expiry.
+        past = self.T0 - timedelta(days=31)
+        token = self._access_token(now=past)
+        resp = self._get('/api/v1/images/business-logo/%d' % self.business.id,
+                         token=token)
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
 
     # ---- visibility / allowlist ----------------------------------------
 

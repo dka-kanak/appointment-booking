@@ -127,6 +127,14 @@ class AppointmentSessionService(models.AbstractModel):
         return session._issue_access_token(
             ttl_seconds, now=now, token=TOKEN, touch=touch)
 
+    # Outcomes of authenticate_access_token_detailed (T6.2).  'expired'
+    # is reported only when the presented token's hash matches a live
+    # session whose access token has expired; unknown, revoked and
+    # session-expired tokens are all 'invalid' and indistinguishable.
+    OUTCOME_AUTHENTICATED = 'authenticated'
+    OUTCOME_EXPIRED = 'expired'
+    OUTCOME_INVALID = 'invalid'
+
     @api.model
     def authenticate_access_token(self, access_token, now=None, token=None):
         """Return the live session for an access token, or an empty recordset.
@@ -134,15 +142,33 @@ class AppointmentSessionService(models.AbstractModel):
         A successful call is session activity: the sliding idle expiry is
         updated subject to the activity write throttle.  Invalid tokens
         return an empty recordset without any state mutation.
+
+        This legacy contract is preserved exactly; HTTP callers that must
+        distinguish ``401 TOKEN_EXPIRED`` from ``401 UNAUTHENTICATED``
+        (API_SPEC §1.6) use ``authenticate_access_token_detailed``.
+        """
+        session, _outcome = self.authenticate_access_token_detailed(
+            access_token, now=now, token=token)
+        return session
+
+    @api.model
+    def authenticate_access_token_detailed(self, access_token, now=None,
+                                             token=None):
+        """Authenticate an access token, returning ``(session, outcome)``.
+
+        ``outcome`` is one of the ``OUTCOME_*`` constants on this class.
+        A successful call is session activity (sliding idle expiry,
+        throttled); failed outcomes mutate no state.  The raw token is
+        never logged or persisted by this layer.
         """
         Session = self._session_model()
         TOKEN = Session._INTERNAL_TOKEN
         if not isinstance(access_token, str) or not access_token:
-            return self.env['appointment.auth.session']
+            return self.env['appointment.auth.session'], self.OUTCOME_INVALID
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
-        session = Session._authenticate_access_token(
+        session, outcome = Session._authenticate_access_token_detailed(
             access_token, now=now, token=TOKEN)
-        return session
+        return session, outcome
 
     # ------------------------------------------------------------------
     # Activity update (throttled)

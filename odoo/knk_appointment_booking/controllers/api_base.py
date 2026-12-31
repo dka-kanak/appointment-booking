@@ -112,6 +112,15 @@ def parse_json_body():
     return data
 
 
+def _bearer_token_from_header():
+    """Return the raw bearer token, or ``None`` when absent/malformed."""
+    auth_header = request.httprequest.headers.get('Authorization', '')
+    if not auth_header.startswith('Bearer '):
+        return None
+    token = auth_header[7:].strip()
+    return token or None
+
+
 def resolve_access_token():
     """Resolve the bearer access token from the Authorization header.
 
@@ -119,11 +128,8 @@ def resolve_access_token():
     ``appointment.auth.session`` recordset (possibly empty) and ``token`` is
     the raw bearer string or ``None`` when no Authorization header is present.
     """
-    auth_header = request.httprequest.headers.get('Authorization', '')
-    if not auth_header.startswith('Bearer '):
-        return request.env['appointment.auth.session'], None
-    token = auth_header[7:].strip()
-    if not token:
+    token = _bearer_token_from_header()
+    if token is None:
         return request.env['appointment.auth.session'], None
     SessionModel = request.env['appointment.auth.session']
     SessionService = request.env['appointment.session.service'].sudo()
@@ -132,19 +138,43 @@ def resolve_access_token():
     return session, token
 
 
+def resolve_access_token_detailed():
+    """Resolve the bearer token with its authentication outcome (T6.2).
+
+    Returns ``(session, token, outcome)`` where ``outcome`` is one of the
+    session service ``OUTCOME_*`` constants.  ``'expired'`` is reported
+    only when the presented token is a genuine access token whose
+    lifetime has elapsed on a still-live session; missing, malformed,
+    unknown, revoked and session-expired tokens are all ``'invalid'``,
+    so no token/session existence detail leaks beyond the API_SPEC §1.6
+    distinction.
+    """
+    token = _bearer_token_from_header()
+    if token is None:
+        return request.env['appointment.auth.session'], None, 'invalid'
+    SessionModel = request.env['appointment.auth.session']
+    SessionService = request.env['appointment.session.service'].sudo()
+    session, outcome = SessionService.authenticate_access_token_detailed(
+        token, token=SessionModel._INTERNAL_TOKEN)
+    return session, token, outcome
+
+
 def require_access_token(request_id):
     """Resolve and require a valid access token, returning the session record.
 
-    Raises ``APIError(401, 'UNAUTHENTICATED')`` when the token is
-    missing, invalid, expired or revoked (API_SPEC §1.6; the session
-    service does not distinguish these outcomes, and no oracle is given).
+    Raises ``APIError(401, 'TOKEN_EXPIRED')`` when the presented access
+    token is genuine but expired, and ``APIError(401, 'UNAUTHENTICATED')``
+    for missing, malformed, unknown, revoked or session-expired tokens
+    (API_SPEC §1.6).  Messages are fixed and reveal nothing further.
     """
-    session, _token = resolve_access_token()
-    if not session:
-        raise APIError('UNAUTHENTICATED',
-                       'Missing, invalid or expired access token.',
+    session, _token, outcome = resolve_access_token_detailed()
+    if session:
+        return session
+    if outcome == 'expired':
+        raise APIError('TOKEN_EXPIRED', 'Access token expired.',
                        http_status=401)
-    return session
+    raise APIError('UNAUTHENTICATED', 'Missing or invalid access token.',
+                   http_status=401)
 
 
 def resolve_refresh_token(request_id):
@@ -216,9 +246,21 @@ def map_service_error(exc, request_id):
         return error_response('AUTH_NOT_CONFIGURED',
                               'Authentication is not configured.',
                               request_id, status=503)
-    if isinstance(exc, (AccessError, ValidationError)):
-        return error_response('INVALID_REQUEST', str(exc), request_id,
-                              status=400)
+    if isinstance(exc, ValidationError):
+        # T6.3: stable spec code with a fixed message.  The exception's
+        # own text may carry ORM/model internals and is never returned.
+        # (Domain service errors below are plain Exception subclasses
+        # with their own code/message contract and are unaffected;
+        # MarkAsPaidNotAllowed is an internal-only error that defines
+        # no public HTTP contract, API_SPEC §1.6.)
+        return error_response('VALIDATION_ERROR',
+                              'The request is invalid.',
+                              request_id, status=422)
+    if isinstance(exc, AccessError):
+        return error_response(
+            'FORBIDDEN',
+            'You do not have permission to perform this action.',
+            request_id, status=403)
     # Domain service errors (OtpServiceError, BookingServiceError,
     # DeviceServiceError, ...) carry a stable code/message contract.
     code = getattr(exc, 'code', None)

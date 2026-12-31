@@ -6,6 +6,7 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/painting.dart';
 import 'package:http/http.dart' as http;
 
+import 'config.dart';
 import 'session_store.dart';
 
 /// Cache key for [AuthenticatedImageProvider]. The key embeds the
@@ -33,6 +34,8 @@ class AuthenticatedImageKey {
 ///
 /// - The token is read from the [SessionStore] at request time (never
 ///   baked in at provider construction, so token rotation is honored).
+/// - Requests to cleartext remote hosts (or non-HTTPS/non-local schemes)
+///   fail before any request is sent; see [AppConfig.isSecureOrLocalDev].
 /// - The token is never placed in the URL or logged.
 /// - Errors (network, non-200 status, invalid/empty bytes) surface as
 ///   image load errors, letting the caller show its fallback.
@@ -85,16 +88,23 @@ class AuthenticatedImageProvider extends ImageProvider<AuthenticatedImageKey> {
   }
 
   Future<Uint8List> _fetchBytes() async {
+    final uri = Uri.tryParse(_url);
+    if (uri == null || !uri.hasScheme) {
+      throw Exception('Invalid image URL');
+    }
+    // Same cleartext policy as ApiClient (PRD §17.1): never send the
+    // Bearer token — or any request — to a cleartext remote host or a
+    // non-HTTPS/non-local scheme. The thrown error surfaces through the
+    // normal image error/fallback path.
+    if (!AppConfig.isSecureOrLocalDev(uri)) {
+      throw Exception('Insecure image URL');
+    }
     final store = _effectiveSession;
     if (store == null) {
       throw Exception('No session store available');
     }
     // Read the token at request time: rotation is honored.
     final token = await store.accessToken;
-    final uri = Uri.tryParse(_url);
-    if (uri == null || !uri.hasScheme) {
-      throw Exception('Invalid image URL');
-    }
     final headers = <String, String>{};
     if (token != null && token.isNotEmpty) {
       headers['Authorization'] = 'Bearer $token';

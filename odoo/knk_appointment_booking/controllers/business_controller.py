@@ -187,8 +187,11 @@ class BusinessController(http.Controller):
                 lat = parse_coordinate(kwargs.get('latitude'), 'latitude')
                 lng = parse_coordinate(kwargs.get('longitude'), 'longitude')
                 radius_km = parse_radius(kwargs.get('radius_km'))
-            except ValueError as exc:
-                raise APIError('VALIDATION_ERROR', str(exc), http_status=422)
+            except ValueError:
+                # T6.3: fixed client-safe message; never echo str(exc).
+                raise APIError('VALIDATION_ERROR',
+                               'Invalid location parameter.',
+                               http_status=422)
             if (lat is None) != (lng is None):
                 raise APIError(
                     'VALIDATION_ERROR',

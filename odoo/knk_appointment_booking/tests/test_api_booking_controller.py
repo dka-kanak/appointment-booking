@@ -123,11 +123,11 @@ class TestBookingController(HttpCase):
     def setUp(self):
         super().setUp()
 
-    def _create_access_token(self, customer=None):
+    def _create_access_token(self, customer=None, now=None):
         """Create a session and return the access token."""
         customer = customer or self.customer
         session, _session_key, access_token = self.SessionService.create_session(
-            customer, now=self.T0, token=self.TOKEN)
+            customer, now=now or self.T0, token=self.TOKEN)
         return session, access_token
 
     def _bearer(self, token):
@@ -411,6 +411,16 @@ class TestBookingController(HttpCase):
         self.assertEqual(resp.status_code, 401)
         body = resp.json()
         self.assertEqual(body['error']['code'], 'UNAUTHENTICATED')
+
+    def test_create_booking_expired_access_token(self):
+        # T6.4 cross-controller: genuine-but-expired token on the booking
+        # protected route -> exact 401 TOKEN_EXPIRED (not UNAUTHENTICATED).
+        _session, access_token = self._create_access_token(
+            now=self.T0 - timedelta(hours=2))
+        resp = self._post('/api/v1/bookings', self._make_booking_payload(),
+                          headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'TOKEN_EXPIRED')
 
     def test_create_booking_idempotency_replay(self):
         _session, access_token = self._create_access_token()

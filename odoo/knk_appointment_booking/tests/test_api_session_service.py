@@ -368,6 +368,65 @@ class TestAppointmentSessionService(TransactionCase):
         self.assertEqual(session.state, 'revoked')
 
     # ------------------------------------------------------------------
+    # Detailed authentication outcomes (T6.2)
+    # ------------------------------------------------------------------
+
+    def test_detailed_valid_token_authenticated(self):
+        session, _key, access_token = self._start_session(now=T0)
+        found, outcome = self.Service.authenticate_access_token_detailed(
+            access_token, now=T0 + timedelta(seconds=60),
+            token=self.SESSION_TOKEN)
+        self.assertEqual(outcome, self.Service.OUTCOME_AUTHENTICATED)
+        self.assertEqual(found, session)
+
+    def test_detailed_expired_access_token_outcome(self):
+        # Access token TTL is 1800s from T0; at the exact boundary the
+        # genuine token is expired while the session itself is live.
+        session, _key, access_token = self._start_session(now=T0)
+        found, outcome = self.Service.authenticate_access_token_detailed(
+            access_token,
+            now=T0 + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS),
+            token=self.SESSION_TOKEN)
+        self.assertFalse(found)
+        self.assertEqual(outcome, self.Service.OUTCOME_EXPIRED)
+        # Legacy contract unchanged for the same token.
+        self.assertFalse(self.Service.authenticate_access_token(
+            access_token,
+            now=T0 + timedelta(seconds=ACCESS_TOKEN_TTL_SECONDS),
+            token=self.SESSION_TOKEN))
+        session.invalidate_recordset()
+        self.assertEqual(session.state, 'active')
+
+    def test_detailed_revoked_token_is_invalid(self):
+        session, _key, access_token = self._start_session(now=T0)
+        self.Service.revoke_session(
+            session, 'logout', now=T0 + timedelta(seconds=1),
+            token=self.SESSION_TOKEN)
+        found, outcome = self.Service.authenticate_access_token_detailed(
+            access_token, now=T0 + timedelta(seconds=60),
+            token=self.SESSION_TOKEN)
+        self.assertFalse(found)
+        self.assertEqual(outcome, self.Service.OUTCOME_INVALID)
+
+    def test_detailed_unknown_and_malformed_are_invalid(self):
+        for bad in ('not-a-token', '', None):
+            found, outcome = \
+                self.Service.authenticate_access_token_detailed(
+                    bad, now=T0, token=self.SESSION_TOKEN)
+            self.assertFalse(found)
+            self.assertEqual(outcome, self.Service.OUTCOME_INVALID)
+
+    def test_detailed_session_expired_is_invalid_not_expired(self):
+        # Session idle expiry (31 days) is not an access-token expiry:
+        # it must remain indistinguishable from an unknown token.
+        session, _key, access_token = self._start_session(now=T0)
+        found, outcome = self.Service.authenticate_access_token_detailed(
+            access_token, now=T0 + timedelta(days=31),
+            token=self.SESSION_TOKEN)
+        self.assertFalse(found)
+        self.assertEqual(outcome, self.Service.OUTCOME_INVALID)
+
+    # ------------------------------------------------------------------
     # Six-session LRU
     # ------------------------------------------------------------------
 

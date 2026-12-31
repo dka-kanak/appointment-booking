@@ -109,7 +109,7 @@ void main() {
   setUp(() async {
     session = SessionStore(_MemStore());
     await session.saveTokens('tok', 'ref');
-    repo = _StubRepo(ApiClient(session, baseUrl: 'http://test/api/v1'));
+    repo = _StubRepo(ApiClient(session, baseUrl: 'https://test/api/v1'));
   });
 
   group('Defect B — MyBookingsScreen', () {

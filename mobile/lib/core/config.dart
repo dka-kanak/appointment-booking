@@ -14,13 +14,54 @@ class AppConfig {
 
   static String get apiBaseUrl => _envBase.replaceAll(RegExp(r'/+$'), '');
 
-  /// True only for local/development hosts. Production must use HTTPS
-  /// (PRD §17.1); the app refuses to attach tokens to cleartext remote hosts.
+  /// Hosts explicitly permitted for cleartext development HTTP: the
+  /// Android emulator loopback alias, loopback, and the development LAN
+  /// prefix. This allowlist must not be widened to other private ranges
+  /// without approval.
+  static bool isLocalDevHost(String host) {
+    final normalized = host.toLowerCase();
+    if (normalized == '10.0.2.2' ||
+        normalized == '127.0.0.1' ||
+        normalized == 'localhost') {
+      return true;
+    }
+    // 192.168.* means a full dotted-quad IPv4 LAN address only. A bare
+    // prefix check would also admit lookalike hostnames such as
+    // "192.168.evil.com", so every octet must be numeric (0-255).
+    final parts = normalized.split('.');
+    if (parts.length != 4 || parts[0] != '192' || parts[1] != '168') {
+      return false;
+    }
+    for (final part in parts.sublist(2)) {
+      if (part.isEmpty ||
+          part.length > 3 ||
+          !RegExp(r'^\d+$').hasMatch(part) ||
+          int.parse(part) > 255) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  /// Shared cleartext policy (PRD §17.1): a URL is permitted only over
+  /// HTTPS (any host) or HTTP to an explicitly permitted local
+  /// development host. All other schemes and cleartext remote hosts are
+  /// prohibited. Callers must fail fast before sending any request —
+  /// token-bearing or not — to a prohibited URL.
+  static bool isSecureOrLocalDev(Uri uri) {
+    if (uri.host.isEmpty) return false;
+    final scheme = uri.scheme.toLowerCase();
+    if (scheme == 'https') return true;
+    if (scheme == 'http') return isLocalDevHost(uri.host);
+    return false;
+  }
+
+  /// True only when the configured base URL uses cleartext HTTP to a
+  /// permitted local/development host.
   static bool get allowCleartextLocal {
     final uri = Uri.tryParse(apiBaseUrl);
-    if (uri == null || uri.scheme != 'http') return false;
-    const localHosts = {'10.0.2.2', '127.0.0.1', 'localhost', '192.168.'};
-    final host = uri.host;
-    return localHosts.contains(host) || host.startsWith('192.168.');
+    return uri != null &&
+        uri.scheme.toLowerCase() == 'http' &&
+        isLocalDevHost(uri.host);
   }
 }

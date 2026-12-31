@@ -55,11 +55,11 @@ class TestNotificationController(HttpCase):
     def setUp(self):
         super().setUp()
 
-    def _create_access_token(self, customer=None):
+    def _create_access_token(self, customer=None, now=None):
         """Create a session and return the access token."""
         customer = customer or self.customer
         session, _session_key, access_token = self.SessionService.create_session(
-            customer, now=self.T0, token=self.TOKEN)
+            customer, now=now or self.T0, token=self.TOKEN)
         return session, access_token
 
     def _bearer(self, token):
@@ -173,6 +173,16 @@ class TestNotificationController(HttpCase):
     def test_list_notifications_missing_auth(self):
         resp = self._get('/api/v1/notifications')
         self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
+
+    def test_list_notifications_expired_access_token(self):
+        # T6.4 cross-controller: expired token -> exact 401 TOKEN_EXPIRED.
+        _session, access_token = self._create_access_token(
+            now=self.T0 - timedelta(hours=2))
+        resp = self._get('/api/v1/notifications',
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'TOKEN_EXPIRED')
 
     # ------------------------------------------------------------------
     # N2 — GET /api/v1/notifications/{id} (detail)

@@ -55,7 +55,7 @@ class _ScriptedClient {
 
   ApiClient build(SessionStore session) => ApiClient(
         session,
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
         httpClient: MockClient((req) async {
           if (req.url.path.endsWith('/auth/refresh')) {
             refreshCalls++;
@@ -224,7 +224,7 @@ void main() {
       var refreshCalls = 0;
       final client = ApiClient(
         session,
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
         httpClient: MockClient((req) async {
           if (req.url.path.endsWith('/auth/refresh')) {
             refreshCalls++;
@@ -264,7 +264,7 @@ void main() {
         (tester) async {
       final session = SessionStore(_MemoryStore());
       await session.setOnboardingCompleted();
-      final repo = _StubRepo(ApiClient(session, baseUrl: 'http://test/api/v1'));
+      final repo = _StubRepo(ApiClient(session, baseUrl: 'https://test/api/v1'));
 
       await tester.pumpWidget(app(session, repo));
       await settle(tester);
@@ -281,7 +281,7 @@ void main() {
       await session.setOnboardingCompleted();
       final client = ApiClient(
         session,
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
         httpClient: MockClient((req) async => _ok(const [])),
       );
       final repo = _StubRepo(client)
@@ -314,7 +314,7 @@ void main() {
       await session.setOnboardingCompleted();
       final client = ApiClient(
         session,
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
         httpClient: MockClient((req) async => _ok(const [])),
       );
       final repo = _StubRepo(client);
@@ -330,7 +330,7 @@ void main() {
     testWidgets('definitive 401 at splash routes to Login', (tester) async {
       final session = await _sessionWithTokens();
       await session.setOnboardingCompleted();
-      final repo = _StubRepo(ApiClient(session, baseUrl: 'http://test/api/v1'))
+      final repo = _StubRepo(ApiClient(session, baseUrl: 'https://test/api/v1'))
         ..failNextMeWith = const ApiException(
           statusCode: 401,
           code: 'UNAUTHENTICATED',
@@ -362,7 +362,7 @@ void main() {
       await session.setOnboardingCompleted();
       final client = ApiClient(
         session,
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
         httpClient: MockClient(script.handle),
       );
       repo = CustomerRepository(client);
@@ -485,7 +485,7 @@ void main() {
       script.mode = 'successThen401';
       final client = ApiClient(
         session,
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
         httpClient: MockClient(script.handle),
       );
 

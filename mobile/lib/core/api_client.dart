@@ -97,16 +97,37 @@ class ApiClient {
   Future<ApiResponse> delete(String path, {bool auth = true}) =>
       _send('DELETE', path, auth: auth);
 
+  /// An explicitly passed [token] (refresh rotation) is always attached.
+  /// When none is passed, the stored access token is attached only if
+  /// [includeStoredToken] is true — `auth: false` requests must never
+  /// carry a stored token.
   Future<Map<String, String>> _headers(
-      {String? token, String? idempotencyKey}) async {
+      {String? token,
+      String? idempotencyKey,
+      bool includeStoredToken = true}) async {
     final headers = <String, String>{
       'Content-Type': 'application/json',
       'Accept': 'application/json',
     };
-    final t = token ?? (await session.accessToken);
+    final t = token ??
+        (includeStoredToken ? await session.accessToken : null);
     if (t != null && t.isNotEmpty) headers['Authorization'] = 'Bearer $t';
     if (idempotencyKey != null) headers['Idempotency-Key'] = idempotencyKey;
     return headers;
+  }
+
+  /// Fail fast (PRD §17.1) before any request — access token, refresh
+  /// token, or unauthenticated — is sent to a cleartext remote host or
+  /// any non-HTTPS/non-local scheme.
+  void _assertAllowedDestination(Uri uri) {
+    if (!AppConfig.isSecureOrLocalDev(uri)) {
+      throw const ApiException(
+        statusCode: 0,
+        code: 'INSECURE_BASE_URL',
+        message:
+            'Insecure server address. API requests require HTTPS (or a local development host).',
+      );
+    }
   }
 
   Future<ApiResponse> _send(
@@ -118,9 +139,11 @@ class ApiClient {
     String? idempotencyKey,
     bool isRetry = false,
   }) async {
+    _assertAllowedDestination(_uri(path, query));
     final http.Response resp;
     try {
-      final headers = await _headers(idempotencyKey: idempotencyKey);
+      final headers = await _headers(
+          idempotencyKey: idempotencyKey, includeStoredToken: auth);
       final encoded = body == null ? null : jsonEncode(body);
       switch (method) {
         case 'GET':
@@ -198,6 +221,12 @@ class ApiClient {
     final refresh = await session.refreshToken;
     if (refresh == null || refresh.isEmpty) {
       return _RefreshOutcome.definitiveFailure;
+    }
+    // Defense in depth: never send a refresh token to a prohibited
+    // cleartext/non-local destination. Unreachable via _send (which
+    // fails fast first), but keeps this path safe if ever reused.
+    if (!AppConfig.isSecureOrLocalDev(_uri('/auth/refresh'))) {
+      return _RefreshOutcome.transientFailure;
     }
     try {
       final resp = await _http.post(

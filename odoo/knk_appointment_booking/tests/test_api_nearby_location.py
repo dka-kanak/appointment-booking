@@ -137,6 +137,18 @@ class TestNearbyBusinessApi(HttpCase):
             resp = self._get('/api/v1/businesses?' + q)
             self.assertEqual(resp.status_code, 422, q)
 
+    def test_invalid_coordinate_parse_message_is_fixed_and_safe(self):
+        # T6.3/T6.4: parse failures return the fixed client-safe message;
+        # internal ValueError text ("Latitude must be between...") must
+        # never reach the client.
+        resp = self._get('/api/v1/businesses?latitude=91&longitude=10')
+        self.assertEqual(resp.status_code, 422)
+        body = resp.json()
+        self.assertEqual(body['error']['code'], 'VALIDATION_ERROR')
+        self.assertEqual(body['error']['message'],
+                         'Invalid location parameter.')
+        self.assertNotIn('Latitude must', str(body))
+
     def test_city_filter_exact_case_insensitive(self):
         resp = self._get('/api/v1/businesses?city=pune')
         self.assertEqual(resp.status_code, 200)

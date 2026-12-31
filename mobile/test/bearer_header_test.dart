@@ -2,7 +2,9 @@ import 'dart:convert';
 
 import 'package:http/http.dart' as http;
 
+import 'package:appointment_booking/core/api_client.dart';
 import 'package:appointment_booking/core/authenticated_image_provider.dart';
+import 'package:appointment_booking/core/config.dart';
 import 'package:appointment_booking/core/session_store.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -83,7 +85,7 @@ void main() {
         tester,
         client,
         store,
-        'http://example.com/api/v1/images/staff/3',
+        'https://example.com/api/v1/images/staff/3',
       );
 
       expect(result.lastRequest, isNotNull);
@@ -102,7 +104,7 @@ void main() {
 
       final client1 = _CapturingClient(statusCode: 200, body: _png1x1);
       final r1 = await _pumpWithProvider(tester, client1, store,
-          'http://example.com/api/v1/images/staff/3');
+          'https://example.com/api/v1/images/staff/3');
       expect(r1.lastRequest!.headers['authorization'],
           'Bearer token-first');
 
@@ -110,7 +112,7 @@ void main() {
       await store.saveTokens('token-second', 'refresh-2');
       final client2 = _CapturingClient(statusCode: 200, body: _png1x1);
       final r2 = await _pumpWithProvider(tester, client2, store,
-          'http://example.com/api/v1/images/staff/3');
+          'https://example.com/api/v1/images/staff/3');
       expect(r2.lastRequest!.headers['authorization'],
           'Bearer token-second');
     });
@@ -125,7 +127,7 @@ void main() {
         tester,
         client,
         store,
-        'http://example.com/api/v1/images/staff/3',
+        'https://example.com/api/v1/images/staff/3',
       );
 
       expect(result.lastRequest!.headers.containsKey('authorization'),
@@ -140,7 +142,7 @@ void main() {
         tester,
         client,
         SessionStore(_MemoryStore()),
-        'http://example.com/api/v1/images/staff/3',
+        'https://example.com/api/v1/images/staff/3',
       );
 
       expect(result.lastRequest!.headers.containsKey('authorization'),
@@ -157,7 +159,7 @@ void main() {
         tester,
         client,
         store,
-        'http://example.com/api/v1/images/staff/3',
+        'https://example.com/api/v1/images/staff/3',
       );
 
       final urlStr = result.lastRequest!.url.toString();
@@ -174,14 +176,14 @@ void main() {
       await store.saveTokens('token-1', 'refresh-1');
 
       final key1 = await AuthenticatedImageProvider(
-        'http://example.com/api/v1/images/staff/1',
+        'https://example.com/api/v1/images/staff/1',
         session: store,
       ).obtainKey(const ImageConfiguration());
       expect(key1.sessionGeneration, 1);
 
       await store.saveTokens('token-2', 'refresh-2');
       final key2 = await AuthenticatedImageProvider(
-        'http://example.com/api/v1/images/staff/1',
+        'https://example.com/api/v1/images/staff/1',
         session: store,
       ).obtainKey(const ImageConfiguration());
       expect(key2.sessionGeneration, 2);
@@ -194,7 +196,7 @@ void main() {
       await store.saveTokens('account-a-token', 'refresh-a');
 
       final keyA = await AuthenticatedImageProvider(
-        'http://example.com/api/v1/images/staff/1',
+        'https://example.com/api/v1/images/staff/1',
         session: store,
       ).obtainKey(const ImageConfiguration());
       expect(keyA.sessionGeneration, 1);
@@ -202,7 +204,7 @@ void main() {
       // Switch accounts: new tokens, new generation.
       await store.saveTokens('account-b-token', 'refresh-b');
       final keyB = await AuthenticatedImageProvider(
-        'http://example.com/api/v1/images/staff/1',
+        'https://example.com/api/v1/images/staff/1',
         session: store,
       ).obtainKey(const ImageConfiguration());
       expect(keyB.sessionGeneration, 2);
@@ -244,6 +246,209 @@ void main() {
 
       expect(() => clearImageCache(), returnsNormally);
       expect(store.sessionGeneration, 0);
+    });
+  });
+
+  group('Cleartext policy (AppConfig.isSecureOrLocalDev)', () {
+    test('HTTPS to any host is permitted', () {
+      expect(AppConfig.isSecureOrLocalDev(Uri.parse('https://example.com/api/v1')),
+          isTrue);
+      expect(
+          AppConfig.isSecureOrLocalDev(
+              Uri.parse('https://api.example.com:8443/api/v1')),
+          isTrue);
+    });
+
+    test('HTTP only to explicitly permitted local dev hosts', () {
+      for (final url in [
+        'http://10.0.2.2:8092/api/v1',
+        'http://127.0.0.1:8092/api/v1',
+        'http://localhost:8092/api/v1',
+        'http://192.168.1.20:8092/api/v1',
+      ]) {
+        expect(AppConfig.isSecureOrLocalDev(Uri.parse(url)), isTrue, reason: url);
+      }
+    });
+
+    test('HTTP to remote hosts and other private ranges is prohibited', () {
+      for (final url in [
+        'http://example.com/api/v1',
+        'http://api.example.com/api/v1',
+        'http://10.0.0.5:8092/api/v1',
+        'http://172.16.0.5:8092/api/v1',
+        'http://192.167.1.20:8092/api/v1',
+        // Lookalike hostnames must not ride the 192.168.* allowance.
+        'http://192.168.evil.com/api/v1',
+        'http://10.0.2.2.evil.com/api/v1',
+        'http://192.168.1/api/v1',
+        'http://192.168.999.1/api/v1',
+        // Userinfo trick: real host is evil.com, not 10.0.2.2.
+        'http://10.0.2.2@evil.com/api/v1',
+      ]) {
+        expect(AppConfig.isSecureOrLocalDev(Uri.parse(url)), isFalse,
+            reason: url);
+      }
+    });
+
+    test('non-HTTP(S) schemes and host-less URIs are prohibited', () {
+      expect(AppConfig.isSecureOrLocalDev(Uri.parse('ftp://example.com/x')),
+          isFalse);
+      expect(AppConfig.isSecureOrLocalDev(Uri.parse('/api/v1')), isFalse);
+    });
+  });
+
+  group('ApiClient cleartext enforcement', () {
+    Future<SessionStore> storeWithTokens() async {
+      final store = SessionStore(_MemoryStore());
+      await store.saveTokens('access-abc-123', 'refresh-xyz');
+      return store;
+    }
+
+    test('remote HTTP request fails fast and sends nothing', () async {
+      final store = await storeWithTokens();
+      final capturing = _CapturingClient(statusCode: 200);
+      final client = ApiClient(store,
+          httpClient: capturing, baseUrl: 'http://example.com/api/v1');
+
+      await expectLater(
+        client.get('/customers/me'),
+        throwsA(isA<ApiException>()
+            .having((e) => e.code, 'code', 'INSECURE_BASE_URL')),
+      );
+      expect(capturing.lastRequest, isNull);
+      // Session must be preserved: no refresh/logout side effects.
+      expect(await store.accessToken, 'access-abc-123');
+      expect(await store.refreshToken, 'refresh-xyz');
+    });
+
+    test('remote HTTP refresh token is never sent', () async {
+      final store = await storeWithTokens();
+      final capturing = _CapturingClient(statusCode: 401);
+      final client = ApiClient(store,
+          httpClient: capturing, baseUrl: 'http://example.com/api/v1');
+
+      await expectLater(
+        client.post('/auth/refresh'),
+        throwsA(isA<ApiException>()
+            .having((e) => e.code, 'code', 'INSECURE_BASE_URL')),
+      );
+      expect(capturing.lastRequest, isNull);
+      expect(await store.refreshToken, 'refresh-xyz');
+    });
+
+    test('HTTPS request attaches Bearer token as before', () async {
+      final store = await storeWithTokens();
+      final capturing = _CapturingClient(statusCode: 200);
+      final client = ApiClient(store,
+          httpClient: capturing, baseUrl: 'https://example.com/api/v1');
+
+      await client.get('/customers/me');
+      expect(capturing.lastRequest!.headers['authorization'],
+          'Bearer access-abc-123');
+    });
+
+    test('approved local HTTP hosts attach Bearer token as before',
+        () async {
+      for (final base in [
+        'http://10.0.2.2:8092/api/v1',
+        'http://127.0.0.1:8092/api/v1',
+        'http://localhost:8092/api/v1',
+        'http://192.168.1.20:8092/api/v1',
+      ]) {
+        final store = await storeWithTokens();
+        final capturing = _CapturingClient(statusCode: 200);
+        final client =
+            ApiClient(store, httpClient: capturing, baseUrl: base);
+        await client.get('/customers/me');
+        expect(capturing.lastRequest!.headers['authorization'],
+            'Bearer access-abc-123',
+            reason: base);
+      }
+    });
+
+    test('auth:false never attaches the stored access token', () async {
+      final store = await storeWithTokens();
+      final capturing = _CapturingClient(statusCode: 200);
+      final client = ApiClient(store,
+          httpClient: capturing, baseUrl: 'https://example.com/api/v1');
+
+      await client.get('/businesses', auth: false);
+      expect(capturing.lastRequest, isNotNull);
+      expect(capturing.lastRequest!.headers.containsKey('authorization'),
+          isFalse);
+    });
+
+    test('auth:false on approved local HTTP sends no Authorization header',
+        () async {
+      final store = await storeWithTokens();
+      final capturing = _CapturingClient(statusCode: 200);
+      final client = ApiClient(store,
+          httpClient: capturing, baseUrl: 'http://192.168.1.20:8092/api/v1');
+
+      await client.get('/businesses', auth: false);
+      expect(capturing.lastRequest, isNotNull);
+      expect(capturing.lastRequest!.headers.containsKey('authorization'),
+          isFalse);
+    });
+
+    test('auth:false still fails fast on remote HTTP', () async {
+      final store = await storeWithTokens();
+      final capturing = _CapturingClient(statusCode: 200);
+      final client = ApiClient(store,
+          httpClient: capturing, baseUrl: 'http://example.com/api/v1');
+
+      await expectLater(
+        client.get('/businesses', auth: false),
+        throwsA(isA<ApiException>()
+            .having((e) => e.code, 'code', 'INSECURE_BASE_URL')),
+      );
+      expect(capturing.lastRequest, isNull);
+    });
+  });
+
+  group('AuthenticatedImageProvider cleartext enforcement', () {
+    testWidgets('remote HTTP image request is blocked before sending',
+        (tester) async {
+      final client = _CapturingClient(statusCode: 200, body: _png1x1);
+      final store = SessionStore(_MemoryStore());
+      await store.saveTokens('access-abc-123', 'refresh-xyz');
+
+      final provider = AuthenticatedImageProvider(
+        'http://example.com/api/v1/images/staff/3',
+        session: store,
+        client: client,
+      );
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Image(
+            image: provider,
+            errorBuilder: (context, error, stackTrace) =>
+                const SizedBox.shrink(),
+          ),
+        ),
+      ));
+      for (int i = 0; i < 20; i++) {
+        await tester.pump(const Duration(milliseconds: 50));
+      }
+
+      expect(client.lastRequest, isNull);
+      expect(find.byType(Image), findsOneWidget);
+    });
+
+    testWidgets('approved local HTTP image request still sends Bearer',
+        (tester) async {
+      final client = _CapturingClient(statusCode: 200, body: _png1x1);
+      final store = SessionStore(_MemoryStore());
+      await store.saveTokens('access-abc-123', 'refresh-xyz');
+
+      await _pumpWithProvider(
+        tester,
+        client,
+        store,
+        'http://192.168.1.20:8092/api/v1/images/staff/3',
+      );
+      expect(client.lastRequest!.headers['authorization'],
+          'Bearer access-abc-123');
     });
   });
 }

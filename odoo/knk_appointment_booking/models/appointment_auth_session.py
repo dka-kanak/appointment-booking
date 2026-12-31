@@ -425,25 +425,57 @@ class AppointmentAuthSession(models.Model):
         A successful call is session activity, so the sliding idle expiry is
         updated.  The raw token is hashed before the indexed lookup and is
         never written to the database or logs.
+
+        This legacy contract is preserved exactly; callers that must
+        distinguish an expired access token from an invalid/revoked one
+        use ``_authenticate_access_token_detailed``.
+        """
+        session, _outcome = self._authenticate_access_token_detailed(
+            access_token, now=now, token=token)
+        return session
+
+    @api.model
+    def _authenticate_access_token_detailed(self, access_token, now=None,
+                                              token=None):
+        """Authenticate an access token, returning ``(session, outcome)``.
+
+        ``outcome`` is one of:
+
+        * ``'authenticated'`` — the token is live; ``session`` is the
+          session recordset and the call counts as session activity.
+        * ``'expired'`` — the token's hash matches a still-active,
+          non-expired session, but the access token itself has expired
+          (``access_token_expires_at`` missing or in the past).  Only a
+          holder of the genuine token can reach this outcome, so mapping
+          it to ``401 TOKEN_EXPIRED`` (API_SPEC §1.6) leaks nothing about
+          token/session existence to anyone else.
+        * ``'invalid'`` — everything else: malformed, unknown, revoked,
+          LRU-evicted or session-expired tokens.  Revocation and session
+          expiry clear the stored hash, so such tokens are
+          indistinguishable from unknown ones and map to
+          ``401 UNAUTHENTICATED`` with no existence oracle.
+
+        Failed outcomes perform no state mutation, exactly as the legacy
+        ``_authenticate_access_token`` behaved.
         """
         self._check_internal(token)
         from ..services.auth_security import hash_token
         if not isinstance(access_token, str) or not access_token:
-            return self.browse()
+            return self.browse(), 'invalid'
         now = fields.Datetime.to_datetime(now or fields.Datetime.now())
         session = self.search([
             ('access_token_hash', '=', hash_token(access_token)),
         ], limit=1)
         if not session:
-            return self.browse()
+            return self.browse(), 'invalid'
         if session.state != 'active' or session._is_expired(now):
-            return self.browse()
+            return self.browse(), 'invalid'
         if not session.access_token_expires_at \
                 or session.access_token_expires_at <= now:
-            return self.browse()
+            return self.browse(), 'expired'
         if not session._mark_used(now=now, token=token):
-            return self.browse()
-        return session
+            return self.browse(), 'invalid'
+        return session, 'authenticated'
 
     @api.model
     def _cleanup_batch(self, batch_size=None, now=None):

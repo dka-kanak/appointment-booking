@@ -693,6 +693,58 @@ class TestAuthController(HttpCase):
     def test_customers_me_missing_token(self):
         resp = self._get('/api/v1/customers/me', None)
         self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
+
+    def test_customers_me_expired_access_token_returns_token_expired(self):
+        # T6.2: a genuine but expired access token on a protected route
+        # must be 401 TOKEN_EXPIRED (API_SPEC §1.6), not UNAUTHENTICATED.
+        session, _session_key, _refresh_token = \
+            self._create_session_with_refresh(
+                now=self.T0 - timedelta(hours=2))
+        access_token = self.SessionService.issue_access_token(
+            session, ttl_seconds=1800,
+            now=self.T0 - timedelta(hours=2), token=self.TOKEN, touch=True)
+        resp = self._get('/api/v1/customers/me',
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 401)
+        body = resp.json()
+        self.assertEqual(body['error']['code'], 'TOKEN_EXPIRED')
+        self.assertNotIn('UNAUTHENTICATED', body['error']['message'])
+
+    def test_customers_me_revoked_token_returns_unauthenticated(self):
+        # T6.2: a revoked session's token must be 401 UNAUTHENTICATED —
+        # indistinguishable from an unknown token.
+        session, _session_key, _refresh_token = \
+            self._create_session_with_refresh()
+        access_token = self.SessionService.issue_access_token(
+            session, ttl_seconds=1800, now=self.T0,
+            token=self.TOKEN, touch=True)
+        self.SessionService.revoke_session(
+            session, 'logout', token=self.TOKEN)
+        resp = self._get('/api/v1/customers/me',
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
+
+    def test_customers_me_invalid_token_returns_unauthenticated(self):
+        resp = self._get('/api/v1/customers/me',
+                         headers=self._bearer('not-a-real-token'))
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
+
+    def test_customers_me_session_expired_token_returns_unauthenticated(self):
+        # T6.4: session idle expiry (31 days) is NOT an access-token
+        # expiry — it must stay UNAUTHENTICATED, never TOKEN_EXPIRED.
+        past = self.T0 - timedelta(days=31)
+        session, _session_key, _refresh_token = \
+            self._create_session_with_refresh(now=past)
+        access_token = self.SessionService.issue_access_token(
+            session, ttl_seconds=1800, now=past,
+            token=self.TOKEN, touch=True)
+        resp = self._get('/api/v1/customers/me',
+                         headers=self._bearer(access_token))
+        self.assertEqual(resp.status_code, 401)
+        self.assertEqual(resp.json()['error']['code'], 'UNAUTHENTICATED')
 
     def test_customers_me_update_allowed_fields(self):
         session, _session_key, _refresh_token = \

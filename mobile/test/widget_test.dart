@@ -169,7 +169,7 @@ void main() {
             headers: {'content-type': 'application/json'},
           );
         }),
-        baseUrl: 'http://test/api/v1',
+        baseUrl: 'https://test/api/v1',
       );
       await session.saveTokens('old-access', 'old-refresh');
       final resp = await client.get('/customers/me');
@@ -183,7 +183,7 @@ void main() {
   group('PaymentService orchestration (fake checkout, no provider call)', () {
     test('success callback alone never marks paid; verify DTO decides', () async {
       final session = SessionStore(_MemoryStore());
-      final repo = _FakeRepo(ApiClient(session, baseUrl: 'http://test/api/v1'));
+      final repo = _FakeRepo(ApiClient(session, baseUrl: 'https://test/api/v1'));
       repo.initiateResult = _dto();
       repo.verifyResult = _dto(status: 'paid');
       final checkout = _FakeCheckout(const RazorpayCheckoutResult(
@@ -205,7 +205,7 @@ void main() {
 
     test('outcome_unknown initiate never opens checkout', () async {
       final session = SessionStore(_MemoryStore());
-      final repo = _FakeRepo(ApiClient(session, baseUrl: 'http://test/api/v1'));
+      final repo = _FakeRepo(ApiClient(session, baseUrl: 'https://test/api/v1'));
       repo.initiateResult = _dto(intent: 'outcome_unknown');
       final checkout = _FakeCheckout(const RazorpayCheckoutResult(
           paymentId: 'pay_1', orderId: 'order_123', signature: 'sig'));
@@ -223,7 +223,7 @@ void main() {
 
     test('dismissed sheet submits no verify', () async {
       final session = SessionStore(_MemoryStore());
-      final repo = _FakeRepo(ApiClient(session, baseUrl: 'http://test/api/v1'));
+      final repo = _FakeRepo(ApiClient(session, baseUrl: 'https://test/api/v1'));
       repo.initiateResult = _dto();
       final checkout = _FakeCheckout(const RazorpayCheckoutResult());
       final service = PaymentService(repo, checkout: checkout);

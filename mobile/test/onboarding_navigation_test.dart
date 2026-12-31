@@ -21,7 +21,7 @@ class _MemoryStore implements TokenStore {
 
 Widget _app(SessionStore session) {
   final repo = CustomerRepository(
-      ApiClient(session, baseUrl: 'http://test/api/v1'));
+      ApiClient(session, baseUrl: 'https://test/api/v1'));
   return MaterialApp(
     home: SplashGate(
       repo: repo,
